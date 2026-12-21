@@ -204,13 +204,18 @@ Claude Code writes each subagent as it runs:
 ~/.claude/projects/<cwd-slug>/<session-id>/subagents/agent-<id>.meta.json  # metadata
 ```
 
-`meta.json` holds `agentType`, `description`, `model`, `spawnDepth`, `finished` and the parent's
-`toolUseId`. wolf-ide chooses each orchestrator's session id and follows it through `/clear` and
+`meta.json` holds `agentType`, `description`, `model`, `spawnDepth`, `toolUseId` (the parent's
+`Agent` call) and, once the subagent has returned, `finished: true` (absent while it runs; the
+file is rewritten then). The folder appears with the session's first subagent. wolf-ide chooses each orchestrator's session id and follows it through `/clear` and
 `/resume` with the `SessionStart` hook (clanker-wrangler §6.3), so it knows which `subagents/`
 folder to watch.
 
 The folder is polled (≈ every 500 ms while the orchestrator is working, 2 s when idle). Each
 transcript is read **incrementally** from the last byte offset; only complete lines are parsed.
+An idle poll costs one `stat` per transcript and meta file plus one for the folder, which is
+listed only when its mtime changes (and every 10th poll as a fallback). A transcript that shrinks,
+vanishes or whose first bytes change was replaced: its pane is cleared and it is read again from
+the start. No threads.
 Hooks (`SubagentStart`, `SubagentStop`, `PostToolUse`) may be added later for anything polling
 can't see.
 
@@ -223,7 +228,12 @@ A subagent pane replays the transcript in Claude Code's style, without an input 
   and, in full mode, the result body (clipped);
 - `✻ Thinking…` for thinking blocks: **thinking text is not recorded** in transcripts, so it
   can't be shown;
+- the prompt it was given, then any later messages to it;
+- `Interrupted` / API errors and compaction markers where they happened;
 - nested subagents (`spawnDepth` > 1) indented under their parent.
+
+**Messages only** shows the prompt and messages, assistant text, interruptions and errors; it hides
+thinking and tool calls.
 
 The header shows type, model, description, status (running / done / failed) and elapsed time.
 Updates arrive one step at a time (a message, a tool call, a result), not word by word.
@@ -235,9 +245,90 @@ Updates arrive one step at a time (a message, a tool call, a result), not word b
 - A finished subagent collapses to a row after 60 s.
 - Panes default to **full** mode; `f` toggles messages only.
 
+Details (decided when building it):
+
+- *Active* means the time of its latest transcript line; *finished* means done or failed (§5.5),
+  and the 60 s count from its last line, so subagents that finished before wolf-ide started show
+  as rows straight away.
+- Panes and rows are each listed in **column order**, not activity order, so panes don't jump
+  about: top-level subagents by start time, each followed by its nested ones.
+- The focused subagent always has a pane, taking the place of the least recently active one
+  (even a collapsed finished one expands while focused).
+- `s` / `S` step through the column order (panes and rows alike), wrapping.
+
 ### 5.4 Config
 
 `[subagents]`: `max_panes` (3), `collapse_finished_after` (60 s), `default_mode` (`full`).
+
+### 5.5 Transcript format
+
+What Claude Code writes, as observed on 2026-12 builds (31 subagent transcripts across four
+projects). Nothing here is a documented interface: parse defensively, ignore what isn't
+recognised, and never stop a tail on a bad line.
+
+**Folder.** `<cwd-slug>` is the session's working directory with every UTF-16 unit that isn't an
+ASCII letter or digit replaced by `-` (`C:\Users\wolf\Projects\wolf-ide` →
+`C--Users-wolf-Projects-wolf-ide`). The root is `$CLAUDE_CONFIG_DIR/projects` if that is set, else
+`~/.claude/projects`. Claude Code shortens slugs of very long paths with a hash; for those, find
+the session by scanning the project folders for `<session-id>/` (`session::find_session_dir`).
+
+**Lines.** One JSON object per line, written a step at a time. Every line has a `type`:
+
+| `type` | Used | Notes |
+| --- | --- | --- |
+| `user` | yes | `message.content` is a string (the prompt: always the first line) or an array of `text` / `tool_result` blocks |
+| `assistant` | yes | `message.content` holds **one block per line** (`thinking`, `text` or `tool_use`); blocks of one API response share `message.id` and `stop_reason` |
+| `system` | `compact_boundary` only | Compaction marker |
+| `attachment` | no | Hook results, tool lists, queued background-task notices, … |
+| `api-request`, `api-request-blob`, `api-request-shape`, `data-flow-records` | no | Bookkeeping, **most of the file's bytes** (copies of whole requests). They start with `{"type":"…"`, so they are skipped before JSON parsing |
+
+Fields used on `user` / `assistant` lines: `timestamp` (UTC, `2026-12-21T20:50:12.345Z`), `cwd`
+(to show paths relative to it), `isMeta` (system notifications and coordinator messages: not
+shown), `isCompactSummary` (the summary after compaction: not shown), `isApiErrorMessage`
+(synthetic assistant message for an API error) and `toolUseResult` (below). Thinking blocks carry
+`thinking: ""` (1046 of 1048 observed) and a signature.
+
+**Tool calls and results.** A `tool_use` block has `id`, `name` and `input`; the result is a
+`tool_result` block in a later `user` line with `tool_use_id` = that `id`, `content` (a string,
+or blocks: `text`, `image`, `tool_reference`) and `is_error` (only when true; errors are often
+wrapped in `<tool_use_error>…</tool_use_error>`). Parallel calls are several `tool_use` lines
+followed by their results. The same line's `toolUseResult` is the structured result, by tool
+(a plain string for errors):
+
+| Tool | `toolUseResult` | Summary shown |
+| --- | --- | --- |
+| Read | `file.numLines` (`file.base64` for images) | `Read 214 lines` / `Read image` |
+| Edit, Write (update) | `structuredPatch[].lines` (`+` / `-` / space prefixed) | `+12 −2`, body is the diff |
+| Write (new file) | `type: "create"`, `content` | `Wrote 40 lines` |
+| Bash, PowerShell | `stdout`, `stderr`, `interrupted`, `backgroundTaskId` | first output line / `(No output)` / `Running in background` |
+| Grep, Glob | `mode`, `numFiles`, `numLines`, `numMatches` | `Found 4 lines` / `Found 2 files` |
+| WebFetch | `bytes`, `code`, `codeText` | `Received 2.0 KB (200 OK)` |
+| Agent | `agentId`, `status` | `Launched in background` / `Done` |
+| TaskStop and others with `message` | `message` | its first line |
+| anything else | | first line of the result text |
+
+The call's target comes from `input`: `file_path` (Read/Write/Edit), `command` (first line),
+`pattern`, `url`, `query`, `description` (Agent), else the first of those fields present.
+Result bodies keep at most 20 lines of 300 chars, with a count of the lines left out.
+
+**Status.** *Done*: `meta.json` has `finished: true` (the last line is then an `end_turn` text
+message). *Failed*: the transcript's last event is `[Request interrupted by user…]` (a user text
+block; the subagent was stopped, e.g. Esc in the orchestrator) or an API error message.
+Otherwise *running*. A subagent whose orchestrator died without finishing it stays *running*:
+the transcript can't tell; the main session transcript's `tool_result` for its `toolUseId` (or
+a `SubagentStop` hook) could, later.
+
+**Nesting.** `meta.toolUseId` is the id of the `Agent` tool call that spawned it, in the parent's
+transcript (verified for depth 1: it matches the `Agent` `tool_use` in the main session
+transcript, whose result's `toolUseResult.agentId` is the subagent's id). A nested subagent's
+parent is therefore the subagent whose transcript has a `tool_use` with that id.
+**Unverified:** no `spawnDepth` > 1 sample existed on this machine; nested transcripts are
+assumed to land in the same `subagents/` folder. Where no parent is found, the indent falls back
+on `spawnDepth`.
+
+**Other fields seen in `meta.json`** (ignored unless listed): `isBuiltIn`, `modelNotNamed`,
+`pickedEffortModel`, `requestNonInteractive`, `requestShape`, `launchedWithDefaults`,
+`spawnedWithWorktree`, `worktreePath` and `worktreeBranch` (kept, for the header).
 
 ---
 
