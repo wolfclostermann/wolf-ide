@@ -1,0 +1,334 @@
+# wolf-ide: specification
+
+wolf-ide (binary `wi`) is a personal, cross-platform terminal UI for running Claude Code sessions
+on software work. It is a **tiling manager for Claude sessions with an organisational layer**:
+work is organised as **Project → Task → agents and shells**, and for each task you can watch the
+orchestrator session, every subagent it spawns, and the builds and tests they run.
+
+It is **rebuilt from the clanker-wrangler spec** ([`clanker-wrangler-spec.md`](clanker-wrangler-spec.md),
+a work tool by the same author), not from its source. Where this document says "as clanker-wrangler", the behaviour in that spec applies
+unchanged; this document records what is different or new.
+
+There is no built-in code editor. Hand edits open in `$VISUAL` / `$EDITOR`.
+
+---
+
+## 1. Goals and non-goals
+
+**Goals**
+
+1. Run an orchestrator Claude session per task and **see what all its subagents are doing**, live,
+   in panes that look like ordinary Claude sessions.
+2. **See builds and tests as they run**, including ones started inside subagents.
+3. Keep work organised by project and task, in plain files that people and agents both edit.
+4. Work the same on **Windows and macOS**.
+
+**Non-goals**
+
+- A code editor, language servers, or anything else a classic IDE does.
+- Driving agents through an API. Agents are programs on a pseudo-terminal, as clanker-wrangler.
+- A product for other people: one user, no onboarding, config by hand.
+
+---
+
+## 2. Technology
+
+As clanker-wrangler §2: **Rust (edition 2024)**, `ratatui` + `crossterm`, `portable-pty`, `vt100`,
+`tui-term`, `pulldown-cmark`, `toml` / `toml_edit`, `serde_json`, `fuzzy-matcher`, `chrono`,
+`directories`. Not needed: `ureq` (no Jira), `libc` (see below).
+
+### 2.1 Platforms
+
+Built and used on **Windows first**; macOS compiles and runs its tests in CI from the first commit.
+
+| clanker-wrangler (Unix) | wolf-ide |
+| --- | --- |
+| `libc` `dup` + `poll` on the PTY master, 500 ms timeout | A blocking reader thread per pane on `portable-pty`'s reader (ConPTY on Windows). It exits on EOF / error, or when the pane's weak references are gone after the next read. |
+| SIGHUP, wait 200 ms, SIGKILL, reap | Kill through `portable-pty`'s child handle on a short-lived thread, then wait. Same "no zombies, no UI stall" rule. |
+| `$SHELL -l` | `pwsh` on Windows (falling back to `powershell.exe`), `$SHELL -l` on macOS. |
+| Double-tap Ctrl via kitty keyboard protocol | Kept where the terminal reports bare modifier presses; verify Windows Terminal with a `keyprobe` binary. `Ctrl-a` always works. |
+| `open` / `xdg-open` | `open` on macOS, `start` (via `cmd /c start ""`) on Windows. |
+
+---
+
+## 3. Data model and files
+
+### 3.1 Tracker
+
+Plain Markdown with front matter; parsing, surgical writes, ids and 2 s mtime polling as
+clanker-wrangler §5.3–5.4.
+
+```
+<tracker>/
+├── projects/<project-slug>/
+│   ├── PROJECT.md
+│   └── tasks/<task-slug>/
+│       ├── TASK.md            # plus any notes / scratch files for the task
+│       └── …
+└── archive/projects/<project-slug>/tasks/<task-slug>/
+```
+
+**PROJECT.md**
+
+```markdown
+---
+id: p7k2qa
+repos:                       # the project's repos: folder name → main checkout
+  - kroak-time-pro: ~/Projects/kroak-time-pro
+  - kroak-protocol: ~/Projects/kroak-protocol
+build: ./scripts/check.ps1   # optional default for `wi run` suggestions
+---
+# Project title
+
+## Summary
+## Notes
+```
+
+**TASK.md**
+
+```markdown
+---
+id: k3f9x2
+priority: 0
+repos:                       # a subset of the project's repos (by name)
+  - kroak-time-pro
+completed: 2026-12-30        # set when archived
+---
+# Task title
+
+## Summary
+## Progress
+- [ ] …
+## Notes
+```
+
+There is no ticket table in the MVP. (Later: GitHub issues in the same table shape.)
+
+### 3.2 Task worktrees
+
+All of a task's worktrees sit **together**, one per repo, named after the repo:
+
+```
+<worktrees root>/<project-slug>/<task-slug>/<repo-name>/
+```
+
+- The root is `worktrees.root` in `config.toml`; default `C:\w` on Windows (short, to stay well
+  inside the 260-character path limit with build folders such as `target/`), `~/w` on macOS.
+- Each worktree is on branch **`wolf/<task-id>/<task-slug>`** (same name in every repo; `-2`,
+  `-3` only if taken), branched from the repo's remote default branch (`origin/HEAD`, else
+  `main`), as clanker-wrangler §7.
+- Because repos are siblings, **`../other-repo` from one repo resolves to the task's own worktree
+  of the other**, so interconnected repos build against each other's in-progress branches.
+- A task with one repo uses the same layout (one subfolder).
+- Worktrees are created when the task's first agent or shell starts, and reused after that.
+- **Archiving** (MVP): refuse while an agent runs in the task; remove clean worktrees; delete a
+  branch only if provably merged (no commits ahead, squash-merged, or the head of a merged PR), as
+  clanker-wrangler §7. Dirty worktrees, unmerged branches and remotes are left alone and listed.
+
+### 3.3 Data folder
+
+From `directories` (per OS). As clanker-wrangler §9: `config.toml`, `panes.json`,
+`sessions/<pane-key>.json`, `recent.toml`, `crash.log`; plus `builds/` (§6).
+
+Config sections: top level (`projects_root`, `scan_depth`, `command`, `restore_panes`,
+`scrollback`), `[keys]`, `[layout]`, `[worktrees]` (`root`, `branch_prefix` = `wolf/`),
+`[tracker]` (`dir`, `brief_agents`), `[subagents]` (§5.4).
+
+---
+
+## 4. Panes, layout and input
+
+### 4.1 Pane kinds
+
+As clanker-wrangler §4.1 (agent, shell, editor, viewer; no settings pane in the MVP), plus:
+
+| Kind | Content |
+| --- | --- |
+| **Subagent** | A read-only replay of one subagent's transcript (§5) |
+| **Build** | The task's `wi run` output and run history (§6) |
+
+### 4.2 Task layout
+
+Each open task has its **own workspace** (`1`–`9` switch tasks) in the task layout:
+
+```
+┌ sidebar ──────┬ orchestrator (main) ───────────────┬ subagent ──────────────┐
+│ ▾ project     │                                    │ kroak-architect · opus │
+│   ● task ◀    │  claude on a PTY                   ├ subagent ──────────────┤
+│   ○ task      │                                    │ kroak-builder · sonnet │
+│ ▾ project     │                                    ├ subagent ──────────────┤
+│   ! task [you]│                                    │ ✓ scout · done 0m41    │
+│               │ ❯                                  ├ build ─────────────────┤
+│               │                                    │ test ⠋ 212/340  1m20   │
+└───────────────┴────────────────────────────────────┴────────────────────────┘
+```
+
+- The **main area** (left) holds the orchestrator. Extra panes for the task (shells, viewers, a
+  second orchestrator) auto-tile into the main area as clanker-wrangler §4.5.
+- The **right column** holds subagent panes, with the build pane at the bottom.
+- With a second orchestrator, its subagents join the same column, tagged with which orchestrator
+  spawned them.
+- Panes not tied to a task (ad-hoc agents) use clanker-wrangler's plain auto-tiling workspaces.
+
+### 4.3 Sidebar
+
+Projects, each unfolding to its tasks; then ad-hoc **Agents**. Task markers: `●` an agent is
+working, `○` idle, `!` with `[you]` when an agent needs attention, `✓ all done`. Status
+inference and attention as clanker-wrangler §4.3.
+
+### 4.4 Keys
+
+clanker-wrangler's keymap (INSERT / COMMAND modes, double-tap Ctrl or `Ctrl-a`, `n`, `!`, `x`,
+`hjkl`, `HJKL`, `z`, `1`–`9`, `a`, `⏎`, `v`, `e`, `D`, …), with `N` creating a task (form: project,
+name, summary, repos) and these additions:
+
+| Key | Action |
+| --- | --- |
+| `s` / `S` | Focus next / previous subagent pane (including collapsed rows) |
+| `Z` | Swap the focused subagent into the main area and back |
+| `f` | Toggle the focused subagent pane between **full** and **messages only** |
+| `b` | Open the build log for the latest run |
+
+Final key choices are settled when implementing; avoid clashing with clanker-wrangler's.
+
+---
+
+## 5. The subagent view
+
+### 5.1 Data source
+
+Claude Code writes each subagent as it runs:
+
+```
+~/.claude/projects/<cwd-slug>/<session-id>/subagents/agent-<id>.jsonl      # transcript
+~/.claude/projects/<cwd-slug>/<session-id>/subagents/agent-<id>.meta.json  # metadata
+```
+
+`meta.json` holds `agentType`, `description`, `model`, `spawnDepth`, `finished` and the parent's
+`toolUseId`. wolf-ide chooses each orchestrator's session id and follows it through `/clear` and
+`/resume` with the `SessionStart` hook (clanker-wrangler §6.3), so it knows which `subagents/`
+folder to watch.
+
+The folder is polled (≈ every 500 ms while the orchestrator is working, 2 s when idle). Each
+transcript is read **incrementally** from the last byte offset; only complete lines are parsed.
+Hooks (`SubagentStart`, `SubagentStop`, `PostToolUse`) may be added later for anything polling
+can't see.
+
+### 5.2 Rendering
+
+A subagent pane replays the transcript in Claude Code's style, without an input line:
+
+- assistant text;
+- each tool call as `● Tool(target)` with a short result line (`⎿ Read 214 lines`, `⎿ +12 −2`)
+  and, in full mode, the result body (clipped);
+- `✻ Thinking…` for thinking blocks: **thinking text is not recorded** in transcripts, so it
+  can't be shown;
+- nested subagents (`spawnDepth` > 1) indented under their parent.
+
+The header shows type, model, description, status (running / done / failed) and elapsed time.
+Updates arrive one step at a time (a message, a tool call, a result), not word by word.
+
+### 5.3 Space management
+
+- The **3 most recently active** subagents get full panes; the rest collapse to one-line rows at
+  the bottom of the column. Focusing a row swaps it into a full pane.
+- A finished subagent collapses to a row after 60 s.
+- Panes default to **full** mode; `f` toggles messages only.
+
+### 5.4 Config
+
+`[subagents]`: `max_panes` (3), `collapse_finished_after` (60 s), `default_mode` (`full`).
+
+---
+
+## 6. Builds: `wi run`
+
+`wi run [--name <label>] -- <command…>` runs a command and records it for the build pane:
+
+1. Finds the task from its cwd (the task worktree folder it runs in) and creates
+   `<data>/builds/<task-id>/<timestamp>-<label>.log` plus a small `.json` (command, cwd, start,
+   end, exit code, which agent if known).
+2. Runs the command with output **passed through** to its caller unchanged (so the agent sees
+   normal output) and **teed** to the log.
+3. Exits with the command's exit code.
+
+The build pane tails the newest running log and lists recent runs with pass / fail and duration.
+**Later:** per-project stage parsing (fmt → clippy → test, with test counts), configured in
+`PROJECT.md`.
+
+The brief (§7.2) tells the orchestrator to use `wi run` and to tell its subagents to; builds run
+any other way are still visible in the subagent panes, just not in the build pane.
+
+---
+
+## 7. Agent integration
+
+### 7.1 Command line
+
+As clanker-wrangler §6.1: `claude [prompt] --add-dir … --append-system-prompt <brief>
+(--session-id | --resume) <uuid> --settings <SessionStart hook>`. The orchestrator starts in the
+task's worktree folder (`<root>/<project>/<task>/`), so `--add-dir` is needed only for the task's
+tracker folder.
+
+### 7.2 The brief
+
+Rewritten from clanker-wrangler §6.2 for projects and tasks, same structure:
+
+- **General:** you run under wolf-ide; projects, tasks and where their files live; the file
+  format; don't edit `id:` or `priority:`; don't move folders; suggest archiving when Progress is
+  all ticked; durable artefacts made in a task folder move to a permanent home.
+- **Builds:** run every build and test through `wi run -- <cmd>`, and tell every subagent you
+  spawn to do the same.
+- **This session:** which project and task, its `TASK.md`; keep **Progress** ticked as subagents
+  finish and add notes; the task's repos are the sibling folders of the cwd; other tasks in the
+  project that touch the same repos (leave them alone).
+- **Delegation:** if the project has no agents of its own, use the shipped tiers (§7.4).
+
+### 7.3 Sessions and resume
+
+As clanker-wrangler §6.3 and §8.7: chosen session ids, the `SessionStart` hook, `--resume` on
+restore, detection of cut-off turns, `panes.json` saved every 5 s and on quit. Subagent panes are
+rebuilt from transcripts on restore, not saved.
+
+### 7.4 Shipped agent tiers
+
+The repo is also a Claude Code plugin marketplace (`.claude-plugin/marketplace.json`,
+`plugin/`), generalised from kroak-time-pro's `.claude/agents` and `delegate` skill:
+
+| Agent | Model | For |
+| --- | --- | --- |
+| `scout` | Haiku | Finding things, summarising output, running checks and reporting, mechanical edits from exact instructions |
+| `builder` | Sonnet | Well-specified small changes, tests from a list, doc updates, fixing check failures |
+| `architect` | Opus | Unknown causes, design, cross-module changes, reviews, anything a builder hands back |
+
+Plus a generic **`delegate`** skill: sort by complexity, brief cold agents fully, run independent
+work in parallel worktrees, escalate rather than retry, say which agent took each task. A
+project's own agents (e.g. `kroak-*`) take precedence.
+
+---
+
+## 8. MVP scope
+
+**In:** tracker (projects and tasks), agent and shell panes, viewer and editor panes, the brief,
+task worktrees, session resume, attention flags, the task layout, subagent panes, `wi run` and the
+build pane, the shipped agent tiers.
+
+**Later:** populate, the settings pane, the generated overview, fuller archive cleanup (link
+checks), build stage parsing, GitHub issues, hooks for subagent events.
+
+**Dropped:** recurring routines and scheduling, Jira sync, remote hosting.
+
+---
+
+## 9. Milestones
+
+1. **Orchestrator + live subagent panes.** One hard-coded task: a `claude` orchestrator on a
+   Windows PTY in the main pane, and the subagent column replaying its subagents' transcripts
+   live. Proves the riskiest, most valuable parts.
+2. **Tracker and task worktrees.** Projects and tasks in the sidebar, the new-task form, worktree
+   creation, the brief.
+3. **Builds.** `wi run` and the build pane.
+4. **Persistence and polish.** Session resume, `panes.json`, attention flags, archiving, the
+   plugin with agent tiers.
+5. **Daily driver.** Edit and ship a real project in wolf-ide for a full day without switching
+   back.
