@@ -4,8 +4,24 @@
 
 - **Agent:** Claude Code (Opus 5.5)
 - **Timestamp:** 2026-12-21
-- **Branch:** `main` (design docs merged from `docs/spec`; branch off `main` for milestone 1)
-- **Status:** design complete; no code yet. Ready to start milestone 1.
+- **Branch:** `m1/scaffold` (Cargo scaffold + CI), with agent branches `m1/pty-core`,
+  `m1/transcripts`, `m1/keyprobe` stacked on it
+- **Status:** milestone 1 in progress.
+
+## Milestone 1 plan
+
+1. `m1/scaffold` (done): Cargo project, binary `wi`, module stubs, CI on windows/macos.
+   vt100 is pinned to 0.16 because tui-term 0.3.4 renders that version.
+2. In parallel:
+   - architect → `m1/pty-core`: `term` (PTY + vt100 + reader thread + kill), `keys`, `platform`,
+     `app`/`ui` event loop, orchestrator `claude --session-id <uuid>` (`WI_COMMAND` overrides).
+   - architect → `m1/transcripts`: cwd slug, incremental JSONL tailing, event model, `meta.json`,
+     subagent column model (SPEC §5.3), transcript format written into SPEC §5.
+   - builder → `m1/keyprobe`: `src/bin/keyprobe.rs` to check bare-Ctrl reporting on Windows.
+3. Then: review each branch; once the user agrees, merge them onto `m1/scaffold`. After that a
+   builder renders subagent panes from the model and wires the watcher into the event loop.
+4. M1 scope decision: no brief, no `SessionStart` hook and no resume yet, so `/clear` in the
+   orchestrator loses its subagent folder until M4.
 
 ## Objective
 
