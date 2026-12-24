@@ -4,12 +4,12 @@
 
 - **Agent:** Claude Code (Opus 5.5)
 - **Timestamp:** 2026-12-24
-- **Branch:** `m1/fixes` (local only, not pushed): `m1/scaffold` plus the merged fix branches
-  `m1/input-fixes`, `m1/render-fixes` and `m1/copy-feedback`. `m1/scaffold` is milestone 1, PR
-  https://github.com/wolfclostermann/wolf-ide/pull/1 into `main`, green on Windows and macOS.
-- **Status:** bugs 1–9 and next action 2 (copy feedback) are done on `m1/fixes`; fmt, clippy and
-  tests pass on Windows (macOS only clippy-checked locally). The user is building and
-  hand-testing `m1/fixes`; if it's good, merge it into `m1/scaffold` and push.
+- **Branch:** `m1/scaffold`, milestone 1, PR https://github.com/wolfclostermann/wolf-ide/pull/1
+  into `main`. The fix branches (`m1/input-fixes`, `m1/render-fixes`, `m1/copy-feedback`,
+  `m1/version`) were merged through `m1/fixes` into it and deleted.
+- **Status:** bugs 1–9, copy feedback, the COMMAND-mode paste notice and `wi --version` are on
+  `m1/scaffold`, hand-tested by the user in `wi`. Checks pass on Windows and (clippy) on macOS
+  arm64 with Rust 1.101.0. Waiting on PR 1's CI, then the user's call to merge it.
 
 ## Objective
 
@@ -59,8 +59,8 @@ FrameKey changed → terminal.draw → ui.rs + subagent_view.rs
 
 ## Bugs found
 
-All were traced in the code; none has been reproduced by running `wi`. **Bugs 1–9 are fixed on
-`m1/fixes`** (1–7 by architect on `m1/input-fixes`, 8–9 by builder on `m1/render-fixes`), each with
+All were traced in the code; none has been reproduced by running `wi`. **Bugs 1–9 are fixed**, merged
+into `m1/scaffold` and hand-tested by the user (1–7 by architect on `m1/input-fixes`, 8–9 by builder on `m1/render-fixes`), each with
 a regression test; 10–13 and the unconfirmed ones are open. Unverified assumptions from the bug-6
 fix, in SPEC §2.1: that conhost sends a pasted ESC as an Esc key press, and that xterm strips ESC
 from bracketed pastes by default.
@@ -157,15 +157,14 @@ copy (`cargo install --path . --bin wi`, into `~/.cargo/bin`).
 - Delegate per the `delegate` skill, as before: architect for input, PTY and threading bugs;
   builder for rendering.
 
-1. ~~Fix bugs 1–9~~ and ~~copy feedback~~: done on `m1/fixes`. The copy feedback is a 5 s
-   status-line notice (`src/notice.rs`), `Copied N characters`, and the selection flashing green
-   for 250 ms. Builder's calls for the user to confirm: the selection stays highlighted after the
-   flash, and on a narrow terminal in COMMAND mode the notice can be cut off by the key hints.
-2. **Now:** the user hand-tests `m1/fixes` (quit `wi`, `cargo install --path . --bin wi` from the
-   repo root with `m1/fixes` checked out). If good: merge `m1/fixes` into `m1/scaffold`, push, let
-   PR 1's CI run, then delete the merged `m1/input-fixes`, `m1/render-fixes`, `m1/copy-feedback`
-   and `m1/fixes` branches. If not: fix on a branch off `m1/fixes`.
-3. Merge PR 1 into `main` once CI is green and the user agrees (the user merges or says to).
+1. ~~Fix bugs 1–9~~ and ~~copy feedback~~, ~~hand test~~: done and on `m1/scaffold`. The copy
+   feedback is a 5 s status-line notice (`src/notice.rs`), `Copied N characters`, and the
+   selection flashing green for 250 ms. Accepted by the user: the selection stays highlighted
+   after the flash, and on a narrow terminal in COMMAND mode the key hints can cut off the notice.
+2. ~~`wi --version`~~: prints the build's commit, e.g. `wi 0.1.0 (755baf2 2026-12-24)` (SPEC
+   §2.2, `build.rs`, `src/version.rs`). Use it to check what an installed `wi` was built from.
+3. **Now:** merge PR 1 into `main` once CI is green and the user agrees (the user merges or says
+   to).
 4. Smaller open bugs 10–13 (panic hook, raw mode on failed start, transcript reset, selection
    text read on release).
 5. Milestone 2 (SPEC §9): tracker and task worktrees, the sidebar, the new-task form, the brief.
