@@ -137,9 +137,27 @@ well covered; bug 2 can be tested in `State::route` as it stands.
 
 ## Next actions
 
-1. Fix bugs 1–5 (and the cheap smaller ones) on a branch off `m1/scaffold`, with tests.
-2. Show visual feedback when a selection is copied (a transient status-line notice and a brief
-   flash of the selection), for subagent panes and `wi`'s own selections in the main pane. The
-   user asked for this: Claude Code shows feedback when it copies, `wi` doesn't.
-3. Merge the milestone 1 PR into `main` once CI is green and the user agrees.
+The next session runs **inside `wi`** (dogfooding), started from the repo root with the installed
+copy (`cargo install --path . --bin wi`, into `~/.cargo/bin`).
+
+- **Branch from `m1/scaffold`**, not `main`: `main` doesn't have milestone 1 until
+  https://github.com/wolfclostermann/wolf-ide/pull/1 is merged. Stack new branches on
+  `m1/scaffold` and open their PRs against it, or against `main` once PR 1 is in.
+- **Don't build over the running `wi`:** `cargo build` writes `target\`, which is fine. Only
+  `cargo install` replaces the running `~/.cargo/bin/wi.exe`, and Windows refuses while it runs.
+  The user quits `wi` to re-install.
+- **Limits of running in `wi`:** no `/clear` (it disconnects the subagent column), and no resume
+  inside `wi` yet (`claude --resume <session-id>` in a plain terminal recovers a session).
+- Delegate per the `delegate` skill, as before: architect for input, PTY and threading bugs;
+  builder for rendering.
+
+1. Fix bugs 1–5 above (input and the event loop, so architect), with tests, plus the cheap smaller
+   ones (6–9 are rendering and paste, builder-sized). Ask the user about the COMMAND-mode paste
+   question.
+2. Show visual feedback when a selection is copied: a transient status-line notice
+   (`Copied N characters`, five seconds as clanker-wrangler's notices) and a brief flash of the
+   selection, for subagent panes and `wi`'s own selections in the main pane. The user asked for
+   this: Claude Code shows feedback when it copies, `wi` doesn't.
+3. Merge PR 1 into `main` once CI is green and the user agrees (the user merges or says to).
 4. Milestone 2 (SPEC §9): tracker and task worktrees, the sidebar, the new-task form, the brief.
+   Plan it and split it between agents first.
