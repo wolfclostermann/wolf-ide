@@ -6,9 +6,12 @@ use ratatui::crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEven
 use ratatui::layout::{Position, Rect};
 use vt100::MouseProtocolMode;
 
-use super::{App, Mode};
+use std::time::Instant;
+
+use super::{App, FLASH, Mode};
 use crate::clipboard;
 use crate::mouse::{self, Cell, WHEEL_LINES};
+use crate::notice;
 use crate::selection::{self, Selection};
 use crate::subagent_view::{self, Region};
 
@@ -65,8 +68,17 @@ pub struct State {
     drag: Option<Drag>,
     /// The left button is down on a selection.
     selecting: bool,
-    /// A press went to the program; its drags and release follow it there even outside the pane.
-    forwarding: bool,
+    /// Buttons pressed on the program (bits by [`button_bit`]): while any is down, drags,
+    /// presses and releases follow them there even outside the pane.
+    forwarding: u8,
+}
+
+fn button_bit(button: MouseButton) -> u8 {
+    match button {
+        MouseButton::Left => 1,
+        MouseButton::Right => 2,
+        MouseButton::Middle => 4,
+    }
 }
 
 impl State {
@@ -129,20 +141,27 @@ impl State {
             }
         }
 
-        if self.forwarding {
+        if self.forwarding != 0 {
+            let clamped = || {
+                vec![Action::Forward(mouse::clamped(
+                    main_inner, ev.column, ev.row,
+                ))]
+            };
             match ev.kind {
-                Drag(_) => {
-                    return vec![Action::Forward(mouse::clamped(
-                        main_inner, ev.column, ev.row,
-                    ))];
+                Drag(_) => return clamped(),
+                // Another button joins the drag; forwarding lasts until the last is released.
+                Down(button) => {
+                    self.forwarding |= button_bit(button);
+                    return clamped();
                 }
-                Up(_) => {
-                    self.forwarding = false;
-                    return vec![Action::Forward(mouse::clamped(
-                        main_inner, ev.column, ev.row,
-                    ))];
+                Up(button) => {
+                    self.forwarding &= !button_bit(button);
+                    return clamped();
                 }
-                _ => self.forwarding = false,
+                // The wheel is routed as usual, and the drag goes on.
+                ScrollUp | ScrollDown | ScrollLeft | ScrollRight => {}
+                // A move with no button down: a release was missed (outside the window).
+                Moved => self.forwarding = 0,
             }
         }
 
@@ -161,7 +180,9 @@ impl State {
                 pane.mode != MouseProtocolMode::None && !ev.modifiers.contains(KeyModifiers::SHIFT);
             if program {
                 if let Some(cell) = cell {
-                    self.forwarding = matches!(ev.kind, Down(_));
+                    if let Down(button) = ev.kind {
+                        self.forwarding |= button_bit(button);
+                    }
                     actions.push(Action::Forward(cell));
                 }
                 return actions;
@@ -220,7 +241,7 @@ impl State {
 }
 
 impl App {
-    pub(super) fn handle_mouse(&mut self, ev: MouseEvent) {
+    pub(super) fn handle_mouse(&mut self, ev: MouseEvent, now: Instant) {
         let Some(areas) = self.areas else { return };
         let pane = {
             let parser = self.term.parser();
@@ -234,11 +255,11 @@ impl App {
             .mouse
             .route(&ev, areas.main, areas.main_inner(), &self.regions, pane);
         for action in actions {
-            self.apply(&ev, action);
+            self.apply(&ev, action, now);
         }
     }
 
-    fn apply(&mut self, ev: &MouseEvent, action: Action) {
+    fn apply(&mut self, ev: &MouseEvent, action: Action, now: Instant) {
         match action {
             Action::Forward(cell) => {
                 let bytes = {
@@ -302,8 +323,10 @@ impl App {
                         None => String::new(),
                     },
                 };
-                if !text.is_empty() {
+                if let Some(message) = notice::copied(&text) {
                     self.to_terminal.extend(clipboard::osc52(&text));
+                    self.notices.show(message, now);
+                    self.flash_until = Some(now + FLASH);
                 }
                 self.view_seq += 1;
             }
@@ -420,6 +443,75 @@ mod tests {
                 id: "a".into(),
                 delta: -3
             }]
+        );
+    }
+
+    #[test]
+    fn the_wheel_during_a_forwarded_drag_keeps_the_release_with_the_program() {
+        let mut s = State::default();
+        route(&mut s, ev(Down(LEFT), 5, 3, NONE), mouse_mode());
+        // The wheel over the pane goes to the program, over the column to wi, as usual.
+        assert_eq!(
+            route(&mut s, ev(ScrollUp, 5, 3, NONE), mouse_mode()),
+            vec![Action::Forward(cell(2, 4))]
+        );
+        assert_eq!(
+            route(&mut s, ev(ScrollUp, 45, 3, NONE), mouse_mode()),
+            vec![Action::ScrollSubagent {
+                id: "a".into(),
+                delta: -3
+            }]
+        );
+        // The drag and its release outside the pane still reach the program.
+        assert_eq!(
+            route(&mut s, ev(Drag(LEFT), 45, 3, NONE), mouse_mode()),
+            vec![Action::Forward(cell(2, 37))]
+        );
+        assert_eq!(
+            route(&mut s, ev(Up(LEFT), 45, 3, NONE), mouse_mode()),
+            vec![Action::Forward(cell(2, 37))]
+        );
+        // Then the column is wi's again.
+        assert_eq!(
+            route(&mut s, ev(Down(LEFT), 45, 3, NONE), mouse_mode()),
+            vec![Action::Focus("a".into())]
+        );
+    }
+
+    #[test]
+    fn forwarding_lasts_until_the_last_button_is_released() {
+        let mut s = State::default();
+        let right = MouseButton::Right;
+        route(&mut s, ev(Down(LEFT), 5, 3, NONE), mouse_mode());
+        // A second press outside the pane joins the drag.
+        assert_eq!(
+            route(&mut s, ev(Down(right), 45, 3, NONE), mouse_mode()),
+            vec![Action::Forward(cell(2, 37))]
+        );
+        assert_eq!(
+            route(&mut s, ev(Up(LEFT), 45, 3, NONE), mouse_mode()),
+            vec![Action::Forward(cell(2, 37))]
+        );
+        // The right button is still down: its release goes to the program too.
+        assert_eq!(
+            route(&mut s, ev(Up(right), 45, 4, NONE), mouse_mode()),
+            vec![Action::Forward(cell(3, 37))]
+        );
+        assert_eq!(
+            route(&mut s, ev(Down(LEFT), 45, 3, NONE), mouse_mode()),
+            vec![Action::Focus("a".into())]
+        );
+    }
+
+    #[test]
+    fn a_move_with_no_button_ends_forwarding() {
+        let mut s = State::default();
+        route(&mut s, ev(Down(LEFT), 5, 3, NONE), mouse_mode());
+        // The release was missed; a plain move over the column is wi's.
+        assert_eq!(route(&mut s, ev(Moved, 45, 3, NONE), mouse_mode()), vec![]);
+        assert_eq!(
+            route(&mut s, ev(Down(LEFT), 45, 3, NONE), mouse_mode()),
+            vec![Action::Focus("a".into())]
         );
     }
 

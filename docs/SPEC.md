@@ -79,13 +79,21 @@ PTY details settled in milestone 1:
     does not pass `CSI ? 9001 h/l` on to the terminal.
   - Records are read with `ReadConsoleInputW`: key-down characters are the VT input; records the
     console did not translate (window size, focus, and in the fallback below releases and bare
-    modifiers) are decoded directly.
+    modifiers) are decoded directly. Each poll first reads everything queued (in batches of 128),
+    even with a zero timeout, and only then settles a sequence that has waited past its timeout,
+    so a slow frame between two reads can't split a sequence whose rest is already queued
+    (`platform::input_poll`, tested on every platform).
   - **Pastes:** `wi` enables bracketed paste; both Windows Terminal and conhost's own paste then
     wrap the text in `CSI 200 ~` … `CSI 201 ~`. In win32-input-mode the markers arrive as
     injected text (`Vk` 0) and the pasted characters as key presses (a CRLF as one Enter, LF as
     Ctrl+Enter); the parser collects the characters of every key press between the markers into
-    one `Event::Paste`. A paste split across reads is joined; one whose end marker never comes is
-    delivered after 1 s of quiet.
+    one `Event::Paste`. Each key press is one line break, so both Enter and Ctrl+Enter become CR
+    (a CRLF line followed by an LF one keeps both breaks, not one CRLF). Only injected text can
+    end a paste: an end marker inside the pasted text arrives as key presses and stays text. In
+    plain VT input (the fallback below, and macOS) the two can't be told apart, so the first
+    `CSI 201 ~` ends the paste, as for any terminal program; terminals are expected to keep it out
+    of pasted text (xterm, for one, strips ESC from bracketed pastes by default). A paste split
+    across reads is joined; one whose end marker never comes is delivered after 1 s of quiet.
   - **Fallback** (a conhost without win32-input-mode): plain VT input, decoded the same way
     (`CSI` / `SS3` keys with xterm modifiers, `ESC` prefix as Alt, control bytes as Ctrl). A lone
     `ESC` counts as the Esc key after 30 ms of quiet, or at once when the next record arrives.
@@ -101,6 +109,16 @@ PTY details settled in milestone 1:
     calls.
 - `keyprobe` reads through the same seam (`--crossterm` for crossterm's reader, `--mouse` for
   mouse reports).
+
+### 2.2 Version
+
+`wi --version` / `-V` prints `wi <version> (<short hash>[-dirty] <commit date>)`, e.g.
+`wi 0.1.0 (bc7c128 2026-12-24)`, so an installed binary can be traced to its commit. `-dirty`
+means tracked files had uncommitted changes at build time. Without git, or outside a checkout, it
+prints `wi 0.1.0 (unknown commit)`; the build never fails over git. `build.rs` runs `git` (no
+dependencies), sets `WI_GIT_*` env vars and reruns when HEAD, the branch ref, `packed-refs`, the
+index or the sources change (paths come from `git rev-parse`, as `.git` is a file in worktrees).
+The flag is checked first in `main()`, before the terminal is touched; other arguments are ignored.
 
 ---
 
@@ -250,7 +268,9 @@ Key encoding beyond clanker-wrangler §4.4 (settled in milestone 1):
 - **AltGr** arrives on Windows as Ctrl+Alt; Ctrl+Alt with a non-letter (`@`, `\`, `{`, …) types the
   character as is. Ctrl+Alt+letter stays a chord (`ESC` + control byte).
 - Key **releases** (reported on Windows) are ignored.
-- **Pastes**: line endings become CR; inside bracketed paste any `ESC[201~` in the text is dropped.
+- **Pastes**: line endings become CR, one per line break; inside bracketed paste any `ESC[201~`
+  in the text is dropped. Where the terminal's end marker can be told from pasted text (Windows,
+  §2.1 "Terminal input") one inside the text doesn't end the paste.
   On Windows a paste is recognised by reading the console's VT input (§2.1 "Terminal input").
 - **AltGr and double-tap Ctrl:** AltGr reports a Left Ctrl press before the Right Alt press, so
   the double-tap detector must not count a Ctrl press followed by Right Alt (unverified on a real
@@ -271,6 +291,9 @@ scrolled Claude Code's prompt history instead of the pane.
   wheel; 1002 also drags; 1003 also motion) and encoding (SGR, or the legacy byte encoding, which
   drops events past column / row 223; UTF-8 1005). After a press, its drags and release follow it
   to the program even outside the pane, clamped to the edge, so the program never misses a release.
+  This lasts until every button pressed on the program is released (a second press mid-drag is
+  forwarded too); the wheel meanwhile is routed as usual and doesn't end it. A plain move (no
+  button down) means a release was missed and ends it.
   Forwarding an event returns the view to live first. **Shift** takes the mouse back for `wi`
   (wheel scrolls, drag selects); in Windows Terminal Shift is the terminal's own bypass, so this
   only matters in terminals that pass Shift+mouse through.
@@ -299,6 +322,12 @@ scrolled Claude Code's prompt history instead of the pane.
   blanks dropped), or from the subagent pane's drawn lines. A click without movement selects
   nothing. The highlight stays until the next click or input to the pane. A missed release (button
   let go outside the window) ends the selection at the next plain move or press.
+- **Feedback.** A **notice** is a message in the bottom status line for 5 s; a newer one replaces
+  it. It and its expiry are part of the frame key, so showing and clearing each redraw. Copying a
+  non-empty selection shows `Copied N characters` (`Copied 1 character`; N counts characters, not
+  bytes), and flashes the selected cells (reverse video, green) for 250 ms before they settle into
+  the usual highlight; an empty copy shows nothing. A paste in COMMAND mode is still dropped, with
+  the notice `Paste ignored in COMMAND mode`. Code: `notice`.
 - **OSC 52 from panes** (clanker-wrangler §3.3): vt100 0.16's `copy_to_clipboard` callback collects
   a program's clipboard writes; each tick forwards them to the real terminal, after checking the
   selector (`cpqs0-7`) and data (base64 characters only) so a pane can't smuggle other sequences

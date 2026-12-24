@@ -17,6 +17,7 @@ use ratatui::layout::Rect;
 use crate::clipboard;
 use crate::input;
 use crate::keys;
+use crate::notice::Notices;
 use crate::selection::Selection;
 use crate::session::{self, Launch};
 use crate::subagent::{Column, Config as ColumnConfig, Status as AgentStatus};
@@ -29,6 +30,8 @@ use crate::ui;
 pub const SCROLLBACK: usize = 10_000;
 /// How long to wait for input before the next tick.
 const EVENT_POLL: Duration = Duration::from_millis(50);
+/// How long a copied selection flashes (SPEC §4.4 "Feedback").
+pub const FLASH: Duration = Duration::from_millis(250);
 /// Redraw at least this often while idle (clocks, file changes).
 const IDLE_REDRAW: Duration = Duration::from_secs(1);
 /// Transcript poll interval while something is running (SPEC §5.1).
@@ -58,6 +61,11 @@ pub struct FrameKey {
     pub clocks: u64,
     /// Bumped when the mouse changes what is shown (scrolling, selection).
     pub view_seq: u64,
+    /// Which status-line notice is showing (`None`: none), so one appearing, being replaced and
+    /// expiring each redraw.
+    pub notice: Option<u64>,
+    /// The copied selection is flashing.
+    pub flash: bool,
 }
 
 /// How often to poll the subagent transcripts: fast while a subagent or the orchestrator is
@@ -90,6 +98,9 @@ pub struct App {
     view_seq: u64,
     /// Bytes for the real terminal (OSC 52 clipboard writes), written by the event loop.
     to_terminal: Vec<u8>,
+    notices: Notices,
+    /// The selection flashes until then (set when it is copied).
+    flash_until: Option<Instant>,
 }
 
 impl App {
@@ -116,6 +127,8 @@ impl App {
             mouse: mouse::State::default(),
             view_seq: 0,
             to_terminal: Vec::new(),
+            notices: Notices::default(),
+            flash_until: None,
         })
     }
 
@@ -162,6 +175,16 @@ impl App {
         self.mouse.selection()
     }
 
+    /// The status-line notice to show at `now`.
+    pub fn notice(&self, now: Instant) -> Option<&str> {
+        self.notices.text(now)
+    }
+
+    /// Whether the selection is flashing after a copy, at `now`.
+    pub fn flashing(&self, now: Instant) -> bool {
+        self.flash_until.is_some_and(|t| now < t)
+    }
+
     fn poll_column(&mut self, now: Instant) {
         let fast = self.column.any_running() || self.term.status() == Status::Working;
         let since = self.last_poll.map(|t| now.saturating_duration_since(t));
@@ -193,6 +216,11 @@ impl App {
     }
 
     pub fn frame_key(&self) -> FrameKey {
+        self.frame_key_at(Instant::now())
+    }
+
+    /// The frame key for a frame drawn at `now`.
+    pub fn frame_key_at(&self, now: Instant) -> FrameKey {
         FrameKey {
             output_seq: self.term.output_seq(),
             status: self.term.status(),
@@ -201,6 +229,8 @@ impl App {
             column_seq: self.column_seq,
             clocks: self.running_seconds(),
             view_seq: self.view_seq,
+            notice: self.notices.key(now),
+            flash: self.flashing(now),
         }
     }
 
@@ -223,6 +253,11 @@ impl App {
     }
 
     pub fn handle_event(&mut self, event: Event) {
+        self.handle_event_at(event, Instant::now());
+    }
+
+    /// Handle `event` arriving at `now`.
+    pub fn handle_event_at(&mut self, event: Event, now: Instant) {
         match event {
             Event::Key(key) if keys::is_press(&key) => self.handle_key(key),
             Event::Paste(text) if self.mode == Mode::Insert => {
@@ -230,7 +265,9 @@ impl App {
                 let bracketed = self.term.parser().screen().bracketed_paste();
                 self.term.write(keys::encode_paste(&text, bracketed));
             }
-            Event::Mouse(ev) => self.handle_mouse(ev),
+            // COMMAND-mode keys drive the UI, so a paste goes nowhere; say so (SPEC §4.4).
+            Event::Paste(_) => self.notices.show("Paste ignored in COMMAND mode", now),
+            Event::Mouse(ev) => self.handle_mouse(ev, now),
             _ => {}
         }
     }
@@ -250,9 +287,14 @@ impl App {
                 if keys::is_command_key(&key) {
                     self.mode = Mode::Command;
                 } else {
-                    self.typed_into_pane();
                     let app_cursor = self.term.parser().screen().application_cursor();
-                    self.term.write(keys::encode_key(&key, app_cursor));
+                    let bytes = keys::encode_key(&key, app_cursor);
+                    // Only a key that reaches the pane ends scrollback and the selection (SPEC
+                    // §4.4): a bare Shift / Ctrl / Alt encodes to nothing.
+                    if !bytes.is_empty() {
+                        self.typed_into_pane();
+                        self.term.write(bytes);
+                    }
                 }
             }
             Mode::Command => {
@@ -300,6 +342,17 @@ pub fn needs_draw(
     forced || last != Some(key) || since_draw >= IDLE_REDRAW
 }
 
+/// The key of the frame just drawn, from the keys taken `before` and `after` drawing. Resizing
+/// inside the draw may change the key, so it is taken again afterwards; but output parsed after
+/// the pane was rendered must not count as drawn, so the output count is the one from before
+/// (the screen rendered holds at least that much output).
+pub fn drawn_key(before: &FrameKey, after: FrameKey) -> FrameKey {
+    FrameKey {
+        output_seq: before.output_seq,
+        ..after
+    }
+}
+
 /// The event loop. `reset_modes` re-sends the terminal modes after a resize (which may mean a
 /// new terminal after a reattach).
 pub fn run<B: Backend>(
@@ -325,8 +378,7 @@ where
                 app.layout_frame(&areas, now);
                 ui::draw(frame, app, &areas, now);
             })?;
-            // Resizing may have changed the key; take it after drawing.
-            last_key = Some(app.frame_key());
+            last_key = Some(drawn_key(&key, app.frame_key()));
             last_draw = Instant::now();
             forced = false;
         }
@@ -372,9 +424,169 @@ mod tests {
             column_seq: 0,
             clocks: 0,
             view_seq: 0,
+            notice: None,
+            flash: false,
         }
     }
 
+    /// Bare modifiers (reported on Windows) send nothing, so they leave scrollback and the
+    /// selection alone; a key that reaches the pane ends both (SPEC §4.4).
+    #[test]
+    fn only_keys_sent_to_the_pane_end_scrollback_and_the_selection() {
+        use ratatui::crossterm::event::{
+            KeyEventKind, KeyModifiers, ModifierKeyCode, MouseButton, MouseEvent, MouseEventKind,
+        };
+        let cwd = std::env::current_dir().unwrap();
+        let screen = Rect::new(0, 0, 120, 40);
+        let program = crate::platform::shell::echoing_program().join(" ");
+        let mut app = App::new(&cwd, screen, Some(&program)).unwrap();
+        app.layout_frame(&ui::layout(screen), SystemTime::now());
+        {
+            let mut parser = app.term.parser();
+            for i in 0..100 {
+                parser.process(format!("line {i}\r\n").as_bytes());
+            }
+        }
+        app.term.scroll(10);
+        let mouse = |kind, column, row| {
+            Event::Mouse(MouseEvent {
+                kind,
+                column,
+                row,
+                modifiers: KeyModifiers::NONE,
+            })
+        };
+        app.handle_event(mouse(MouseEventKind::Down(MouseButton::Left), 3, 3));
+        app.handle_event(mouse(MouseEventKind::Drag(MouseButton::Left), 9, 4));
+        assert!(app.selection().is_some());
+        assert!(app.term.parser().screen().scrollback() > 0);
+
+        for m in [
+            ModifierKeyCode::LeftShift,
+            ModifierKeyCode::LeftControl,
+            ModifierKeyCode::RightAlt,
+        ] {
+            let mods = KeyModifiers::SHIFT | KeyModifiers::CONTROL | KeyModifiers::ALT;
+            let key = KeyEvent::new_with_kind(KeyCode::Modifier(m), mods, KeyEventKind::Press);
+            app.handle_event(Event::Key(key));
+        }
+        assert!(
+            app.selection().is_some(),
+            "a bare modifier kept the selection"
+        );
+        assert!(
+            app.term.parser().screen().scrollback() > 0,
+            "a bare modifier kept the view scrolled"
+        );
+
+        app.handle_event(Event::Key(KeyEvent::new(
+            KeyCode::Char('x'),
+            KeyModifiers::NONE,
+        )));
+        assert!(app.selection().is_none());
+        assert_eq!(app.term.parser().screen().scrollback(), 0);
+        if let Some(h) = app.close() {
+            h.join().unwrap();
+        }
+    }
+
+    fn test_app() -> App {
+        let cwd = std::env::current_dir().unwrap();
+        let screen = Rect::new(0, 0, 120, 40);
+        let program = crate::platform::shell::echoing_program().join(" ");
+        let mut app = App::new(&cwd, screen, Some(&program)).unwrap();
+        app.layout_frame(&ui::layout(screen), SystemTime::now());
+        app
+    }
+
+    fn finish(app: App) {
+        if let Some(h) = app.close() {
+            h.join().unwrap();
+        }
+    }
+
+    /// A paste in COMMAND mode is dropped with a notice, and nothing reaches the pane.
+    #[test]
+    fn a_paste_in_command_mode_shows_a_notice_and_sends_nothing() {
+        let mut app = test_app();
+        app.mode = Mode::Command;
+        let t0 = Instant::now();
+        let before = app.frame_key_at(t0);
+        app.handle_event_at(Event::Paste("pasted-marker".into()), t0);
+        assert_eq!(app.notice(t0), Some("Paste ignored in COMMAND mode"));
+        assert_ne!(app.frame_key_at(t0), before, "the notice redraws");
+        assert_eq!(
+            app.frame_key_at(t0 + crate::notice::LIFETIME),
+            before,
+            "expiry redraws"
+        );
+        // An echoing program would show anything written to it.
+        std::thread::sleep(Duration::from_millis(300));
+        let screen = app.term.parser().screen().contents();
+        assert!(!screen.contains("pasted-marker"), "nothing was written");
+        finish(app);
+    }
+
+    /// Releasing a selection copies it, says how much, and flashes the cells for a moment.
+    #[test]
+    fn copying_a_selection_shows_a_notice_and_flashes() {
+        use ratatui::crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+        let mut app = test_app();
+        app.term.parser().process(b"abcdefghij\r\n");
+        let t0 = Instant::now();
+        let mouse = |kind, column| {
+            Event::Mouse(MouseEvent {
+                kind,
+                column,
+                row: 1,
+                modifiers: KeyModifiers::NONE,
+            })
+        };
+        let before = app.frame_key_at(t0);
+        app.handle_event_at(mouse(MouseEventKind::Down(MouseButton::Left), 1), t0);
+        app.handle_event_at(mouse(MouseEventKind::Drag(MouseButton::Left), 4), t0);
+        assert_eq!(app.notice(t0), None, "nothing is copied before release");
+        app.handle_event_at(mouse(MouseEventKind::Up(MouseButton::Left), 4), t0);
+        assert_eq!(app.notice(t0), Some("Copied 4 characters"));
+        assert!(!app.take_terminal_output().is_empty(), "OSC 52 written");
+        assert!(app.flashing(t0));
+        let shown = app.frame_key_at(t0);
+        assert!(shown.flash && shown.notice.is_some());
+        assert_ne!(shown, before);
+
+        let flash_over = app.frame_key_at(t0 + FLASH);
+        assert!(!flash_over.flash && flash_over.notice.is_some());
+        assert_ne!(flash_over, shown, "the flash ending redraws");
+        let gone = app.frame_key_at(t0 + crate::notice::LIFETIME);
+        assert!(gone.notice.is_none());
+        assert_ne!(gone, flash_over, "the notice expiring redraws");
+        finish(app);
+    }
+
+    /// A click without movement copies nothing and says nothing.
+    #[test]
+    fn an_empty_copy_shows_no_notice() {
+        use ratatui::crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+        let mut app = test_app();
+        let t0 = Instant::now();
+        for kind in [
+            MouseEventKind::Down(MouseButton::Left),
+            MouseEventKind::Up(MouseButton::Left),
+        ] {
+            app.handle_event_at(
+                Event::Mouse(MouseEvent {
+                    kind,
+                    column: 3,
+                    row: 3,
+                    modifiers: KeyModifiers::NONE,
+                }),
+                t0,
+            );
+        }
+        assert_eq!(app.notice(t0), None);
+        assert!(!app.flashing(t0));
+        finish(app);
+    }
     #[test]
     fn polls_fast_when_busy_and_slow_when_idle() {
         let ms = Duration::from_millis;
@@ -397,6 +609,19 @@ mod tests {
         let mut clock = k.clone();
         clock.clocks = 1;
         assert!(needs_draw(&clock, Some(&k), short, false));
+    }
+
+    #[test]
+    fn output_arriving_during_a_draw_is_drawn_next_pass() {
+        let short = Duration::from_millis(100);
+        let before = key(1, Status::Idle);
+        // Output parsed while the frame was being drawn, and a resize changed the status.
+        let after = key(2, Status::Working);
+        let drawn = drawn_key(&before, after.clone());
+        assert_eq!(drawn.output_seq, 1);
+        assert_eq!(drawn.status, Status::Working);
+        assert!(needs_draw(&after, Some(&drawn), short, false));
+        assert!(!needs_draw(&drawn, Some(&drawn), short, false));
     }
 
     #[test]
