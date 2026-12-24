@@ -6,7 +6,10 @@
 - **Timestamp:** 2026-12-24
 - **Branch:** `m1/scaffold` (milestone 1, PR into `main`); `m1/mouse` stacked on it, awaiting the
   user's hand test
-- **Status:** milestone 1 functionally complete; the repo is public on GitHub, CI runs on the PR.
+- **Status:** milestone 1 functionally complete. Public repo
+  https://github.com/wolfclostermann/wolf-ide; PR https://github.com/wolfclostermann/wolf-ide/pull/1
+  is green on Windows and macOS. Test build of `m1/mouse`:
+  `.claude/worktrees/mouse/target/release/wi.exe`.
 
 ## Objective
 
@@ -38,6 +41,9 @@ read-only panes for each subagent and a live build pane. Full spec: `docs/SPEC.m
 - No `SessionStart` hook yet: `/clear` in the orchestrator loses the subagent folder until M4.
 - Nested subagent (spawnDepth > 1) parent linking is unverified against real data.
 - With mouse capture on, Windows Terminal's own selection needs Shift.
+- CI's stable Rust can be newer than the local one, with new clippy lints: run `rustup update
+  stable` before the checks. GitHub's macOS arm64 runners sometimes aren't available; re-run
+  the job (`gh run rerun <id> --failed`), or switch to `macos-15-intel` if it keeps happening.
 
 ## Next actions
 
