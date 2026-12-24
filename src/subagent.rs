@@ -364,12 +364,9 @@ impl Column {
             stack.extend(children.into_iter().rev().map(|c| (c, depth + 1)));
         }
         // A parent cycle (malformed data) leaves agents unvisited: show them anyway.
-        for i in 0..self.agents.len() {
+        for (i, agent) in self.agents.iter().enumerate() {
             if !seen.contains(&i) {
-                out.push((
-                    i,
-                    self.agents[i].meta.spawn_depth.saturating_sub(1) as usize,
-                ));
+                out.push((i, agent.meta.spawn_depth.saturating_sub(1) as usize));
             }
         }
         out

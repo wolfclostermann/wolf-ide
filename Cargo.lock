@@ -1916,7 +1916,6 @@ dependencies = [
  "directories",
  "portable-pty",
  "ratatui",
- "serde",
  "serde_json",
  "tui-term",
  "uuid",
