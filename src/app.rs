@@ -250,9 +250,14 @@ impl App {
                 if keys::is_command_key(&key) {
                     self.mode = Mode::Command;
                 } else {
-                    self.typed_into_pane();
                     let app_cursor = self.term.parser().screen().application_cursor();
-                    self.term.write(keys::encode_key(&key, app_cursor));
+                    let bytes = keys::encode_key(&key, app_cursor);
+                    // Only a key that reaches the pane ends scrollback and the selection (SPEC
+                    // §4.4): a bare Shift / Ctrl / Alt encodes to nothing.
+                    if !bytes.is_empty() {
+                        self.typed_into_pane();
+                        self.term.write(bytes);
+                    }
                 }
             }
             Mode::Command => {
@@ -372,6 +377,67 @@ mod tests {
             column_seq: 0,
             clocks: 0,
             view_seq: 0,
+        }
+    }
+
+    /// Bare modifiers (reported on Windows) send nothing, so they leave scrollback and the
+    /// selection alone; a key that reaches the pane ends both (SPEC §4.4).
+    #[test]
+    fn only_keys_sent_to_the_pane_end_scrollback_and_the_selection() {
+        use ratatui::crossterm::event::{
+            KeyEventKind, KeyModifiers, ModifierKeyCode, MouseButton, MouseEvent, MouseEventKind,
+        };
+        let cwd = std::env::current_dir().unwrap();
+        let screen = Rect::new(0, 0, 120, 40);
+        let program = crate::platform::shell::echoing_program().join(" ");
+        let mut app = App::new(&cwd, screen, Some(&program)).unwrap();
+        app.layout_frame(&ui::layout(screen), SystemTime::now());
+        {
+            let mut parser = app.term.parser();
+            for i in 0..100 {
+                parser.process(format!("line {i}\r\n").as_bytes());
+            }
+        }
+        app.term.scroll(10);
+        let mouse = |kind, column, row| {
+            Event::Mouse(MouseEvent {
+                kind,
+                column,
+                row,
+                modifiers: KeyModifiers::NONE,
+            })
+        };
+        app.handle_event(mouse(MouseEventKind::Down(MouseButton::Left), 3, 3));
+        app.handle_event(mouse(MouseEventKind::Drag(MouseButton::Left), 9, 4));
+        assert!(app.selection().is_some());
+        assert!(app.term.parser().screen().scrollback() > 0);
+
+        for m in [
+            ModifierKeyCode::LeftShift,
+            ModifierKeyCode::LeftControl,
+            ModifierKeyCode::RightAlt,
+        ] {
+            let mods = KeyModifiers::SHIFT | KeyModifiers::CONTROL | KeyModifiers::ALT;
+            let key = KeyEvent::new_with_kind(KeyCode::Modifier(m), mods, KeyEventKind::Press);
+            app.handle_event(Event::Key(key));
+        }
+        assert!(
+            app.selection().is_some(),
+            "a bare modifier kept the selection"
+        );
+        assert!(
+            app.term.parser().screen().scrollback() > 0,
+            "a bare modifier kept the view scrolled"
+        );
+
+        app.handle_event(Event::Key(KeyEvent::new(
+            KeyCode::Char('x'),
+            KeyModifiers::NONE,
+        )));
+        assert!(app.selection().is_none());
+        assert_eq!(app.term.parser().screen().scrollback(), 0);
+        if let Some(h) = app.close() {
+            h.join().unwrap();
         }
     }
 
