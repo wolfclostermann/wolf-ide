@@ -305,6 +305,17 @@ pub fn needs_draw(
     forced || last != Some(key) || since_draw >= IDLE_REDRAW
 }
 
+/// The key of the frame just drawn, from the keys taken `before` and `after` drawing. Resizing
+/// inside the draw may change the key, so it is taken again afterwards; but output parsed after
+/// the pane was rendered must not count as drawn, so the output count is the one from before
+/// (the screen rendered holds at least that much output).
+pub fn drawn_key(before: &FrameKey, after: FrameKey) -> FrameKey {
+    FrameKey {
+        output_seq: before.output_seq,
+        ..after
+    }
+}
+
 /// The event loop. `reset_modes` re-sends the terminal modes after a resize (which may mean a
 /// new terminal after a reattach).
 pub fn run<B: Backend>(
@@ -330,8 +341,7 @@ where
                 app.layout_frame(&areas, now);
                 ui::draw(frame, app, &areas, now);
             })?;
-            // Resizing may have changed the key; take it after drawing.
-            last_key = Some(app.frame_key());
+            last_key = Some(drawn_key(&key, app.frame_key()));
             last_draw = Instant::now();
             forced = false;
         }
@@ -463,6 +473,19 @@ mod tests {
         let mut clock = k.clone();
         clock.clocks = 1;
         assert!(needs_draw(&clock, Some(&k), short, false));
+    }
+
+    #[test]
+    fn output_arriving_during_a_draw_is_drawn_next_pass() {
+        let short = Duration::from_millis(100);
+        let before = key(1, Status::Idle);
+        // Output parsed while the frame was being drawn, and a resize changed the status.
+        let after = key(2, Status::Working);
+        let drawn = drawn_key(&before, after.clone());
+        assert_eq!(drawn.output_seq, 1);
+        assert_eq!(drawn.status, Status::Working);
+        assert!(needs_draw(&after, Some(&drawn), short, false));
+        assert!(!needs_draw(&drawn, Some(&drawn), short, false));
     }
 
     #[test]
