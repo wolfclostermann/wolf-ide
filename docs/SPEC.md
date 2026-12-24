@@ -49,6 +49,20 @@ Built and used on **Windows first**; macOS compiles and runs its tests in CI fro
 | Double-tap Ctrl via kitty keyboard protocol | Kept where the terminal reports bare modifier presses; verify Windows Terminal with a `keyprobe` binary. `Ctrl-a` always works. |
 | `open` / `xdg-open` | `open` on macOS, `start` (via `cmd /c start ""`) on Windows. |
 
+PTY details settled in milestone 1:
+
+- **Terminal queries are answered.** ConPTY asks for the cursor position (`CSI 6 n`) when a
+  pseudoconsole starts and runs nothing until it gets an answer. Every pane therefore answers
+  `CSI 6 n` (cursor position), `CSI 5 n` (`CSI 0 n`) and primary device attributes `CSI c`
+  (`CSI ? 1 ; 2 c`, a VT100, so a program probing for newer keyboard protocols falls back to legacy
+  keys at once). Other queries go unanswered.
+- **Exit is polled too.** ConPTY gives the reader no EOF when the child exits, only when the
+  pseudoconsole closes, so each tick also asks the child handle (non-blocking); that gives the exit
+  code. On drop, a short-lived thread kills, waits, and only then closes the PTY (closing a ConPTY
+  can block).
+- **Input goes through a writer thread** per pane, so a program that stops reading can't stall the
+  UI.
+
 ---
 
 ## 3. Data model and files
@@ -131,7 +145,7 @@ From `directories` (per OS). As clanker-wrangler §9: `config.toml`, `panes.json
 `sessions/<pane-key>.json`, `recent.toml`, `crash.log`; plus `builds/` (§6).
 
 Config sections: top level (`projects_root`, `scan_depth`, `command`, `restore_panes`,
-`scrollback`), `[keys]`, `[layout]`, `[worktrees]` (`root`, `branch_prefix` = `wolf/`),
+`scrollback`, default 10 000 lines), `[keys]`, `[layout]`, `[worktrees]` (`root`, `branch_prefix` = `wolf/`),
 `[tracker]` (`dir`, `brief_agents`), `[subagents]` (§5.4).
 
 ---
@@ -190,6 +204,16 @@ name, summary, repos) and these additions:
 | `b` | Open the build log for the latest run |
 
 Final key choices are settled when implementing; avoid clashing with clanker-wrangler's.
+
+Key encoding beyond clanker-wrangler §4.4 (settled in milestone 1):
+
+- **Shift+Enter** sends `ESC CR`, as Alt+Enter does, which Claude Code takes as a newline.
+- **AltGr** arrives on Windows as Ctrl+Alt; Ctrl+Alt with a non-letter (`@`, `\`, `{`, …) types the
+  character as is. Ctrl+Alt+letter stays a chord (`ESC` + control byte).
+- Key **releases** (reported on Windows) are ignored.
+- **Pastes**: line endings become CR; inside bracketed paste any `ESC[201~` in the text is dropped.
+  Open: crossterm on Windows reads console input records and never reports a paste, so on Windows
+  a paste arrives as keys (newlines as Enter).
 
 ---
 
