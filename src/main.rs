@@ -4,6 +4,7 @@
 //! main pane and the subagent column replaying its subagents' transcripts live.
 
 mod app;
+mod input;
 mod keys;
 mod platform;
 mod session;
@@ -62,13 +63,14 @@ fn main() -> anyhow::Result<()> {
 
 /// The modes `wi` needs from the real terminal. Sent at start and again after every resize.
 fn set_modes() -> io::Result<()> {
-    // Bracketed paste isn't available on every Windows console; keys still work without it.
+    // Best effort: keys still work without bracketed paste (pastes then arrive as keys).
     let _ = execute!(io::stdout(), EnableBracketedPaste);
     Ok(())
 }
 
 fn enter_terminal() -> anyhow::Result<()> {
     enable_raw_mode().context("enabling raw mode")?;
+    input::enable().context("switching the terminal to VT input")?;
     execute!(io::stdout(), EnterAlternateScreen).context("entering the alternate screen")?;
     set_modes()?;
     Ok(())
@@ -76,6 +78,7 @@ fn enter_terminal() -> anyhow::Result<()> {
 
 /// Put the terminal back as we found it. Safe to call more than once and from a panic.
 fn restore_terminal() {
+    input::restore();
     let mut out = io::stdout();
     let _ = execute!(
         out,

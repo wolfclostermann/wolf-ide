@@ -268,6 +268,69 @@ mod tests {
         assert!(!is_press(&release));
     }
 
+    /// What the Windows input parser decodes re-encodes to the bytes the terminal sent, so keys
+    /// reach a pane unchanged (SPEC §2.1 "Terminal input").
+    #[test]
+    fn decoded_terminal_input_round_trips() {
+        use crate::platform::vt_input::Parser;
+        use ratatui::crossterm::event::Event;
+        let inputs = [
+            "a",
+            "Z",
+            "é",
+            "\r",
+            "\t",
+            "\x7f",
+            "\x08",
+            "\x03",
+            "\x01",
+            "\x1a",
+            "\n",
+            "\x00",
+            "\x1c",
+            "\x1d",
+            "\x1e",
+            "\x1f",
+            "\x1bx",
+            "\x1b\r",
+            "\x1b\x7f",
+            "\x1b\x18",
+            "\x1b[A",
+            "\x1b[1;5A",
+            "\x1b[1;2B",
+            "\x1b[1;3C",
+            "\x1b[1;8D",
+            "\x1b[H",
+            "\x1b[F",
+            "\x1b[2~",
+            "\x1b[3~",
+            "\x1b[3;5~",
+            "\x1b[5~",
+            "\x1b[6;2~",
+            "\x1bOP",
+            "\x1bOS",
+            "\x1b[1;2Q",
+            "\x1b[15~",
+            "\x1b[24;5~",
+            "\x1b[Z",
+        ];
+        for input in inputs {
+            let mut p = Parser::new();
+            for u in input.encode_utf16() {
+                p.feed_unit(u);
+            }
+            p.expire();
+            let mut out = Vec::new();
+            while let Some(ev) = p.next() {
+                let Event::Key(key) = ev else {
+                    panic!("{input:?} gave {ev:?}")
+                };
+                out.extend(encode_key(&key, false));
+            }
+            assert_eq!(out, input.as_bytes(), "{input:?}");
+        }
+    }
+
     #[test]
     fn paste() {
         assert_eq!(encode_paste("a\r\nb\nc", false), b"a\rb\rc");

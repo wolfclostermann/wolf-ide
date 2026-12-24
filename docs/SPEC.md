@@ -35,7 +35,7 @@ There is no built-in code editor. Hand edits open in `$VISUAL` / `$EDITOR`.
 
 As clanker-wrangler §2: **Rust (edition 2024)**, `ratatui` + `crossterm`, `portable-pty`, `vt100`,
 `tui-term`, `pulldown-cmark`, `toml` / `toml_edit`, `serde_json`, `fuzzy-matcher`, `chrono`,
-`directories`. Not needed: `ureq` (no Jira), `libc` (see below).
+`directories`, and on Windows `windows-sys` (console input, §2.1). Not needed: `ureq` (no Jira), `libc` (see below).
 
 ### 2.1 Platforms
 
@@ -46,7 +46,7 @@ Built and used on **Windows first**; macOS compiles and runs its tests in CI fro
 | `libc` `dup` + `poll` on the PTY master, 500 ms timeout | A blocking reader thread per pane on `portable-pty`'s reader (ConPTY on Windows). It exits on EOF / error, or when the pane's weak references are gone after the next read. |
 | SIGHUP, wait 200 ms, SIGKILL, reap | Kill through `portable-pty`'s child handle on a short-lived thread, then wait. Same "no zombies, no UI stall" rule. |
 | `$SHELL -l` | `pwsh` on Windows (falling back to `powershell.exe`), `$SHELL -l` on macOS. |
-| Double-tap Ctrl via kitty keyboard protocol | Kept where the terminal reports bare modifier presses; verify Windows Terminal with a `keyprobe` binary. `Ctrl-a` always works. |
+| Double-tap Ctrl via kitty keyboard protocol | On Windows, win32-input-mode (below) reports bare Ctrl press / release in every console host; on macOS where the terminal supports the kitty protocol. The detector is not built yet. `Ctrl-a` always works. |
 | `open` / `xdg-open` | `open` on macOS, `start` (via `cmd /c start ""`) on Windows. |
 
 PTY details settled in milestone 1:
@@ -62,6 +62,45 @@ PTY details settled in milestone 1:
   can block).
 - **Input goes through a writer thread** per pane, so a program that stops reading can't stall the
   UI.
+
+**Terminal input** (settled in milestone 1). All input comes through one seam, `input::poll` /
+`input::read` (plus `enable`, `restore`, `set_mouse_capture`), yielding crossterm `Event`s, so
+`keys` and `App::handle_event` don't know the platform.
+
+- **macOS:** crossterm's reader.
+- **Windows:** crossterm reads console records there and never reports a paste (a pasted newline
+  arrived as Enter). `wi` reads the console itself (`platform::input`, `platform::vt_input`):
+  - The console input mode becomes `ENABLE_VIRTUAL_TERMINAL_INPUT | ENABLE_WINDOW_INPUT` (QuickEdit
+    kept as the user had it), and `wi` asks for **win32-input-mode** (`CSI ? 9001 h`). conhost
+    then encodes every key event, press and release, bare modifiers included, as
+    `CSI Vk;Sc;Uc;Kd;Cs;Rc _`, so keys keep their exact modifiers (Shift+Enter, Ctrl+Backspace,
+    AltGr as Left Ctrl + Right Alt) and the Esc key needs no timeout. The mode is conhost's, so it
+    works the same in Windows Terminal (through ConPTY) and in a classic console window; ConPTY
+    does not pass `CSI ? 9001 h/l` on to the terminal.
+  - Records are read with `ReadConsoleInputW`: key-down characters are the VT input; records the
+    console did not translate (window size, focus, and in the fallback below releases and bare
+    modifiers) are decoded directly.
+  - **Pastes:** `wi` enables bracketed paste; both Windows Terminal and conhost's own paste then
+    wrap the text in `CSI 200 ~` … `CSI 201 ~`. In win32-input-mode the markers arrive as
+    injected text (`Vk` 0) and the pasted characters as key presses (a CRLF as one Enter, LF as
+    Ctrl+Enter); the parser collects the characters of every key press between the markers into
+    one `Event::Paste`. A paste split across reads is joined; one whose end marker never comes is
+    delivered after 1 s of quiet.
+  - **Fallback** (a conhost without win32-input-mode): plain VT input, decoded the same way
+    (`CSI` / `SS3` keys with xterm modifiers, `ESC` prefix as Alt, control bytes as Ctrl). A lone
+    `ESC` counts as the Esc key after 30 ms of quiet, or at once when the next record arrives.
+    Bare modifiers still come as raw records; Shift+Enter is indistinguishable from Enter there.
+  - **Mouse:** SGR (`CSI < b;x;y M/m`) and X10 (`CSI M bxy`) reports become `Event::Mouse` with
+    wheel and modifiers. `set_mouse_capture` turns reporting on through VT, not crossterm's
+    `EnableMouseCapture`, which on Windows resets the console mode and loses VT input.
+  - `restore` sends `CSI ? 9001 l` and puts the console mode back, on exit and from the panic
+    hook.
+  - No crate covered this without a large dependency tree (termwiz brings terminfo and more;
+    crossterm's VT parser is private): the parser is about 550 lines (plus tests) in `platform::vt_input`, tested on
+    every platform. `windows-sys` (already in the tree via `portable-pty`) provides the console
+    calls.
+- `keyprobe` reads through the same seam (`--crossterm` for crossterm's reader, `--mouse` for
+  mouse reports).
 
 ---
 
@@ -212,8 +251,10 @@ Key encoding beyond clanker-wrangler §4.4 (settled in milestone 1):
   character as is. Ctrl+Alt+letter stays a chord (`ESC` + control byte).
 - Key **releases** (reported on Windows) are ignored.
 - **Pastes**: line endings become CR; inside bracketed paste any `ESC[201~` in the text is dropped.
-  Open: crossterm on Windows reads console input records and never reports a paste, so on Windows
-  a paste arrives as keys (newlines as Enter).
+  On Windows a paste is recognised by reading the console's VT input (§2.1 "Terminal input").
+- **AltGr and double-tap Ctrl:** AltGr reports a Left Ctrl press before the Right Alt press, so
+  the double-tap detector must not count a Ctrl press followed by Right Alt (unverified on a real
+  AltGr keyboard).
 
 ---
 
