@@ -393,7 +393,8 @@ fn tool_result(block: &Value, tur: Option<&Value>) -> ToolResult {
         let cleaned = text
             .replace("<tool_use_error>", "")
             .replace("</tool_use_error>", "");
-        let (body, body_more) = clip_lines(cleaned.lines().map(str::to_owned));
+        // The first line is the summary, so the body starts after it.
+        let (body, body_more) = clip_lines(after_first_line(&cleaned));
         return ToolResult {
             is_error,
             summary: first_line(&cleaned).map(clip).unwrap_or("Error".into()),
@@ -425,14 +426,15 @@ fn tool_result(block: &Value, tur: Option<&Value>) -> ToolResult {
         };
     }
 
-    let summary = tur.and_then(summary_from_shape).or_else(|| {
-        if text.trim().is_empty() {
-            None
-        } else {
-            first_line(&text).map(clip)
-        }
-    });
-    let (body, body_more) = clip_lines(text.lines().map(str::to_owned));
+    let shaped = tur.and_then(summary_from_shape);
+    // A summary taken from the text is not repeated as the first body line.
+    let from_text = shaped.is_none() && !text.trim().is_empty();
+    let summary = shaped.or_else(|| first_line(&text).filter(|_| from_text).map(clip));
+    let (body, body_more) = if from_text {
+        clip_lines(after_first_line(&text))
+    } else {
+        clip_lines(text.lines().map(str::to_owned))
+    };
     ToolResult {
         is_error,
         summary: summary.unwrap_or_else(|| "Done".into()),
@@ -550,6 +552,14 @@ fn clip(s: &str) -> String {
 
 fn first_line(s: &str) -> Option<&str> {
     s.lines().map(str::trim).find(|l| !l.is_empty())
+}
+
+/// The lines of `s` after its first non-blank line (the one [`first_line`] returns).
+fn after_first_line(s: &str) -> impl Iterator<Item = String> + '_ {
+    s.lines()
+        .skip_while(|l| l.trim().is_empty())
+        .skip(1)
+        .map(str::to_owned)
 }
 
 fn plural(n: u64, word: &str) -> String {
@@ -1085,10 +1095,7 @@ mod tests {
             body("toolu_edit").body,
             vec![" keep", "-old", "+new", "+newer"]
         );
-        assert_eq!(
-            body("toolu_bash").body,
-            vec!["Exit code 101", "error: it broke"]
-        );
+        assert_eq!(body("toolu_bash").body, vec!["error: it broke"]);
     }
 
     #[test]
@@ -1177,6 +1184,27 @@ mod tests {
     }
 
     #[test]
+    fn summary_line_is_not_repeated_in_body() {
+        let result = |content: &str, is_error: bool| {
+            let line = format!(
+                r#"{{"type":"user","message":{{"content":[{{"type":"tool_result","tool_use_id":"t","is_error":{is_error},"content":"{content}"}}]}}}}"#
+            );
+            match events(&line).pop() {
+                Some(Event::ToolResult { result, .. }) => result,
+                other => panic!("{other:?}"),
+            }
+        };
+        let ok = result("alpha\\nbeta\\ngamma", false);
+        assert_eq!(ok.summary, "alpha");
+        assert_eq!(ok.body, vec!["beta", "gamma"]);
+        let err = result("<tool_use_error>boom</tool_use_error>\\nmore detail", true);
+        assert_eq!(err.summary, "boom");
+        assert_eq!(err.body, vec!["more detail"]);
+        // A single-line result leaves no body at all.
+        assert!(result("only", false).body.is_empty());
+    }
+
+    #[test]
     fn result_summaries_by_shape() {
         let result = |content: &str, tur: &str| {
             let line = format!(
@@ -1258,7 +1286,8 @@ mod tests {
             panic!()
         };
         assert_eq!(result.body.len(), BODY_MAX_LINES);
-        assert_eq!(result.body_more, 50 - BODY_MAX_LINES);
+        // The first line is the summary, so 49 lines remain for the body.
+        assert_eq!(result.body_more, 49 - BODY_MAX_LINES);
         assert_eq!(result.summary, "line 0");
 
         let long = "x".repeat(LINE_MAX_CHARS + 10);
