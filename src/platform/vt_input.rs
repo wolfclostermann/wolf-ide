@@ -14,7 +14,8 @@
 //! 2. **VT text**: control bytes, `CSI` / `SS3` keys with modifiers, `ESC`-prefixed Alt keys,
 //!    mouse reports (SGR `CSI < b;x;y M/m` and legacy X10 `CSI M bxy`) and bracketed paste
 //!    (`CSI 200 ~` … `CSI 201 ~` becomes one [`Event::Paste`]). Key records are mapped by
-//!    virtual key; inside a paste only their characters count.
+//!    virtual key; inside a paste only their characters count (each line break as CR), and only
+//!    text, not key records, can end it.
 //!
 //! An incomplete sequence (a lone `ESC`, a paste whose end marker never comes) is settled by the
 //! caller calling [`Parser::expire`] once input has been quiet for [`Parser::timeout`].
@@ -90,6 +91,12 @@ pub struct Parser {
     high: Option<u16>,
     /// Layer 2.
     state: State,
+    /// Inside a paste: the start of an end marker the terminal sent, held back from the text
+    /// until it is known to be one.
+    paste_end: String,
+    /// The text being fed is a pasted character (a key press inside a paste), which never ends
+    /// the paste.
+    literal: bool,
     /// Modifier keys currently held, by [`modifier_bit`], to tell a press from autorepeat.
     mods_held: u8,
     out: VecDeque<Event>,
@@ -192,7 +199,10 @@ impl Parser {
             self.char_in(REPLACEMENT);
         }
         match std::mem::take(&mut self.state) {
-            State::Paste(text) => self.out.push_back(Event::Paste(text)),
+            State::Paste(mut text) => {
+                text.push_str(&std::mem::take(&mut self.paste_end));
+                self.out.push_back(Event::Paste(text));
+            }
             other => {
                 self.state = other;
                 self.settle();
@@ -282,13 +292,28 @@ impl Parser {
                 }
             }
             State::Paste(mut text) => {
-                text.push(c);
-                if text.ends_with(PASTE_END) {
-                    text.truncate(text.len() - PASTE_END.len());
-                    self.out.push_back(Event::Paste(text));
+                if self.literal {
+                    text.push_str(&std::mem::take(&mut self.paste_end));
+                    text.push(c);
                 } else {
-                    self.state = State::Paste(text);
+                    self.paste_end.push(c);
+                    if self.paste_end == PASTE_END {
+                        self.paste_end.clear();
+                        self.out.push_back(Event::Paste(text));
+                        return;
+                    }
+                    if !PASTE_END.starts_with(self.paste_end.as_str()) {
+                        // Not the end marker after all: text, but an ESC may start the next one.
+                        let held = std::mem::take(&mut self.paste_end);
+                        text.push_str(&held[..held.len() - c.len_utf8()]);
+                        if c == '\x1b' {
+                            self.paste_end.push(c);
+                        } else {
+                            text.push(c);
+                        }
+                    }
                 }
+                self.state = State::Paste(text);
             }
         }
     }
@@ -383,6 +408,7 @@ impl Parser {
             }
             '~' => match p(0) {
                 200 => {
+                    self.paste_end.clear();
                     self.state = State::Paste(String::new());
                     return;
                 }
@@ -429,11 +455,22 @@ impl Parser {
     /// A console key event, from a raw record or a win32-input-mode sequence.
     fn key_record(&mut self, r: KeyRecord) {
         if matches!(self.state, State::Paste(_)) {
-            // Pasted text in win32-input-mode arrives as key presses; only the text counts.
+            // Pasted text in win32-input-mode arrives as key presses; only the text counts, and
+            // it can't end the paste (only the terminal's own marker, injected text, does).
             if r.down && r.ch != 0 {
+                // Each press is one line break: CRLF comes as one Enter (`\r`), LF as Ctrl+Enter
+                // (`\n`). Both become CR, so a CRLF line followed by an LF one isn't read as one
+                // CRLF later.
+                let ch = if r.ch == u16::from(b'\n') {
+                    u16::from(b'\r')
+                } else {
+                    r.ch
+                };
+                self.literal = true;
                 for _ in 0..r.repeat.clamp(1, MAX_REPEAT) {
-                    self.text(r.ch);
+                    self.text(ch);
                 }
+                self.literal = false;
             }
             return;
         }
@@ -955,7 +992,9 @@ mod tests {
     #[test]
     fn win32_paste_as_conhost_sends_it() {
         // `CSI ? 9001 h` and bracketed paste on: the markers come as injected text, the pasted
-        // characters as key presses and releases (CRLF as one Enter, LF as Ctrl+Enter).
+        // characters as key presses and releases (CRLF as one Enter, LF as Ctrl+Enter). The
+        // clipboard held "p1\r\n\nP": each press is one line break, so both become CR and the
+        // blank line survives.
         let input = [
             w32_text("\x1b[200~"),
             w32(80, 25, 'p' as u16, true, 0),
@@ -973,7 +1012,7 @@ mod tests {
             w32_text("\x1b[201~"),
         ]
         .concat();
-        assert_eq!(parse(&input), vec![Event::Paste("p1\r\nP".into())]);
+        assert_eq!(parse(&input), vec![Event::Paste("p1\r\rP".into())]);
 
         // And split anywhere.
         let units: Vec<u16> = input.encode_utf16().collect();
@@ -985,8 +1024,70 @@ mod tests {
             for &u in &units[split..] {
                 p.feed_unit(u);
             }
-            assert_eq!(events(&mut p), vec![Event::Paste("p1\r\nP".into())]);
+            assert_eq!(events(&mut p), vec![Event::Paste("p1\r\rP".into())]);
         }
+    }
+
+    /// Key presses (with their virtual keys) spelling `s`, as conhost sends pasted text.
+    fn w32_pasted(s: &str) -> String {
+        s.encode_utf16()
+            .map(|u| {
+                let vk = match u {
+                    0x1b => 0x1B,
+                    0x30..=0x39 => u,
+                    0x61..=0x7a => u - 0x20,
+                    // `[` and `~` on a US layout.
+                    0x5b => 0xDB,
+                    _ => 0xC0,
+                };
+                w32(vk, 1, u, true, 0) + &w32(vk, 1, u, false, 0)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn win32_pasted_end_marker_is_text() {
+        // The pasted text holds the end marker; only the terminal's (injected text) ends it.
+        let input = [
+            w32_text("\x1b[200~"),
+            w32_pasted("a\x1b[201~b"),
+            w32_text("\x1b[201~"),
+            w32(0x43, 1, 'c' as u16, true, 0),
+        ]
+        .concat();
+        assert_eq!(
+            parse(&input),
+            vec![Event::Paste("a\x1b[201~b".into()), ch('c')]
+        );
+        // Pasted characters that complete a marker the terminal started don't end it either.
+        let input = [
+            w32_text("\x1b[200~"),
+            w32_text("\x1b[20"),
+            w32_pasted("1~x"),
+            w32_text("\x1b[201~"),
+        ]
+        .concat();
+        assert_eq!(parse(&input), vec![Event::Paste("\x1b[201~x".into())]);
+    }
+
+    #[test]
+    fn plain_paste_ends_at_the_first_end_marker() {
+        // Plain VT input can't tell a pasted marker from the terminal's: the first one ends the
+        // paste, as in any terminal program; the stray second one is dropped.
+        assert_eq!(
+            parse("\x1b[200~a\x1b[201~b\x1b[201~"),
+            vec![Event::Paste("a".into()), ch('b')]
+        );
+        // A partial marker is text.
+        assert_eq!(
+            parse("\x1b[200~a\x1b[20x\x1b\x1b[201~"),
+            vec![Event::Paste("a\x1b[20x\x1b".into())]
+        );
+        // And is delivered with the rest if the paste never ends.
+        let mut p = Parser::new();
+        p.feed_str("\x1b[200~ab\x1b[2");
+        p.expire();
+        assert_eq!(events(&mut p), vec![Event::Paste("ab\x1b[2".into())]);
     }
 
     #[test]

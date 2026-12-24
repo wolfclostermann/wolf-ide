@@ -331,6 +331,31 @@ mod tests {
         }
     }
 
+    /// A conhost paste of "a\r\n\nb" (CRLF as Enter, LF as Ctrl+Enter, SPEC §2.1) reaches the
+    /// pane with both line breaks.
+    #[test]
+    fn a_windows_paste_keeps_its_line_count() {
+        use crate::platform::vt_input::Parser;
+        use ratatui::crossterm::event::Event;
+        let w32 = |vk: u16, uc: u16, cs: u32| format!("\x1b[{vk};0;{uc};1;{cs};1_");
+        let injected = |s: &str| s.encode_utf16().map(|u| w32(0, u, 0)).collect::<String>();
+        let input = [
+            injected("\x1b[200~"),
+            w32(0x41, 'a' as u16, 0),
+            w32(0x0D, 13, 0),
+            w32(0x0D, 10, 0x08),
+            w32(0x42, 'b' as u16, 0),
+            injected("\x1b[201~"),
+        ]
+        .concat();
+        let mut p = Parser::new();
+        p.feed_str(&input);
+        let Some(Event::Paste(text)) = p.next() else {
+            panic!("no paste")
+        };
+        assert_eq!(encode_paste(&text, false), b"a\r\rb");
+    }
+
     #[test]
     fn paste() {
         assert_eq!(encode_paste("a\r\nb\nc", false), b"a\rb\rc");

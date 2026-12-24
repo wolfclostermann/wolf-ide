@@ -87,8 +87,13 @@ PTY details settled in milestone 1:
     wrap the text in `CSI 200 ~` … `CSI 201 ~`. In win32-input-mode the markers arrive as
     injected text (`Vk` 0) and the pasted characters as key presses (a CRLF as one Enter, LF as
     Ctrl+Enter); the parser collects the characters of every key press between the markers into
-    one `Event::Paste`. A paste split across reads is joined; one whose end marker never comes is
-    delivered after 1 s of quiet.
+    one `Event::Paste`. Each key press is one line break, so both Enter and Ctrl+Enter become CR
+    (a CRLF line followed by an LF one keeps both breaks, not one CRLF). Only injected text can
+    end a paste: an end marker inside the pasted text arrives as key presses and stays text. In
+    plain VT input (the fallback below, and macOS) the two can't be told apart, so the first
+    `CSI 201 ~` ends the paste, as for any terminal program; terminals are expected to keep it out
+    of pasted text (xterm, for one, strips ESC from bracketed pastes by default). A paste split
+    across reads is joined; one whose end marker never comes is delivered after 1 s of quiet.
   - **Fallback** (a conhost without win32-input-mode): plain VT input, decoded the same way
     (`CSI` / `SS3` keys with xterm modifiers, `ESC` prefix as Alt, control bytes as Ctrl). A lone
     `ESC` counts as the Esc key after 30 ms of quiet, or at once when the next record arrives.
@@ -253,7 +258,9 @@ Key encoding beyond clanker-wrangler §4.4 (settled in milestone 1):
 - **AltGr** arrives on Windows as Ctrl+Alt; Ctrl+Alt with a non-letter (`@`, `\`, `{`, …) types the
   character as is. Ctrl+Alt+letter stays a chord (`ESC` + control byte).
 - Key **releases** (reported on Windows) are ignored.
-- **Pastes**: line endings become CR; inside bracketed paste any `ESC[201~` in the text is dropped.
+- **Pastes**: line endings become CR, one per line break; inside bracketed paste any `ESC[201~`
+  in the text is dropped. Where the terminal's end marker can be told from pasted text (Windows,
+  §2.1 "Terminal input") one inside the text doesn't end the paste.
   On Windows a paste is recognised by reading the console's VT input (§2.1 "Terminal input").
 - **AltGr and double-tap Ctrl:** AltGr reports a Left Ctrl press before the Right Alt press, so
   the double-tap detector must not count a Ctrl press followed by Right Alt (unverified on a real
