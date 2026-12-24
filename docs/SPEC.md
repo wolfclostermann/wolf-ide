@@ -5,7 +5,7 @@ on software work. It is a **tiling manager for Claude sessions with an organisat
 work is organised as **Project → Task → agents and shells**, and for each task you can watch the
 orchestrator session, every subagent it spawns, and the builds and tests they run.
 
-It is **rebuilt from the clanker-wrangler spec** ([`clanker-wrangler-spec.md`](clanker-wrangler-spec.md),
+It is **rebuilt from the clanker-wrangler spec** (a private document kept outside this repo at `~/Documents/wolf-ide-private/clanker-wrangler-spec.md`,
 a work tool by the same author), not from its source. Where this document says "as clanker-wrangler", the behaviour in that spec applies
 unchanged; this document records what is different or new.
 

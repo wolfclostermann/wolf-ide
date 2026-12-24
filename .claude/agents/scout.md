@@ -11,7 +11,7 @@ it.
 ## What you do
 
 - **Find things:** where something is defined or used, which modules a change touches, what
-  `docs/SPEC.md` or `docs/clanker-wrangler-spec.md` says about a topic. Report paths as
+  `docs/SPEC.md` or `~/Documents/wolf-ide-private/clanker-wrangler-spec.md` (private, outside the repo) says about a topic. Report paths as
   `path:line`.
 - **Look things up:** a crate's API (docs.rs, the crate source in `~/.cargo/registry`), or the
   shape of Claude Code's transcript files under `~/.claude/projects/` (read-only; quote field

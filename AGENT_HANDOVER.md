@@ -3,63 +3,45 @@
 ## Metadata
 
 - **Agent:** Claude Code (Opus 5.5)
-- **Timestamp:** 2026-12-21
-- **Branch:** `m1/scaffold` (Cargo scaffold + CI), with agent branches `m1/pty-core`,
-  `m1/transcripts`, `m1/keyprobe` stacked on it
-- **Status:** milestone 1 in progress.
-
-## Milestone 1 plan
-
-1. `m1/scaffold` (done): Cargo project, binary `wi`, module stubs, CI on windows/macos.
-   vt100 is pinned to 0.16 because tui-term 0.3.4 renders that version.
-2. In parallel:
-   - architect → `m1/pty-core`: `term` (PTY + vt100 + reader thread + kill), `keys`, `platform`,
-     `app`/`ui` event loop, orchestrator `claude --session-id <uuid>` (`WI_COMMAND` overrides).
-   - architect → `m1/transcripts`: cwd slug, incremental JSONL tailing, event model, `meta.json`,
-     subagent column model (SPEC §5.3), transcript format written into SPEC §5.
-   - builder → `m1/keyprobe`: `src/bin/keyprobe.rs` to check bare-Ctrl reporting on Windows.
-3. Then: review each branch; once the user agrees, merge them onto `m1/scaffold`. After that a
-   builder renders subagent panes from the model and wires the watcher into the event loop.
-4. M1 scope decision: no brief, no `SessionStart` hook and no resume yet, so `/clear` in the
-   orchestrator loses its subagent folder until M4.
+- **Timestamp:** 2026-12-24
+- **Branch:** `m1/scaffold` (milestone 1, PR into `main`); `m1/mouse` stacked on it, awaiting the
+  user's hand test
+- **Status:** milestone 1 functionally complete; the repo is public on GitHub, CI runs on the PR.
 
 ## Objective
 
 Build wolf-ide (`wi`), a Rust TUI for running Claude Code sessions per Project → Task, with live
 read-only panes for each subagent and a live build pane. Full spec: `docs/SPEC.md`.
 
-## Completed work
+## Completed work (milestone 1)
 
-- Design interview with the user (all branches settled); outcomes recorded in `docs/SPEC.md`.
-- `docs/clanker-wrangler-spec.md`: the spec of the user's work tool that wolf-ide is rebuilt from.
-- `CLAUDE.md`, `.claude/agents/{scout,builder,architect}.md`, `.claude/skills/delegate/SKILL.md`:
-  model tiers for developing wolf-ide itself.
-
-## Modified files & current state
-
-All committed on `main`: `docs/SPEC.md`, `docs/clanker-wrangler-spec.md`, `CLAUDE.md`,
-`AGENT_HANDOVER.md`, `.claude/agents/*.md`, `.claude/skills/delegate/SKILL.md`. The repo has no
-remote yet.
+- Scaffold, CI (fmt, clippy, test on `windows-latest` and `macos-latest`).
+- `term`: orchestrator `claude --session-id <uuid>` on a PTY (ConPTY), reader/writer threads,
+  answers ConPTY's start-up cursor query, exit polled through the child handle.
+- `keys`: crossterm key events → xterm bytes; `Ctrl-a` enters COMMAND mode.
+- `input` + `platform/{input,vt_input}`: on Windows, VT input with win32-input-mode, so pastes
+  arrive whole and bare Ctrl is visible. Tested by the user in Windows Terminal (over RDP).
+- `transcript`, `subagent`, `subagent_view`: live subagent column (SPEC §5), tested by the user.
+- `keyprobe` binary for checking what a terminal reports.
+- `m1/mouse` (not merged): wheel scrolling, click-to-focus, drag-select copying via OSC 52,
+  forwarding to programs that want the mouse, OSC 52 from panes. SPEC §4.4 "Mouse".
+- The clanker-wrangler spec (the user's work tool that wolf-ide is rebuilt from) is kept out of
+  the public repo at `~/Documents/wolf-ide-private/clanker-wrangler-spec.md`; it was removed from
+  git history before the first push.
 
 ## Gotchas / blockers
 
-- **Subagent transcripts** live at `~/.claude/projects/<cwd-slug>/<session-id>/subagents/agent-<id>.jsonl`
-  with a sibling `.meta.json` (`agentType`, `description`, `model`, `spawnDepth`, `finished`,
-  `toolUseId`). Verified on this machine. **Thinking blocks are recorded with empty text**, so
-  only `✻ Thinking…` can be shown.
-- Transcripts are written a step at a time, not streamed: subagent panes update in bursts.
-- clanker-wrangler is Unix-only in places (`libc` poll, SIGHUP, `$SHELL -l`, kitty keyboard
-  double-tap). SPEC §2.1 lists the Windows replacements; double-tap Ctrl in Windows Terminal is
-  unverified, so build a `keyprobe` early and keep `Ctrl-a` as the fallback.
-- Windows path length: task worktrees default to the short root `C:\w`.
-- No Rust project exists yet (`cargo init` is part of milestone 1); no CI yet.
+- **The repo is public.** Never commit the clanker-wrangler spec, real transcript content, or
+  anything from the user's work.
+- vt100 is pinned to 0.16 because tui-term 0.3.4 renders that version.
+- Thinking blocks are recorded with empty text; transcripts are written a step at a time.
+- No `SessionStart` hook yet: `/clear` in the orchestrator loses the subagent folder until M4.
+- Nested subagent (spawnDepth > 1) parent linking is unverified against real data.
+- With mouse capture on, Windows Terminal's own selection needs Shift.
 
 ## Next actions
 
-1. Plan milestone 1 (SPEC §9): one hard-coded task, a `claude` orchestrator on a Windows PTY in
-   the main pane, and the subagent column replaying that session's subagent transcripts live.
-2. Set up the Cargo project, the checks in `CLAUDE.md`, and a GitHub Actions workflow building
-   and testing on `windows-latest` and `macos-latest`.
-3. Suggested split (use the `delegate` skill): architect for the PTY/event-loop core and the
-   transcript-tailing design; builder for pane rendering and config; scout for crate API lookups
-   and sampling real transcripts.
+1. User hand-tests `m1/mouse` (wheel, drag-copy to the Mac over RDP, subagent panes); then merge
+   it onto `m1/scaffold`.
+2. Merge the milestone 1 PR into `main` once CI is green and the user agrees.
+3. Milestone 2 (SPEC §9): tracker and task worktrees, the sidebar, the new-task form, the brief.
