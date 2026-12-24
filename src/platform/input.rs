@@ -69,6 +69,7 @@ mod imp {
     };
     use windows_sys::Win32::System::Threading::{INFINITE, WaitForSingleObject};
 
+    use crate::platform::input_poll::{Reader, Source};
     use crate::platform::vt_input::{KeyRecord, Parser};
 
     /// win32-input-mode: the console reports every key event as `CSI Vk;Sc;Uc;Kd;Cs;Rc _`.
@@ -188,18 +189,26 @@ mod imp {
         READER.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    fn new_reader() -> Reader {
+        Reader::new(Instant::now())
+    }
+
     pub fn poll(timeout: Duration) -> io::Result<bool> {
-        reader().get_or_insert_with(Reader::new).poll(timeout)
+        let mut console = Console(conin()?);
+        reader()
+            .get_or_insert_with(new_reader)
+            .poll(&mut console, timeout)
     }
 
     pub fn read() -> io::Result<Event> {
+        let mut console = Console(conin()?);
         let mut guard = reader();
-        let reader = guard.get_or_insert_with(Reader::new);
+        let reader = guard.get_or_insert_with(new_reader);
         loop {
             if let Some(event) = reader.parser.next() {
                 return Ok(event);
             }
-            reader.poll(Duration::from_secs(3600))?;
+            reader.poll(&mut console, Duration::from_secs(3600))?;
         }
     }
 
@@ -212,129 +221,117 @@ mod imp {
         )
     }
 
-    struct Reader {
-        parser: Parser,
-        /// When input last arrived, for settling a lone ESC or an unfinished paste.
-        last_input: Instant,
-    }
+    /// The console input buffer as an input [`Source`].
+    struct Console(HANDLE);
 
-    impl Reader {
-        fn new() -> Reader {
-            Reader {
-                parser: Parser::new(),
-                last_input: Instant::now(),
-            }
-        }
-
-        fn poll(&mut self, timeout: Duration) -> io::Result<bool> {
-            let h = conin()?;
-            let deadline = Instant::now().checked_add(timeout);
-            loop {
-                if self.parser.has_event() {
-                    return Ok(true);
-                }
-                let now = Instant::now();
-                let due = self.parser.timeout().map(|t| self.last_input + t);
-                if due.is_some_and(|d| now >= d) {
-                    self.parser.expire();
-                    continue;
-                }
-                if deadline.is_some_and(|d| now >= d) {
-                    return Ok(false);
-                }
-                let wait = [deadline, due]
-                    .into_iter()
-                    .flatten()
-                    .min()
-                    .map(|until| until - now);
-                let ms = wait.map_or(INFINITE, |w| {
-                    u32::try_from(w.as_nanos().div_ceil(1_000_000)).unwrap_or(INFINITE - 1)
-                });
-                // SAFETY: a console handle.
-                match unsafe { WaitForSingleObject(h, ms) } {
-                    WAIT_OBJECT_0 => {
-                        if self.read_records(h)? == 0 {
-                            // Signalled with nothing to read: don't spin.
-                            std::thread::sleep(Duration::from_millis(1));
-                        }
-                    }
-                    WAIT_TIMEOUT => {}
-                    _ => return Err(io::Error::last_os_error()),
-                }
-            }
-        }
-
-        /// Read what is queued, without blocking. Returns the number of records read.
-        fn read_records(&mut self, h: HANDLE) -> io::Result<usize> {
+    impl Console {
+        fn queued(&self) -> io::Result<u32> {
             let mut queued = 0;
             // SAFETY: a console handle and a valid out pointer.
-            if unsafe { GetNumberOfConsoleInputEvents(h, &mut queued) } == 0 {
+            if unsafe { GetNumberOfConsoleInputEvents(self.0, &mut queued) } == 0 {
                 return Err(io::Error::last_os_error());
             }
-            if queued == 0 {
-                return Ok(0);
-            }
-            // SAFETY: INPUT_RECORD is plain data; all zeroes is valid.
-            let mut records: [INPUT_RECORD; RECORDS_PER_READ] = unsafe { std::mem::zeroed() };
-            let mut read = 0;
-            // SAFETY: the buffer holds RECORDS_PER_READ records; records are queued, so this
-            // doesn't block.
-            if unsafe {
-                ReadConsoleInputW(h, records.as_mut_ptr(), RECORDS_PER_READ as u32, &mut read)
-            } == 0
-            {
-                return Err(io::Error::last_os_error());
-            }
-            for record in &records[..read as usize] {
-                self.record(record);
-            }
-            self.last_input = Instant::now();
-            Ok(read as usize)
+            Ok(queued)
+        }
+    }
+
+    impl Source for Console {
+        fn now(&self) -> Instant {
+            Instant::now()
         }
 
-        fn record(&mut self, r: &INPUT_RECORD) {
-            match u32::from(r.EventType) {
-                KEY_EVENT => {
-                    // SAFETY: the union member EventType names.
-                    let k = unsafe { r.Event.KeyEvent };
-                    // SAFETY: both union members are a u16 here.
-                    let ch = unsafe { k.uChar.UnicodeChar };
-                    if k.bKeyDown != 0 && ch != 0 {
-                        // VT input: the characters of what was typed or sent.
-                        for _ in 0..k.wRepeatCount.clamp(1, 32) {
-                            self.parser.feed_unit(ch);
-                        }
-                    } else {
-                        // A record the console didn't translate: releases, bare modifiers.
-                        self.parser.feed_record(KeyRecord {
-                            vk: k.wVirtualKeyCode,
-                            scan: k.wVirtualScanCode,
-                            ch,
-                            down: k.bKeyDown != 0,
-                            state: k.dwControlKeyState,
-                            repeat: k.wRepeatCount,
-                        });
+        /// Read every queued record, a batch at a time, without blocking.
+        fn read_queued(&mut self, parser: &mut Parser) -> io::Result<usize> {
+            let mut total = 0;
+            while self.queued()? > 0 {
+                // SAFETY: INPUT_RECORD is plain data; all zeroes is valid.
+                let mut records: [INPUT_RECORD; RECORDS_PER_READ] = unsafe { std::mem::zeroed() };
+                let mut read = 0;
+                // SAFETY: the buffer holds RECORDS_PER_READ records; records are queued, so
+                // this doesn't block.
+                if unsafe {
+                    ReadConsoleInputW(
+                        self.0,
+                        records.as_mut_ptr(),
+                        RECORDS_PER_READ as u32,
+                        &mut read,
+                    )
+                } == 0
+                {
+                    return Err(io::Error::last_os_error());
+                }
+                if read == 0 {
+                    break;
+                }
+                for r in &records[..read as usize] {
+                    record(parser, r);
+                }
+                total += read as usize;
+            }
+            Ok(total)
+        }
+
+        fn wait(&mut self, timeout: Option<Duration>) -> io::Result<()> {
+            let ms = timeout.map_or(INFINITE, |w| {
+                u32::try_from(w.as_nanos().div_ceil(1_000_000)).unwrap_or(INFINITE - 1)
+            });
+            // SAFETY: a console handle.
+            match unsafe { WaitForSingleObject(self.0, ms) } {
+                WAIT_OBJECT_0 => {
+                    if self.queued()? == 0 {
+                        // Signalled with nothing to read: don't spin.
+                        std::thread::sleep(Duration::from_millis(1));
                     }
+                    Ok(())
                 }
-                WINDOW_BUFFER_SIZE_EVENT => {
-                    // SAFETY: the union member EventType names.
-                    let size = unsafe { r.Event.WindowBufferSizeEvent.dwSize };
-                    // The window, not the buffer, is what we draw in.
-                    let (cols, rows) =
-                        terminal::size().unwrap_or((size.X.max(0) as u16, size.Y.max(0) as u16));
-                    self.parser.push(Event::Resize(cols, rows));
-                }
-                FOCUS_EVENT => {
-                    // SAFETY: the union member EventType names.
-                    let focus = unsafe { r.Event.FocusEvent.bSetFocus };
-                    self.parser.push(if focus != 0 {
-                        Event::FocusGained
-                    } else {
-                        Event::FocusLost
+                WAIT_TIMEOUT => Ok(()),
+                _ => Err(io::Error::last_os_error()),
+            }
+        }
+    }
+
+    fn record(parser: &mut Parser, r: &INPUT_RECORD) {
+        match u32::from(r.EventType) {
+            KEY_EVENT => {
+                // SAFETY: the union member EventType names.
+                let k = unsafe { r.Event.KeyEvent };
+                // SAFETY: both union members are a u16 here.
+                let ch = unsafe { k.uChar.UnicodeChar };
+                if k.bKeyDown != 0 && ch != 0 {
+                    // VT input: the characters of what was typed or sent.
+                    for _ in 0..k.wRepeatCount.clamp(1, 32) {
+                        parser.feed_unit(ch);
+                    }
+                } else {
+                    // A record the console didn't translate: releases, bare modifiers.
+                    parser.feed_record(KeyRecord {
+                        vk: k.wVirtualKeyCode,
+                        scan: k.wVirtualScanCode,
+                        ch,
+                        down: k.bKeyDown != 0,
+                        state: k.dwControlKeyState,
+                        repeat: k.wRepeatCount,
                     });
                 }
-                _ => {}
             }
+            WINDOW_BUFFER_SIZE_EVENT => {
+                // SAFETY: the union member EventType names.
+                let size = unsafe { r.Event.WindowBufferSizeEvent.dwSize };
+                // The window, not the buffer, is what we draw in.
+                let (cols, rows) =
+                    terminal::size().unwrap_or((size.X.max(0) as u16, size.Y.max(0) as u16));
+                parser.push(Event::Resize(cols, rows));
+            }
+            FOCUS_EVENT => {
+                // SAFETY: the union member EventType names.
+                let focus = unsafe { r.Event.FocusEvent.bSetFocus };
+                parser.push(if focus != 0 {
+                    Event::FocusGained
+                } else {
+                    Event::FocusLost
+                });
+            }
+            _ => {}
         }
     }
 }
