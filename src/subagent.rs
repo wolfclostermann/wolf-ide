@@ -118,6 +118,9 @@ pub struct Subagent {
     /// Time of its latest transcript line.
     pub last_activity: Option<SystemTime>,
     pub mode: PaneMode,
+    /// The pane's first shown line when scrolled back with the wheel; `None` follows the tail.
+    /// Anchored at the top so new lines don't move what is being read.
+    pub scroll: Option<usize>,
     /// Tool-use id → index of its `Item::Tool` in `items`.
     calls: HashMap<String, usize>,
     /// Order of discovery, to keep ties stable.
@@ -133,6 +136,7 @@ impl Subagent {
             started: None,
             last_activity: None,
             mode,
+            scroll: None,
             calls: HashMap::new(),
             seq,
         }
@@ -428,9 +432,15 @@ impl Column {
     }
 
     /// Focuses a subagent by id, or clears focus (e.g. when focus leaves the column).
-    #[allow(dead_code)] // Focus moves in and out of the column (later milestones).
     pub fn set_focus(&mut self, id: Option<&str>) {
         self.focus = id.filter(|id| self.get(id).is_some()).map(str::to_owned);
+    }
+
+    /// Scroll subagent `id`'s pane: its first shown line, or `None` to follow the tail.
+    pub fn set_scroll(&mut self, id: &str, top: Option<usize>) {
+        if let Some(a) = self.agents.iter_mut().find(|a| a.id == id) {
+            a.scroll = top;
+        }
     }
 
     /// `s`: the next subagent in column order (panes and rows alike), wrapping.
@@ -465,6 +475,8 @@ impl Column {
         if let Some(i) = self.focused_index() {
             let a = &mut self.agents[i];
             a.mode = a.mode.toggled();
+            // Its lines change, so a scroll position no longer means anything.
+            a.scroll = None;
         }
     }
 }

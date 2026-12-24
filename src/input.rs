@@ -8,5 +8,5 @@
 //! - [`set_mouse_capture`] turns mouse reporting on or off.
 //! - [`describe`] says which reader is in use (for `keyprobe`).
 
-#[allow(unused_imports)] // `describe` and `set_mouse_capture` are only used by keyprobe so far
+#[allow(unused_imports)] // `describe` is only used by keyprobe
 pub use crate::platform::input::{describe, enable, poll, read, restore, set_mouse_capture};

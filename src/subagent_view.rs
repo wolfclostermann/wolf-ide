@@ -31,6 +31,76 @@ pub fn draw(frame: &mut Frame, column: &Column, area: Rect, now: SystemTime) {
         return;
     }
 
+    let geometry = geometry(&layout, area);
+    if geometry.framed {
+        // Only rows: frame them like the empty column.
+        let block = Block::bordered()
+            .title(" subagents ")
+            .border_style(Style::new().fg(Color::DarkGray));
+        frame.render_widget(block, area);
+    }
+    for (slot, &pane_area) in layout.panes.iter().zip(&geometry.panes) {
+        draw_pane(frame, slot, pane_area, now);
+    }
+    for (slot, &row) in layout.rows.iter().zip(&geometry.rows) {
+        frame.render_widget(Paragraph::new(row_line(slot, row.width as usize, now)), row);
+    }
+}
+
+/// Where a subagent is drawn, for the mouse.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Region {
+    pub id: String,
+    /// A full pane (border included), or a one-line collapsed row.
+    pub pane: bool,
+    pub area: Rect,
+}
+
+impl Region {
+    /// A pane's content area, inside its border.
+    pub fn inner(&self) -> Rect {
+        if self.pane {
+            Block::bordered().inner(self.area)
+        } else {
+            self.area
+        }
+    }
+}
+
+/// Every pane and row of the column as [`draw`] lays them out in `area` at `now`.
+pub fn regions(column: &Column, area: Rect, now: SystemTime) -> Vec<Region> {
+    let layout = column.layout(now);
+    let geometry = geometry(&layout, area);
+    let panes = layout
+        .panes
+        .iter()
+        .zip(&geometry.panes)
+        .map(|(s, &r)| (s, true, r));
+    let rows = layout
+        .rows
+        .iter()
+        .zip(&geometry.rows)
+        .map(|(s, &r)| (s, false, r));
+    panes
+        .chain(rows)
+        .map(|(slot, pane, area)| Region {
+            id: slot.agent.id.clone(),
+            pane,
+            area,
+        })
+        .collect()
+}
+
+struct Geometry {
+    /// One area per pane of the layout, border included.
+    panes: Vec<Rect>,
+    /// One line per row that fits (rows past the bottom are not shown).
+    rows: Vec<Rect>,
+    /// Only rows: they sit inside a border round the whole column.
+    framed: bool,
+}
+
+fn geometry(layout: &crate::subagent::Layout<'_>, area: Rect) -> Geometry {
     let panes = layout.panes.len() as u16;
     let rows = layout.rows.len() as u16;
     // With panes, rows get what is left after each pane's minimum; without, the whole column.
@@ -42,27 +112,24 @@ pub fn draw(frame: &mut Frame, column: &Column, area: Rect, now: SystemTime) {
     let [panes_area, rows_area] =
         Layout::vertical([Constraint::Min(0), Constraint::Length(rows_h)]).areas(area);
     let rows_area = if panes == 0 {
-        // Only rows: frame them like the empty column.
-        let block = Block::bordered()
-            .title(" subagents ")
-            .border_style(Style::new().fg(Color::DarkGray));
-        let inner = block.inner(area);
-        frame.render_widget(block, area);
-        inner
+        Block::bordered().inner(area)
     } else {
         rows_area
     };
-
-    if panes > 0 {
+    let pane_areas = if panes > 0 {
         let heights = vec![Constraint::Fill(1); layout.panes.len()];
-        let areas = Layout::vertical(heights).split(panes_area);
-        for (slot, &pane_area) in layout.panes.iter().zip(areas.iter()) {
-            draw_pane(frame, slot, pane_area, now);
-        }
-    }
-    for (slot, y) in layout.rows.iter().zip(rows_area.top()..rows_area.bottom()) {
-        let row = Rect::new(rows_area.x, y, rows_area.width, 1);
-        frame.render_widget(Paragraph::new(row_line(slot, row.width as usize, now)), row);
+        Layout::vertical(heights).split(panes_area).to_vec()
+    } else {
+        Vec::new()
+    };
+    let row_areas = (rows_area.top()..rows_area.bottom())
+        .take(layout.rows.len())
+        .map(|y| Rect::new(rows_area.x, y, rows_area.width, 1))
+        .collect();
+    Geometry {
+        panes: pane_areas,
+        rows: row_areas,
+        framed: panes == 0,
     }
 }
 
@@ -125,6 +192,8 @@ fn identity(agent: &Subagent) -> String {
 fn draw_pane(frame: &mut Frame, slot: &Slot, area: Rect, now: SystemTime) {
     let agent = slot.agent;
     let status = agent.status();
+    let inner = Block::bordered().inner(area);
+    let (lines, below) = shown_lines(agent, inner.width as usize, inner.height as usize);
     let mut right = format!(
         "{} {}",
         status_text(status, now),
@@ -132,6 +201,9 @@ fn draw_pane(frame: &mut Frame, slot: &Slot, area: Rect, now: SystemTime) {
     );
     if agent.mode == PaneMode::MessagesOnly {
         right = format!("msgs · {right}");
+    }
+    if below > 0 {
+        right = format!("↑{below} · {right}");
     }
     let inner_w = area.width.saturating_sub(2) as usize;
     let nest = if slot.depth > 0 { "↳ " } else { "" };
@@ -149,16 +221,40 @@ fn draw_pane(frame: &mut Frame, slot: &Slot, area: Rect, now: SystemTime) {
         Span::styled(format!("{right} "), status_style(status)),
     ]);
     let block = Block::bordered().title(title).border_style(border);
-    let inner = block.inner(area);
     frame.render_widget(block, area);
     if inner.is_empty() {
         return;
     }
-    let lines = tail(
-        body_lines(agent, inner.width as usize),
-        inner.height as usize,
-    );
     frame.render_widget(Paragraph::new(lines), inner);
+}
+
+/// The lines a pane `w` x `h` shows (the tail, or from its scroll position), and how many
+/// lines lie below them.
+fn shown_lines(agent: &Subagent, w: usize, h: usize) -> (Vec<Line<'static>>, usize) {
+    let Some(top) = agent.scroll else {
+        return (tail(body_lines(agent, w), h), 0);
+    };
+    let mut lines = all_lines(agent, w);
+    let total = lines.len();
+    let top = top.min(total.saturating_sub(h));
+    let end = (top + h).min(total);
+    lines.truncate(end);
+    lines.drain(..top);
+    (lines, total - end)
+}
+
+/// How many lines a pane `w` cells wide holds in all, to clamp scrolling.
+pub fn content_len(agent: &Subagent, w: u16) -> usize {
+    all_lines(agent, w as usize).len()
+}
+
+/// The text of each line a pane with content area `inner` shows, for selection.
+pub fn shown_text(agent: &Subagent, inner: Rect) -> Vec<String> {
+    let (lines, _) = shown_lines(agent, inner.width as usize, inner.height as usize);
+    lines
+        .iter()
+        .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
+        .collect()
 }
 
 /// `▸ type · model · status · elapsed · description`, indented by nesting depth.
@@ -220,6 +316,14 @@ fn body_lines(agent: &Subagent, w: usize) -> Vec<Line<'static>> {
         }
     }
     chunks.into_iter().rev().flatten().collect()
+}
+
+/// All of the pane's content, for a pane scrolled back.
+fn all_lines(agent: &Subagent, w: usize) -> Vec<Line<'static>> {
+    agent
+        .visible_items()
+        .flat_map(|item| item_lines(item, w))
+        .collect()
 }
 
 fn item_lines(item: &Item, w: usize) -> Vec<Line<'static>> {
@@ -666,6 +770,73 @@ mod tests {
         assert!(!body.contains("message number 0"));
         // The newest line is at the bottom of the pane.
         assert!(out[6].contains("message number 29"), "{body}");
+    }
+
+    #[test]
+    fn a_scrolled_pane_stays_put_and_says_how_far_back_it_is() {
+        let recs: Vec<Record> = (0..30)
+            .map(|i| rec(i, text(&format!("message number {i}"))))
+            .collect();
+        let mut c = column(
+            vec![
+                agent("a", "builder", "Chatty", 1, false),
+                records("a", recs),
+            ],
+            40,
+        );
+        // 30 lines in a 6-line content area (8 rows with the border).
+        let agent_ref = c.get("a").unwrap();
+        assert_eq!(content_len(agent_ref, 38), 30);
+        let top = crate::mouse::scroll_top(None, -3, 30, 6);
+        assert_eq!(top, Some(21));
+        c.set_scroll("a", top);
+        let out = render(&c, 40, 8, 40);
+        println!("{}", show(&out));
+        assert!(out[0].contains("↑3 · "), "{}", show(&out));
+        assert!(out[1].contains("message number 21"), "{}", show(&out));
+        assert!(out[6].contains("message number 26"), "{}", show(&out));
+        // New lines arrive below; the view doesn't move.
+        c.apply(
+            vec![records("a", vec![rec(41, text("message number 30"))])],
+            t(41),
+        );
+        let out = render(&c, 40, 8, 41);
+        assert!(out[1].contains("message number 21"), "{}", show(&out));
+        assert!(out[0].contains("↑4 · "), "{}", show(&out));
+        // What a selection reads is what is shown.
+        let region = &regions(&c, Rect::new(0, 0, 40, 8), t(41))[0];
+        let shown = shown_text(c.get("a").unwrap(), region.inner());
+        assert_eq!(shown.len(), 6);
+        assert_eq!(shown[0], "● message number 21");
+        // Back to the tail.
+        c.set_scroll("a", None);
+        let out = render(&c, 40, 8, 41);
+        assert!(!out[0].contains('↑'), "{}", show(&out));
+        assert!(out[6].contains("message number 30"), "{}", show(&out));
+    }
+
+    #[test]
+    fn regions_match_what_is_drawn() {
+        let mut updates = Vec::new();
+        for (id, start) in [("a", 0), ("b", 100), ("c", 101), ("d", 102)] {
+            updates.push(agent(id, "builder", &format!("task {id}"), 1, false));
+            updates.push(records(id, vec![rec(start, user("go"))]));
+        }
+        let c = column(updates, 110);
+        let area = Rect::new(10, 2, 40, 20);
+        let regions = regions(&c, area, t(110));
+        let panes: Vec<&Region> = regions.iter().filter(|r| r.pane).collect();
+        let rows: Vec<&Region> = regions.iter().filter(|r| !r.pane).collect();
+        assert_eq!(panes.len(), 3);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, "a");
+        assert_eq!(rows[0].area, Rect::new(10, 21, 40, 1));
+        assert_eq!(panes[0].area.y, 2);
+        assert_eq!(panes[0].inner(), Block::bordered().inner(panes[0].area));
+        let out = render(&c, 50, 22, 110);
+        assert!(out[21].contains("▸ builder"), "{}", show(&out));
+        // Panes tile the space above the rows.
+        assert_eq!(panes[2].area.bottom(), 21);
     }
 
     #[test]
