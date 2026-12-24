@@ -101,6 +101,8 @@ pub struct Parser {
     mods_held: u8,
     out: VecDeque<Event>,
     win32_seen: bool,
+    /// A key press has been decoded (from either encoding).
+    press_seen: bool,
 }
 
 impl Parser {
@@ -120,6 +122,13 @@ impl Parser {
     /// Whether any win32-input-mode sequence has arrived (the terminal honoured `CSI ? 9001 h`).
     pub fn win32_seen(&self) -> bool {
         self.win32_seen
+    }
+
+    /// Whether any key press has been decoded. One decoded while [`Parser::win32_seen`] is still
+    /// false means the console ignored `CSI ? 9001 h` (the fallback, SPEC §2.1). Releases don't
+    /// count: the release of the Enter key that started `wi` can arrive before the mode is on.
+    pub fn press_seen(&self) -> bool {
+        self.press_seen
     }
 
     /// One UTF-16 unit of input text.
@@ -595,6 +604,7 @@ impl Parser {
     }
 
     fn emit(&mut self, code: KeyCode, mods: KeyModifiers, kind: KeyEventKind) {
+        self.press_seen |= kind == KeyEventKind::Press;
         self.out
             .push_back(Event::Key(KeyEvent::new_with_kind(code, mods, kind)));
     }
@@ -905,6 +915,28 @@ mod tests {
             ]
         );
         assert_eq!(p.timeout(), None);
+    }
+
+    /// What tells the fallback from win32-input-mode (double-tap Ctrl needs the latter): a key
+    /// press decoded before any win32-input sequence. A stray release doesn't decide it.
+    #[test]
+    fn presses_and_win32_input_are_tracked() {
+        let mut p = Parser::new();
+        assert!(!p.press_seen() && !p.win32_seen());
+        p.feed_record(KeyRecord {
+            vk: 0x0D,
+            scan: 0x1c,
+            down: false,
+            repeat: 1,
+            ..Default::default()
+        });
+        assert!(!p.press_seen(), "the release of the Enter that started wi");
+        p.feed_str("x");
+        assert!(p.press_seen() && !p.win32_seen(), "the fallback");
+
+        let mut p = Parser::new();
+        p.feed_str(&w32(0x41, 30, 'a' as u16, true, 0));
+        assert!(p.press_seen() && p.win32_seen());
     }
 
     #[test]

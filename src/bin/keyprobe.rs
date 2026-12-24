@@ -1,14 +1,18 @@
 //! `keyprobe`: shows which events this terminal reports through `wi`'s input reader
 //! (`src/input.rs`), in particular whether a bare Ctrl press / release is visible (needed for
-//! double-tap Ctrl) and whether a paste arrives as one `Paste` event (SPEC §2.1).
+//! double-tap Ctrl) and whether a paste arrives as one `Paste` event (SPEC §2.1). Each double tap
+//! `wi`'s detector sees is reported (SPEC §4.4).
 //!
 //! Run with `cargo run --bin keyprobe`. `--crossterm` reads with crossterm's own reader instead,
 //! for comparison; `--mouse` turns on mouse reporting. Quit with `q` three times in a row or
 //! Ctrl-C twice.
 
-// The same input reader `wi` uses.
+// The same input reader and double-tap detector `wi` uses.
 #[path = "../input.rs"]
 mod input;
+#[allow(dead_code)]
+#[path = "../keys.rs"]
+mod keys;
 #[allow(dead_code)]
 #[path = "../platform/mod.rs"]
 mod platform;
@@ -242,21 +246,34 @@ fn run(use_crossterm: bool, mouse: bool) -> Result<()> {
 
     let mut verdict = Verdict::default();
     let mut quit = QuitCounter::default();
+    let mut double_tap = keys::DoubleTap::default();
     loop {
         let ev = if use_crossterm {
             event::read()?
         } else {
             input::read()?
         };
+        let now = std::time::Instant::now();
         say(&mut out, &format!("{ev:?}"))?;
         if let Event::Key(key) = &ev {
             say(&mut out, &format!("  {}", summarize_key(key)))?;
             if verdict.observe(key) {
                 say(&mut out, &format!("  >> {}", verdict.line()))?;
             }
+            if double_tap.key(key, now) {
+                say(
+                    &mut out,
+                    "  >> double tap Ctrl (wi toggles INSERT / COMMAND)",
+                )?;
+            }
             if quit.feed(key) {
                 break;
             }
+        } else if !matches!(&ev, Event::Resize(..))
+            && !matches!(&ev, Event::Mouse(m) if m.kind == event::MouseEventKind::Moved)
+        {
+            // As in `wi`: a paste, click or focus change breaks a tap.
+            double_tap.interrupt();
         }
     }
     say(&mut out, &format!("final: {}", verdict.line()))?;

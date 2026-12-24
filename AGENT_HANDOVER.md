@@ -4,12 +4,11 @@
 
 - **Agent:** Claude Code (Opus 5.5)
 - **Timestamp:** 2026-12-24
-- **Branch:** `m1/scaffold`, milestone 1, PR https://github.com/wolfclostermann/wolf-ide/pull/1
-  into `main`. The fix branches (`m1/input-fixes`, `m1/render-fixes`, `m1/copy-feedback`,
-  `m1/version`) were merged through `m1/fixes` into it and deleted.
-- **Status:** bugs 1–9, copy feedback, the COMMAND-mode paste notice and `wi --version` are on
-  `m1/scaffold`, hand-tested by the user in `wi`. Checks pass on Windows and (clippy) on macOS
-  arm64 with Rust 1.101.0. Waiting on PR 1's CI, then the user's call to merge it.
+- **Branch:** `keys/double-tap-ctrl`, off `main`. Milestone 1 (PR
+  https://github.com/wolfclostermann/wolf-ide/pull/1) is merged into `main`.
+- **Status:** double-tap Ctrl built on `keys/double-tap-ctrl` (architect), not pushed. Checks
+  pass on Windows and (clippy) on macOS arm64. Awaiting the user's hand test, and a decision on
+  macOS (below).
 
 ## Objective
 
@@ -146,9 +145,8 @@ well covered; bug 2 can be tested in `State::route` as it stands.
 The next session runs **inside `wi`** (dogfooding), started from the repo root with the installed
 copy (`cargo install --path . --bin wi`, into `~/.cargo/bin`).
 
-- **Branch from `m1/scaffold`**, not `main`: `main` doesn't have milestone 1 until
-  https://github.com/wolfclostermann/wolf-ide/pull/1 is merged. Stack new branches on
-  `m1/scaffold` and open their PRs against it, or against `main` once PR 1 is in.
+- **Branch from `main`**: milestone 1 (https://github.com/wolfclostermann/wolf-ide/pull/1) is
+  merged.
 - **Don't build over the running `wi`:** `cargo build` writes `target\`, which is fine. Only
   `cargo install` replaces the running `~/.cargo/bin/wi.exe`, and Windows refuses while it runs.
   The user quits `wi` to re-install.
@@ -163,9 +161,17 @@ copy (`cargo install --path . --bin wi`, into `~/.cargo/bin`).
    after the flash, and on a narrow terminal in COMMAND mode the key hints can cut off the notice.
 2. ~~`wi --version`~~: prints the build's commit, e.g. `wi 0.1.0 (755baf2 2026-12-24)` (SPEC
    §2.2, `build.rs`, `src/version.rs`). Use it to check what an installed `wi` was built from.
-3. **Now:** merge PR 1 into `main` once CI is green and the user agrees (the user merges or says
-   to).
-4. Smaller open bugs 10–13 (panic hook, raw mode on failed start, transcript reset, selection
+3. ~~Merge PR 1 into `main`~~: done.
+4. **Now: double-tap Ctrl**, done on `keys/double-tap-ctrl`, awaiting the user's hand test. A
+   double tap of bare Ctrl toggles INSERT / COMMAND (`keys::DoubleTap`, SPEC §4.4 "Double-tap
+   Ctrl", with the rules decided there); off with a notice where bare modifiers aren't reported
+   (`input::bare_modifiers`). Hand test: Windows Terminal and a classic conhost window (tap
+   toggles both ways; held Ctrl, Ctrl+a / Ctrl+c, AltGr on a German layout and Shift between
+   taps don't; `cargo run --bin keyprobe` prints `>> double tap Ctrl` per tap). **Decision
+   needed on macOS:** the kitty flags lose composed text (Option+key, dead keys) because
+   crossterm 0.29 doesn't parse "associated text", so they are opt-in (`WI_KITTY_KEYBOARD=1`,
+   SPEC §2.1). Options: keep opt-in, accept the loss, or read Unix input ourselves.
+5. Smaller open bugs 10–13 (panic hook, raw mode on failed start, transcript reset, selection
    text read on release).
-5. Milestone 2 (SPEC §9): tracker and task worktrees, the sidebar, the new-task form, the brief.
+6. Milestone 2 (SPEC §9): tracker and task worktrees, the sidebar, the new-task form, the brief.
    Plan it and split it between agents first.

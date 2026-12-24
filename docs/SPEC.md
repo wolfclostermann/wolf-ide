@@ -46,7 +46,7 @@ Built and used on **Windows first**; macOS compiles and runs its tests in CI fro
 | `libc` `dup` + `poll` on the PTY master, 500 ms timeout | A blocking reader thread per pane on `portable-pty`'s reader (ConPTY on Windows). It exits on EOF / error, or when the pane's weak references are gone after the next read. |
 | SIGHUP, wait 200 ms, SIGKILL, reap | Kill through `portable-pty`'s child handle on a short-lived thread, then wait. Same "no zombies, no UI stall" rule. |
 | `$SHELL -l` | `pwsh` on Windows (falling back to `powershell.exe`), `$SHELL -l` on macOS. |
-| Double-tap Ctrl via kitty keyboard protocol | On Windows, win32-input-mode (below) reports bare Ctrl press / release in every console host; on macOS where the terminal supports the kitty protocol. The detector is not built yet. `Ctrl-a` always works. |
+| Double-tap Ctrl via kitty keyboard protocol | The detector is `keys::DoubleTap` (§4.4 "Double-tap Ctrl"). On Windows, win32-input-mode (below) reports bare Ctrl press / release in every console host; in the fallback without it the detector is off. On macOS it is off by default and opt-in through the kitty protocol (`WI_KITTY_KEYBOARD=1`, below), pending a decision. Where it is off a notice says so; `Ctrl-a` always works. |
 | `open` / `xdg-open` | `open` on macOS, `start` (via `cmd /c start ""`) on Windows. |
 
 PTY details settled in milestone 1:
@@ -64,10 +64,25 @@ PTY details settled in milestone 1:
   UI.
 
 **Terminal input** (settled in milestone 1). All input comes through one seam, `input::poll` /
-`input::read` (plus `enable`, `restore`, `set_mouse_capture`), yielding crossterm `Event`s, so
-`keys` and `App::handle_event` don't know the platform.
+`input::read` (plus `enable`, `enable_keyboard`, `restore`, `set_mouse_capture`), yielding
+crossterm `Event`s, so `keys` and `App::handle_event` don't know the platform.
+`input::bare_modifiers` says whether bare modifier presses and releases are reported (`Unknown`,
+`Reported`, `NotReported(why)`); the event loop passes it to the app each pass.
 
-- **macOS:** crossterm's reader.
+- **macOS:** crossterm's reader, in legacy keyboard mode by default, so bare modifiers aren't
+  reported and double-tap Ctrl is off (with a notice).
+  - **Double-tap Ctrl on macOS (provisional, opt-in).** With `WI_KITTY_KEYBOARD=1`,
+    `enable_keyboard` (called after entering the alternate screen: terminals keep one flag stack
+    per screen) probes `supports_keyboard_enhancement` and, if supported, pushes the kitty flags
+    disambiguate + report event types + report alternate keys + report all keys as escape codes;
+    `restore` pops them, also from the panic hook. Alternate keys fold Shift into the character
+    (Shift+1 arrives as `!`), and every key re-encodes to the same legacy bytes for the pane
+    (tested in `keys`). Not the default because under "all keys as escape codes" the terminal
+    sends no text, only key events ("report associated text" carries it, and crossterm 0.29
+    doesn't parse that field): text a key composes, such as Option+L for `@` on a German Mac
+    layout, dead keys and input-method text, would be lost. **Open for the user:** keep it
+    opt-in, accept the loss, or read the associated text ourselves (our own Unix input reader,
+    as on Windows).
 - **Windows:** crossterm reads console records there and never reports a paste (a pasted newline
   arrived as Enter). `wi` reads the console itself (`platform::input`, `platform::vt_input`):
   - The console input mode becomes `ENABLE_VIRTUAL_TERMINAL_INPUT | ENABLE_WINDOW_INPUT` (QuickEdit
@@ -98,6 +113,11 @@ PTY details settled in milestone 1:
     (`CSI` / `SS3` keys with xterm modifiers, `ESC` prefix as Alt, control bytes as Ctrl). A lone
     `ESC` counts as the Esc key after 30 ms of quiet, or at once when the next record arrives.
     Bare modifiers still come as raw records; Shift+Enter is indistinguishable from Enter there.
+    `wi` takes a key press decoded before any win32-input sequence as the sign of the fallback
+    (`Parser::press_seen` without `win32_seen`; a release doesn't count, as the release of the
+    Enter that started `wi` can come before the mode is on), and turns double-tap Ctrl off there
+    with a notice, since the raw records' order against the VT text is unverified. Until the
+    first key press it is `Unknown` and the detector runs.
   - **Mouse:** SGR (`CSI < b;x;y M/m`) and X10 (`CSI M bxy`) reports become `Event::Mouse` with
     wheel and modifiers. `set_mouse_capture` turns reporting on through VT, not crossterm's
     `EnableMouseCapture`, which on Windows resets the console mode and loses VT input.
@@ -274,7 +294,47 @@ Key encoding beyond clanker-wrangler §4.4 (settled in milestone 1):
   On Windows a paste is recognised by reading the console's VT input (§2.1 "Terminal input").
 - **AltGr and double-tap Ctrl:** AltGr reports a Left Ctrl press before the Right Alt press, so
   the double-tap detector must not count a Ctrl press followed by Right Alt (unverified on a real
-  AltGr keyboard).
+  AltGr keyboard). It doesn't: the Right Alt press is another key (below).
+
+#### Double-tap Ctrl
+
+A **double tap of a bare Ctrl toggles** INSERT and COMMAND, in both directions (from COMMAND it
+returns to INSERT, as `i` / `Esc` do). `Ctrl-a` still enters COMMAND from INSERT, and in COMMAND
+sends `Ctrl-a` through and returns to INSERT. Code: `keys::DoubleTap`, a pure state machine fed
+every key event (presses, repeats and releases) with the time it arrived; `App::handle_event`
+feeds it before the usual key handling. Settled when building it:
+
+- **Two press-release pairs of the same Ctrl key**, Left or Right; Left then Right doesn't count,
+  nor do both Ctrls held at once.
+- **350 ms from the first press to the second release** (inclusive). A first tap older than that
+  is forgotten, and a press after it starts a new tap.
+- **A bare press:** the press must carry only the Ctrl modifier (Shift or Alt already held: no
+  tap). Release modifiers are not checked (Windows reports none; crossterm's kitty decoder keeps
+  Ctrl set).
+- **Any other key pressed in between breaks it**, bare modifiers included: a chord (Ctrl+a,
+  Ctrl+c: the Ctrl's release then counts for nothing), AltGr (its Right Alt press), Shift or Alt.
+  A **release** of another key does not, since its press came before the tap began (typing that
+  rolls into the tap).
+- **Held Ctrl:** an autorepeat of the Ctrl breaks it, and so does a Ctrl held past the window.
+- **Other input breaks it:** a paste, a mouse press / release / drag / wheel, a focus change.
+  Mouse moves and resizes don't.
+- **The taps reach nothing else.** A bare Ctrl encodes to no bytes, so it never reaches the pane
+  and doesn't end scrollback or the selection (milestone 1 bug 1); the toggle only changes the
+  mode. A third quick tap starts a new double tap.
+- **Where it is unavailable** (`input::bare_modifiers` reports `NotReported`: the Windows fallback,
+  macOS without the opt-in, a terminal without the kitty protocol; §2.1) the detector is off, and
+  the first time this is known the notice `Double-tap Ctrl unavailable (<why>): Ctrl-a for
+  COMMAND` shows (once per run).
+- **Key hints:** while it is available (or not yet known) the status line shows `Ctrl Ctrl /
+  Ctrl-a command` in INSERT and `i/Esc/Ctrl Ctrl insert` in COMMAND; otherwise only `Ctrl-a` and
+  `i/Esc`.
+- **Times** are when `wi` handles each event (neither console records nor crossterm events carry
+  a timestamp), so events queued during a stall longer than the gesture look closer together than
+  they were. Frames take far less than 350 ms, so this is accepted.
+- `keyprobe` runs the same detector and prints a line for each double tap it sees.
+- **Unverified:** a real AltGr keyboard (tested with the event order SPEC §2.1 describes), a
+  classic conhost window (win32-input-mode is expected there too), the Windows fallback, and every
+  macOS terminal.
 
 #### Mouse
 
