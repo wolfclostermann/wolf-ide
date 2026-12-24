@@ -8,6 +8,7 @@ mod clipboard;
 mod input;
 mod keys;
 mod mouse;
+mod notice;
 mod platform;
 mod selection;
 mod session;

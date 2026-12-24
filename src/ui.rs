@@ -1,7 +1,7 @@
 //! Drawing everything: the task layout (SPEC §4.2) with the orchestrator in the main area and the
 //! subagent column on the right, and the bottom status line.
 
-use std::time::SystemTime;
+use std::time::{Instant, SystemTime};
 
 use ratatui::Frame;
 use ratatui::buffer::Buffer;
@@ -62,9 +62,14 @@ fn pane_block() -> Block<'static> {
 pub fn draw(frame: &mut Frame, app: &App, areas: &Areas, now: SystemTime) {
     draw_orchestrator(frame, app, areas.main);
     subagent_view::draw(frame, app.column(), areas.subagents, now);
-    draw_status_line(frame, app, areas.status);
+    let at = Instant::now();
+    draw_status_line(frame, app, areas.status, at);
     if let Some((area, selection)) = app.selection() {
-        highlight(frame.buffer_mut(), area, &selection);
+        if app.flashing(at) {
+            flash(frame.buffer_mut(), area, &selection);
+        } else {
+            highlight(frame.buffer_mut(), area, &selection);
+        }
     }
 }
 
@@ -80,6 +85,24 @@ pub fn highlight(buf: &mut Buffer, area: Rect, selection: &Selection) {
             if selection.contains(cell) {
                 let c = &mut buf[(x, y)];
                 c.modifier.toggle(Modifier::REVERSED);
+            }
+        }
+    }
+}
+
+/// Show the copied cells of `area` in the flash style: reverse video on green, so it stands out
+/// from the plain selection.
+pub fn flash(buf: &mut Buffer, area: Rect, selection: &Selection) {
+    highlight(buf, area, selection);
+    let shown = area.intersection(buf.area);
+    for y in shown.top()..shown.bottom() {
+        for x in shown.left()..shown.right() {
+            let cell = mouse::Cell {
+                row: y - area.y,
+                col: x - area.x,
+            };
+            if selection.contains(cell) {
+                buf[(x, y)].set_fg(Color::Green);
             }
         }
     }
@@ -132,7 +155,7 @@ fn draw_orchestrator(frame: &mut Frame, app: &App, area: Rect) {
     frame.render_widget(widget, area);
 }
 
-fn draw_status_line(frame: &mut Frame, app: &App, area: Rect) {
+fn draw_status_line(frame: &mut Frame, app: &App, area: Rect, now: Instant) {
     let (mode, keys) = match app.mode() {
         Mode::Insert => (
             Span::styled(" INSERT ", Style::new().black().on_cyan()),
@@ -143,7 +166,15 @@ fn draw_status_line(frame: &mut Frame, app: &App, area: Rect) {
             "  q quit · i/Esc insert · s/S subagent · f full/messages · Ctrl-a send Ctrl-a",
         ),
     };
-    let left = Line::from(vec![mode.add_modifier(Modifier::BOLD), Span::raw(keys)]);
+    let mut left = vec![mode.add_modifier(Modifier::BOLD), Span::raw(keys)];
+    if let Some(notice) = app.notice(now) {
+        left.push(Span::raw("  "));
+        left.push(Span::styled(
+            notice.to_string(),
+            Style::new().fg(Color::Green).add_modifier(Modifier::BOLD),
+        ));
+    }
+    let left = Line::from(left);
     let session = app.launch().session_id.to_string();
     let right = Line::from(format!("session {} ", &session[..8]))
         .dark_gray()
