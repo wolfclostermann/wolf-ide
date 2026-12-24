@@ -5,8 +5,11 @@ Project → Task → agents and shells, with live panes for every subagent and a
 
 - **Specification:** `docs/SPEC.md`. It is the source of truth; behaviour not in it is a question
   for the user, not a guess. Record decisions back into it.
-- **Design it is rebuilt from:** `docs/clanker-wrangler-spec.md` (the author's work tool). Rebuild
-  from the spec; there is no source to copy.
+- **Design it is rebuilt from:** the clanker-wrangler spec (the author's work tool), kept
+  **outside the repo** at `~/Documents/wolf-ide-private/clanker-wrangler-spec.md` because the repo
+  is public. Never copy it, or quote it at length, into the repo. Rebuild from the spec; there is
+  no source to copy. Agents working off this machine won't have it: `docs/SPEC.md` must stand on
+  its own for anything they need.
 - **Milestones:** `docs/SPEC.md` §9. Current progress and next steps: `AGENT_HANDOVER.md`.
 
 ## Delegation
@@ -26,8 +29,7 @@ task. The orchestrating session plans, reviews and talks to the user.
 ## Code
 
 - Rust edition 2024, stable toolchain. Crates as `docs/SPEC.md` §2.
-- One concern per module; the module list in `docs/clanker-wrangler-spec.md` §3.2 is the starting
-  shape.
+- One concern per module; the module list in the clanker-wrangler spec §3.2 is the starting shape.
 - Idle costs nothing: redraw only on change, poll files by mtime (SPEC §5.1 for transcripts).
 - Never write user files wholesale: surgical writes to tracker files only (clanker-wrangler §5.3).
 - Git operations follow clanker-wrangler §7 / SPEC §3.2: branch from the remote default, delete

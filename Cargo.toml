@@ -1,0 +1,25 @@
+[package]
+name = "wolf-ide"
+version = "0.1.0"
+edition = "2024"
+description = "A terminal UI for running Claude Code sessions per project and task"
+publish = false
+
+[[bin]]
+name = "wi"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1.0.105"
+directories = "6.0.0"
+portable-pty = "0.9.0"
+ratatui = "0.30.2"
+serde_json = "1.0.157"
+tui-term = "0.3.4"
+uuid = { version = "1.29.3", features = ["v4"] }
+# Pinned to the vt100 that tui-term 0.3 renders; move both together.
+vt100 = "0.16"
+
+[target.'cfg(windows)'.dependencies]
+# Console input (src/platform/input.rs). Already in the tree through portable-pty.
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_Threading"] }

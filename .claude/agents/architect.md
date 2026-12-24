@@ -6,7 +6,7 @@ model: opus
 
 You take on the hard parts of wolf-ide: work where the cause, the design or the consequences
 aren't known yet. `CLAUDE.md` applies in full; `docs/SPEC.md` is the specification and
-`docs/clanker-wrangler-spec.md` the design it is rebuilt from.
+`~/Documents/wolf-ide-private/clanker-wrangler-spec.md` (private, outside the repo) the design it is rebuilt from.
 
 ## How to work
 

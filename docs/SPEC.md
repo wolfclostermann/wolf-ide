@@ -5,7 +5,7 @@ on software work. It is a **tiling manager for Claude sessions with an organisat
 work is organised as **Project → Task → agents and shells**, and for each task you can watch the
 orchestrator session, every subagent it spawns, and the builds and tests they run.
 
-It is **rebuilt from the clanker-wrangler spec** ([`clanker-wrangler-spec.md`](clanker-wrangler-spec.md),
+It is **rebuilt from the clanker-wrangler spec** (a private document kept outside this repo at `~/Documents/wolf-ide-private/clanker-wrangler-spec.md`,
 a work tool by the same author), not from its source. Where this document says "as clanker-wrangler", the behaviour in that spec applies
 unchanged; this document records what is different or new.
 
@@ -35,7 +35,7 @@ There is no built-in code editor. Hand edits open in `$VISUAL` / `$EDITOR`.
 
 As clanker-wrangler §2: **Rust (edition 2024)**, `ratatui` + `crossterm`, `portable-pty`, `vt100`,
 `tui-term`, `pulldown-cmark`, `toml` / `toml_edit`, `serde_json`, `fuzzy-matcher`, `chrono`,
-`directories`. Not needed: `ureq` (no Jira), `libc` (see below).
+`directories`, and on Windows `windows-sys` (console input, §2.1). Not needed: `ureq` (no Jira), `libc` (see below).
 
 ### 2.1 Platforms
 
@@ -46,8 +46,79 @@ Built and used on **Windows first**; macOS compiles and runs its tests in CI fro
 | `libc` `dup` + `poll` on the PTY master, 500 ms timeout | A blocking reader thread per pane on `portable-pty`'s reader (ConPTY on Windows). It exits on EOF / error, or when the pane's weak references are gone after the next read. |
 | SIGHUP, wait 200 ms, SIGKILL, reap | Kill through `portable-pty`'s child handle on a short-lived thread, then wait. Same "no zombies, no UI stall" rule. |
 | `$SHELL -l` | `pwsh` on Windows (falling back to `powershell.exe`), `$SHELL -l` on macOS. |
-| Double-tap Ctrl via kitty keyboard protocol | Kept where the terminal reports bare modifier presses; verify Windows Terminal with a `keyprobe` binary. `Ctrl-a` always works. |
+| Double-tap Ctrl via kitty keyboard protocol | On Windows, win32-input-mode (below) reports bare Ctrl press / release in every console host; on macOS where the terminal supports the kitty protocol. The detector is not built yet. `Ctrl-a` always works. |
 | `open` / `xdg-open` | `open` on macOS, `start` (via `cmd /c start ""`) on Windows. |
+
+PTY details settled in milestone 1:
+
+- **Terminal queries are answered.** ConPTY asks for the cursor position (`CSI 6 n`) when a
+  pseudoconsole starts and runs nothing until it gets an answer. Every pane therefore answers
+  `CSI 6 n` (cursor position), `CSI 5 n` (`CSI 0 n`) and primary device attributes `CSI c`
+  (`CSI ? 1 ; 2 c`, a VT100, so a program probing for newer keyboard protocols falls back to legacy
+  keys at once). Other queries go unanswered.
+- **Exit is polled too.** ConPTY gives the reader no EOF when the child exits, only when the
+  pseudoconsole closes, so each tick also asks the child handle (non-blocking); that gives the exit
+  code. On drop, a short-lived thread kills, waits, and only then closes the PTY (closing a ConPTY
+  can block).
+- **Input goes through a writer thread** per pane, so a program that stops reading can't stall the
+  UI.
+
+**Terminal input** (settled in milestone 1). All input comes through one seam, `input::poll` /
+`input::read` (plus `enable`, `restore`, `set_mouse_capture`), yielding crossterm `Event`s, so
+`keys` and `App::handle_event` don't know the platform.
+
+- **macOS:** crossterm's reader.
+- **Windows:** crossterm reads console records there and never reports a paste (a pasted newline
+  arrived as Enter). `wi` reads the console itself (`platform::input`, `platform::vt_input`):
+  - The console input mode becomes `ENABLE_VIRTUAL_TERMINAL_INPUT | ENABLE_WINDOW_INPUT` (QuickEdit
+    kept as the user had it), and `wi` asks for **win32-input-mode** (`CSI ? 9001 h`). conhost
+    then encodes every key event, press and release, bare modifiers included, as
+    `CSI Vk;Sc;Uc;Kd;Cs;Rc _`, so keys keep their exact modifiers (Shift+Enter, Ctrl+Backspace,
+    AltGr as Left Ctrl + Right Alt) and the Esc key needs no timeout. The mode is conhost's, so it
+    works the same in Windows Terminal (through ConPTY) and in a classic console window; ConPTY
+    does not pass `CSI ? 9001 h/l` on to the terminal.
+  - Records are read with `ReadConsoleInputW`: key-down characters are the VT input; records the
+    console did not translate (window size, focus, and in the fallback below releases and bare
+    modifiers) are decoded directly. Each poll first reads everything queued (in batches of 128),
+    even with a zero timeout, and only then settles a sequence that has waited past its timeout,
+    so a slow frame between two reads can't split a sequence whose rest is already queued
+    (`platform::input_poll`, tested on every platform).
+  - **Pastes:** `wi` enables bracketed paste; both Windows Terminal and conhost's own paste then
+    wrap the text in `CSI 200 ~` … `CSI 201 ~`. In win32-input-mode the markers arrive as
+    injected text (`Vk` 0) and the pasted characters as key presses (a CRLF as one Enter, LF as
+    Ctrl+Enter); the parser collects the characters of every key press between the markers into
+    one `Event::Paste`. Each key press is one line break, so both Enter and Ctrl+Enter become CR
+    (a CRLF line followed by an LF one keeps both breaks, not one CRLF). Only injected text can
+    end a paste: an end marker inside the pasted text arrives as key presses and stays text. In
+    plain VT input (the fallback below, and macOS) the two can't be told apart, so the first
+    `CSI 201 ~` ends the paste, as for any terminal program; terminals are expected to keep it out
+    of pasted text (xterm, for one, strips ESC from bracketed pastes by default). A paste split
+    across reads is joined; one whose end marker never comes is delivered after 1 s of quiet.
+  - **Fallback** (a conhost without win32-input-mode): plain VT input, decoded the same way
+    (`CSI` / `SS3` keys with xterm modifiers, `ESC` prefix as Alt, control bytes as Ctrl). A lone
+    `ESC` counts as the Esc key after 30 ms of quiet, or at once when the next record arrives.
+    Bare modifiers still come as raw records; Shift+Enter is indistinguishable from Enter there.
+  - **Mouse:** SGR (`CSI < b;x;y M/m`) and X10 (`CSI M bxy`) reports become `Event::Mouse` with
+    wheel and modifiers. `set_mouse_capture` turns reporting on through VT, not crossterm's
+    `EnableMouseCapture`, which on Windows resets the console mode and loses VT input.
+  - `restore` sends `CSI ? 9001 l` and puts the console mode back, on exit and from the panic
+    hook.
+  - No crate covered this without a large dependency tree (termwiz brings terminfo and more;
+    crossterm's VT parser is private): the parser is about 550 lines (plus tests) in `platform::vt_input`, tested on
+    every platform. `windows-sys` (already in the tree via `portable-pty`) provides the console
+    calls.
+- `keyprobe` reads through the same seam (`--crossterm` for crossterm's reader, `--mouse` for
+  mouse reports).
+
+### 2.2 Version
+
+`wi --version` / `-V` prints `wi <version> (<short hash>[-dirty] <commit date>)`, e.g.
+`wi 0.1.0 (bc7c128 2026-12-24)`, so an installed binary can be traced to its commit. `-dirty`
+means tracked files had uncommitted changes at build time. Without git, or outside a checkout, it
+prints `wi 0.1.0 (unknown commit)`; the build never fails over git. `build.rs` runs `git` (no
+dependencies), sets `WI_GIT_*` env vars and reruns when HEAD, the branch ref, `packed-refs`, the
+index or the sources change (paths come from `git rev-parse`, as `.git` is a file in worktrees).
+The flag is checked first in `main()`, before the terminal is touched; other arguments are ignored.
 
 ---
 
@@ -131,7 +202,7 @@ From `directories` (per OS). As clanker-wrangler §9: `config.toml`, `panes.json
 `sessions/<pane-key>.json`, `recent.toml`, `crash.log`; plus `builds/` (§6).
 
 Config sections: top level (`projects_root`, `scan_depth`, `command`, `restore_panes`,
-`scrollback`), `[keys]`, `[layout]`, `[worktrees]` (`root`, `branch_prefix` = `wolf/`),
+`scrollback`, default 10 000 lines), `[keys]`, `[layout]`, `[worktrees]` (`root`, `branch_prefix` = `wolf/`),
 `[tracker]` (`dir`, `brief_agents`), `[subagents]` (§5.4).
 
 ---
@@ -191,6 +262,83 @@ name, summary, repos) and these additions:
 
 Final key choices are settled when implementing; avoid clashing with clanker-wrangler's.
 
+Key encoding beyond clanker-wrangler §4.4 (settled in milestone 1):
+
+- **Shift+Enter** sends `ESC CR`, as Alt+Enter does, which Claude Code takes as a newline.
+- **AltGr** arrives on Windows as Ctrl+Alt; Ctrl+Alt with a non-letter (`@`, `\`, `{`, …) types the
+  character as is. Ctrl+Alt+letter stays a chord (`ESC` + control byte).
+- Key **releases** (reported on Windows) are ignored.
+- **Pastes**: line endings become CR, one per line break; inside bracketed paste any `ESC[201~`
+  in the text is dropped. Where the terminal's end marker can be told from pasted text (Windows,
+  §2.1 "Terminal input") one inside the text doesn't end the paste.
+  On Windows a paste is recognised by reading the console's VT input (§2.1 "Terminal input").
+- **AltGr and double-tap Ctrl:** AltGr reports a Left Ctrl press before the Right Alt press, so
+  the double-tap detector must not count a Ctrl press followed by Right Alt (unverified on a real
+  AltGr keyboard).
+
+#### Mouse
+
+clanker-wrangler §4.4 "Mouse", applied to wolf-ide's panes (settled in milestone 1). Without
+capture, Windows Terminal's alternate-scroll mode turns the wheel into Up / Down keys, which
+scrolled Claude Code's prompt history instead of the pane.
+
+- **Capture.** `wi` turns mouse reporting on (buttons, drags, any motion, SGR) at start and again
+  after every resize (`set_modes`), and off in `restore`, also from the panic hook. The terminal's
+  own selection then needs its bypass modifier (Shift in Windows Terminal).
+- **Main pane, program asked for the mouse** (vt100 `mouse_protocol_mode` not `None`, e.g. Claude
+  Code's fullscreen mode): events inside the pane's screen (not its border) go to the program in
+  pane coordinates, in its mode (X10 presses only and no modifiers; 1000 presses, releases and
+  wheel; 1002 also drags; 1003 also motion) and encoding (SGR, or the legacy byte encoding, which
+  drops events past column / row 223; UTF-8 1005). After a press, its drags and release follow it
+  to the program even outside the pane, clamped to the edge, so the program never misses a release.
+  This lasts until every button pressed on the program is released (a second press mid-drag is
+  forwarded too); the wheel meanwhile is routed as usual and doesn't end it. A plain move (no
+  button down) means a release was missed and ends it.
+  Forwarding an event returns the view to live first. **Shift** takes the mouse back for `wi`
+  (wheel scrolls, drag selects); in Windows Terminal Shift is the terminal's own bypass, so this
+  only matters in terminals that pass Shift+mouse through.
+- **Main pane, otherwise:**
+  - The **wheel** scrolls the pane's scrollback (vt100 `set_scrollback`), 3 lines a notch,
+    clamped to what the scrollback holds; the title shows `scrolled ↑N` and the cursor is hidden.
+    While scrolled back, output leaves the view where it is (vt100 moves the offset with it). The
+    view returns to live on any key or paste sent to the pane (not COMMAND-mode keys), on a mouse
+    event forwarded to the program, or by wheeling back down past the end.
+  - On the **alternate screen** (e.g. `less`) the wheel sends 3 Up / Down arrows a notch, `SS3`
+    in application cursor mode, as a terminal's alternate-scroll mode does.
+- **Subagent panes** (always `wi`'s, they have no program): the wheel over a full pane scrolls its
+  content 3 lines a notch; rows don't scroll. The position is kept per subagent
+  (`Subagent::scroll`) as the **first shown line**, so new lines arriving below don't move what is
+  being read (an offset from the tail would); `None` follows the tail, and scrolling down to the
+  end returns to it. The title shows `↑N`, the lines below the view. `f` resets it. A scrolled pane
+  renders all of its content each frame, the tail-following one only its last screenful.
+- **Focus.** Clicking a subagent pane or row focuses it (`Column::set_focus`); a row then gets a
+  pane (§5.3). Clicking the main pane in COMMAND mode returns to INSERT; the click is then handled
+  as usual (forwarded, or starts a selection).
+- **Selection.** A left-drag in the main pane (when the program hasn't taken the mouse, or with
+  Shift) or in a subagent pane selects a **linear range** of cells (reading order, from the press
+  to the pointer, clamped to the pane's content area), shown in reverse video. On release the text
+  is copied to the clipboard with **OSC 52** (`ESC ] 52 ; c ; <base64> BEL`) written to the real
+  terminal: from the vt100 screen as shown (scrollback included, wrapped rows joined, trailing
+  blanks dropped), or from the subagent pane's drawn lines. A click without movement selects
+  nothing. The highlight stays until the next click or input to the pane. A missed release (button
+  let go outside the window) ends the selection at the next plain move or press.
+- **Feedback.** A **notice** is a message in the bottom status line for 5 s; a newer one replaces
+  it. It and its expiry are part of the frame key, so showing and clearing each redraw. Copying a
+  non-empty selection shows `Copied N characters` (`Copied 1 character`; N counts characters, not
+  bytes), and flashes the selected cells (reverse video, green) for 250 ms before they settle into
+  the usual highlight; an empty copy shows nothing. A paste in COMMAND mode is still dropped, with
+  the notice `Paste ignored in COMMAND mode`. Code: `notice`.
+- **OSC 52 from panes** (clanker-wrangler §3.3): vt100 0.16's `copy_to_clipboard` callback collects
+  a program's clipboard writes; each tick forwards them to the real terminal, after checking the
+  selector (`cpqs0-7`) and data (base64 characters only) so a pane can't smuggle other sequences
+  out. Clipboard reads (`OSC 52 ; ?`) are not answered.
+- Code: `mouse` (coordinates, encoding, alternate-scroll arrows, scroll clamping), `selection`
+  (range, text extraction), `clipboard` (base64, OSC 52), `app::mouse` (the routing decision,
+  pure and tested, and carrying it out).
+- **Windows console host (unverified):** `wi` keeps QuickEdit as the user has it (§2.1), and with
+  QuickEdit on a classic console window may keep the mouse for its own selection. Windows
+  Terminal is unaffected; checked there through a pseudoconsole with injected SGR input.
+
 ---
 
 ## 5. The subagent view
@@ -204,13 +352,18 @@ Claude Code writes each subagent as it runs:
 ~/.claude/projects/<cwd-slug>/<session-id>/subagents/agent-<id>.meta.json  # metadata
 ```
 
-`meta.json` holds `agentType`, `description`, `model`, `spawnDepth`, `finished` and the parent's
-`toolUseId`. wolf-ide chooses each orchestrator's session id and follows it through `/clear` and
+`meta.json` holds `agentType`, `description`, `model`, `spawnDepth`, `toolUseId` (the parent's
+`Agent` call) and, once the subagent has returned, `finished: true` (absent while it runs; the
+file is rewritten then). The folder appears with the session's first subagent. wolf-ide chooses each orchestrator's session id and follows it through `/clear` and
 `/resume` with the `SessionStart` hook (clanker-wrangler §6.3), so it knows which `subagents/`
 folder to watch.
 
 The folder is polled (≈ every 500 ms while the orchestrator is working, 2 s when idle). Each
 transcript is read **incrementally** from the last byte offset; only complete lines are parsed.
+An idle poll costs one `stat` per transcript and meta file plus one for the folder, which is
+listed only when its mtime changes (and every 10th poll as a fallback). A transcript that shrinks,
+vanishes or whose first bytes change was replaced: its pane is cleared and it is read again from
+the start. No threads.
 Hooks (`SubagentStart`, `SubagentStop`, `PostToolUse`) may be added later for anything polling
 can't see.
 
@@ -223,7 +376,12 @@ A subagent pane replays the transcript in Claude Code's style, without an input 
   and, in full mode, the result body (clipped);
 - `✻ Thinking…` for thinking blocks: **thinking text is not recorded** in transcripts, so it
   can't be shown;
+- the prompt it was given, then any later messages to it;
+- `Interrupted` / API errors and compaction markers where they happened;
 - nested subagents (`spawnDepth` > 1) indented under their parent.
+
+**Messages only** shows the prompt and messages, assistant text, interruptions and errors; it hides
+thinking and tool calls.
 
 The header shows type, model, description, status (running / done / failed) and elapsed time.
 Updates arrive one step at a time (a message, a tool call, a result), not word by word.
@@ -235,9 +393,96 @@ Updates arrive one step at a time (a message, a tool call, a result), not word b
 - A finished subagent collapses to a row after 60 s.
 - Panes default to **full** mode; `f` toggles messages only.
 
+Details (decided when building it):
+
+- *Active* means the time of its latest transcript line; *finished* means done or failed (§5.5),
+  and the 60 s count from its last line, so subagents that finished before wolf-ide started show
+  as rows straight away.
+- Panes and rows are each listed in **column order**, not activity order, so panes don't jump
+  about: top-level subagents by start time, each followed by its nested ones.
+- The focused subagent always has a pane, taking the place of the least recently active one
+  (even a collapsed finished one expands while focused).
+- `s` / `S` step through the column order (panes and rows alike), wrapping.
+- Drawing (`src/subagent_view.rs`): a pane shows the *end* of its content unless scrolled with
+  the wheel (§4.4 "Mouse"); the
+  title carries `type · model · description` and, right-aligned, status and elapsed (`0m41`,
+  `1m20`, `1h05`); a focused pane has a magenta border. Rows read
+  `▸ type · model · status · elapsed · description`, indented two cells per nesting level, below
+  the panes. Polling is every 500 ms while a subagent runs or the orchestrator is working, else 2 s.
+
 ### 5.4 Config
 
 `[subagents]`: `max_panes` (3), `collapse_finished_after` (60 s), `default_mode` (`full`).
+
+### 5.5 Transcript format
+
+What Claude Code writes, as observed on 2026-12 builds (31 subagent transcripts across four
+projects). Nothing here is a documented interface: parse defensively, ignore what isn't
+recognised, and never stop a tail on a bad line.
+
+**Folder.** `<cwd-slug>` is the session's working directory with every UTF-16 unit that isn't an
+ASCII letter or digit replaced by `-` (`C:\Users\wolf\Projects\wolf-ide` →
+`C--Users-wolf-Projects-wolf-ide`). The root is `$CLAUDE_CONFIG_DIR/projects` if that is set, else
+`~/.claude/projects`. Claude Code shortens slugs of very long paths with a hash; for those, find
+the session by scanning the project folders for `<session-id>/` (`session::find_session_dir`).
+
+**Lines.** One JSON object per line, written a step at a time. Every line has a `type`:
+
+| `type` | Used | Notes |
+| --- | --- | --- |
+| `user` | yes | `message.content` is a string (the prompt: always the first line) or an array of `text` / `tool_result` blocks |
+| `assistant` | yes | `message.content` holds **one block per line** (`thinking`, `text` or `tool_use`); blocks of one API response share `message.id` and `stop_reason` |
+| `system` | `compact_boundary` only | Compaction marker |
+| `attachment` | no | Hook results, tool lists, queued background-task notices, … |
+| `api-request`, `api-request-blob`, `api-request-shape`, `data-flow-records` | no | Bookkeeping, **most of the file's bytes** (copies of whole requests). They start with `{"type":"…"`, so they are skipped before JSON parsing |
+
+Fields used on `user` / `assistant` lines: `timestamp` (UTC, `2026-12-21T20:50:12.345Z`), `cwd`
+(to show paths relative to it), `isMeta` (system notifications and coordinator messages: not
+shown), `isCompactSummary` (the summary after compaction: not shown), `isApiErrorMessage`
+(synthetic assistant message for an API error) and `toolUseResult` (below). Thinking blocks carry
+`thinking: ""` (1046 of 1048 observed) and a signature.
+
+**Tool calls and results.** A `tool_use` block has `id`, `name` and `input`; the result is a
+`tool_result` block in a later `user` line with `tool_use_id` = that `id`, `content` (a string,
+or blocks: `text`, `image`, `tool_reference`) and `is_error` (only when true; errors are often
+wrapped in `<tool_use_error>…</tool_use_error>`). Parallel calls are several `tool_use` lines
+followed by their results. The same line's `toolUseResult` is the structured result, by tool
+(a plain string for errors):
+
+| Tool | `toolUseResult` | Summary shown |
+| --- | --- | --- |
+| Read | `file.numLines` (`file.base64` for images) | `Read 214 lines` / `Read image` |
+| Edit, Write (update) | `structuredPatch[].lines` (`+` / `-` / space prefixed) | `+12 −2`, body is the diff |
+| Write (new file) | `type: "create"`, `content` | `Wrote 40 lines` |
+| Bash, PowerShell | `stdout`, `stderr`, `interrupted`, `backgroundTaskId` | first output line / `(No output)` / `Running in background` |
+| Grep, Glob | `mode`, `numFiles`, `numLines`, `numMatches` | `Found 4 lines` / `Found 2 files` |
+| WebFetch | `bytes`, `code`, `codeText` | `Received 2.0 KB (200 OK)` |
+| Agent | `agentId`, `status` | `Launched in background` / `Done` |
+| TaskStop and others with `message` | `message` | its first line |
+| anything else | | first line of the result text |
+
+The call's target comes from `input`: `file_path` (Read/Write/Edit), `command` (first line),
+`pattern`, `url`, `query`, `description` (Agent), else the first of those fields present.
+Result bodies keep at most 20 lines of 300 chars, with a count of the lines left out.
+
+**Status.** *Done*: `meta.json` has `finished: true` (the last line is then an `end_turn` text
+message). *Failed*: the transcript's last event is `[Request interrupted by user…]` (a user text
+block; the subagent was stopped, e.g. Esc in the orchestrator) or an API error message.
+Otherwise *running*. A subagent whose orchestrator died without finishing it stays *running*:
+the transcript can't tell; the main session transcript's `tool_result` for its `toolUseId` (or
+a `SubagentStop` hook) could, later.
+
+**Nesting.** `meta.toolUseId` is the id of the `Agent` tool call that spawned it, in the parent's
+transcript (verified for depth 1: it matches the `Agent` `tool_use` in the main session
+transcript, whose result's `toolUseResult.agentId` is the subagent's id). A nested subagent's
+parent is therefore the subagent whose transcript has a `tool_use` with that id.
+**Unverified:** no `spawnDepth` > 1 sample existed on this machine; nested transcripts are
+assumed to land in the same `subagents/` folder. Where no parent is found, the indent falls back
+on `spawnDepth`.
+
+**Other fields seen in `meta.json`** (ignored unless listed): `isBuiltIn`, `modelNotNamed`,
+`pickedEffortModel`, `requestNonInteractive`, `requestShape`, `launchedWithDefaults`,
+`spawnedWithWorktree`, `worktreePath` and `worktreeBranch` (kept, for the header).
 
 ---
 
