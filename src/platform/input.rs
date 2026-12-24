@@ -24,7 +24,6 @@ mod imp {
         let _ = set_mouse_capture(false);
     }
 
-    #[allow(dead_code)] // wi turns mouse capture on with the mouse work (clanker-wrangler §4.4)
     pub fn set_mouse_capture(on: bool) -> io::Result<()> {
         if on {
             execute!(io::stdout(), EnableMouseCapture)
@@ -180,7 +179,6 @@ mod imp {
 
     /// Mouse reporting through VT (crossterm's `EnableMouseCapture` would reset the console
     /// mode on Windows and lose VT input). Reports arrive as [`Event::Mouse`].
-    #[allow(dead_code)] // wi turns mouse capture on with the mouse work (clanker-wrangler §4.4)
     pub fn set_mouse_capture(on: bool) -> io::Result<()> {
         MOUSE.store(on, Ordering::SeqCst);
         write_out(if on { MOUSE_ON } else { MOUSE_OFF })

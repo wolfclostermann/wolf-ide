@@ -256,6 +256,60 @@ Key encoding beyond clanker-wrangler §4.4 (settled in milestone 1):
   the double-tap detector must not count a Ctrl press followed by Right Alt (unverified on a real
   AltGr keyboard).
 
+#### Mouse
+
+clanker-wrangler §4.4 "Mouse", applied to wolf-ide's panes (settled in milestone 1). Without
+capture, Windows Terminal's alternate-scroll mode turns the wheel into Up / Down keys, which
+scrolled Claude Code's prompt history instead of the pane.
+
+- **Capture.** `wi` turns mouse reporting on (buttons, drags, any motion, SGR) at start and again
+  after every resize (`set_modes`), and off in `restore`, also from the panic hook. The terminal's
+  own selection then needs its bypass modifier (Shift in Windows Terminal).
+- **Main pane, program asked for the mouse** (vt100 `mouse_protocol_mode` not `None`, e.g. Claude
+  Code's fullscreen mode): events inside the pane's screen (not its border) go to the program in
+  pane coordinates, in its mode (X10 presses only and no modifiers; 1000 presses, releases and
+  wheel; 1002 also drags; 1003 also motion) and encoding (SGR, or the legacy byte encoding, which
+  drops events past column / row 223; UTF-8 1005). After a press, its drags and release follow it
+  to the program even outside the pane, clamped to the edge, so the program never misses a release.
+  Forwarding an event returns the view to live first. **Shift** takes the mouse back for `wi`
+  (wheel scrolls, drag selects); in Windows Terminal Shift is the terminal's own bypass, so this
+  only matters in terminals that pass Shift+mouse through.
+- **Main pane, otherwise:**
+  - The **wheel** scrolls the pane's scrollback (vt100 `set_scrollback`), 3 lines a notch,
+    clamped to what the scrollback holds; the title shows `scrolled ↑N` and the cursor is hidden.
+    While scrolled back, output leaves the view where it is (vt100 moves the offset with it). The
+    view returns to live on any key or paste sent to the pane (not COMMAND-mode keys), on a mouse
+    event forwarded to the program, or by wheeling back down past the end.
+  - On the **alternate screen** (e.g. `less`) the wheel sends 3 Up / Down arrows a notch, `SS3`
+    in application cursor mode, as a terminal's alternate-scroll mode does.
+- **Subagent panes** (always `wi`'s, they have no program): the wheel over a full pane scrolls its
+  content 3 lines a notch; rows don't scroll. The position is kept per subagent
+  (`Subagent::scroll`) as the **first shown line**, so new lines arriving below don't move what is
+  being read (an offset from the tail would); `None` follows the tail, and scrolling down to the
+  end returns to it. The title shows `↑N`, the lines below the view. `f` resets it. A scrolled pane
+  renders all of its content each frame, the tail-following one only its last screenful.
+- **Focus.** Clicking a subagent pane or row focuses it (`Column::set_focus`); a row then gets a
+  pane (§5.3). Clicking the main pane in COMMAND mode returns to INSERT; the click is then handled
+  as usual (forwarded, or starts a selection).
+- **Selection.** A left-drag in the main pane (when the program hasn't taken the mouse, or with
+  Shift) or in a subagent pane selects a **linear range** of cells (reading order, from the press
+  to the pointer, clamped to the pane's content area), shown in reverse video. On release the text
+  is copied to the clipboard with **OSC 52** (`ESC ] 52 ; c ; <base64> BEL`) written to the real
+  terminal: from the vt100 screen as shown (scrollback included, wrapped rows joined, trailing
+  blanks dropped), or from the subagent pane's drawn lines. A click without movement selects
+  nothing. The highlight stays until the next click or input to the pane. A missed release (button
+  let go outside the window) ends the selection at the next plain move or press.
+- **OSC 52 from panes** (clanker-wrangler §3.3): vt100 0.16's `copy_to_clipboard` callback collects
+  a program's clipboard writes; each tick forwards them to the real terminal, after checking the
+  selector (`cpqs0-7`) and data (base64 characters only) so a pane can't smuggle other sequences
+  out. Clipboard reads (`OSC 52 ; ?`) are not answered.
+- Code: `mouse` (coordinates, encoding, alternate-scroll arrows, scroll clamping), `selection`
+  (range, text extraction), `clipboard` (base64, OSC 52), `app::mouse` (the routing decision,
+  pure and tested, and carrying it out).
+- **Windows console host (unverified):** `wi` keeps QuickEdit as the user has it (§2.1), and with
+  QuickEdit on a classic console window may keep the mouse for its own selection. Windows
+  Terminal is unaffected; checked there through a pseudoconsole with injected SGR input.
+
 ---
 
 ## 5. The subagent view
@@ -320,7 +374,8 @@ Details (decided when building it):
 - The focused subagent always has a pane, taking the place of the least recently active one
   (even a collapsed finished one expands while focused).
 - `s` / `S` step through the column order (panes and rows alike), wrapping.
-- Drawing (`src/subagent_view.rs`): a pane shows the *end* of its content (no scrolling yet); the
+- Drawing (`src/subagent_view.rs`): a pane shows the *end* of its content unless scrolled with
+  the wheel (§4.4 "Mouse"); the
   title carries `type · model · description` and, right-aligned, status and elapsed (`0m41`,
   `1m20`, `1h05`); a focused pane has a magenta border. Rows read
   `▸ type · model · status · elapsed · description`, indented two cells per nesting level, below

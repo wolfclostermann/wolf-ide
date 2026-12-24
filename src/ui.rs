@@ -4,13 +4,16 @@
 use std::time::SystemTime;
 
 use ratatui::Frame;
+use ratatui::buffer::Buffer;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style, Stylize};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Paragraph};
-use tui_term::widget::PseudoTerminal;
+use tui_term::widget::{Cursor, PseudoTerminal};
 
 use crate::app::{App, Mode};
+use crate::mouse;
+use crate::selection::Selection;
 use crate::subagent_view;
 use crate::term::{Size, Status};
 
@@ -28,11 +31,16 @@ pub struct Areas {
 impl Areas {
     /// The orchestrator's terminal size: the main pane inside its border.
     pub fn main_term_size(&self) -> Size {
-        let inner = pane_block().inner(self.main);
+        let inner = self.main_inner();
         Size {
             rows: inner.height,
             cols: inner.width,
         }
+    }
+
+    /// The orchestrator's screen: the main pane inside its border.
+    pub fn main_inner(&self) -> Rect {
+        pane_block().inner(self.main)
     }
 }
 
@@ -51,10 +59,30 @@ fn pane_block() -> Block<'static> {
     Block::bordered()
 }
 
-pub fn draw(frame: &mut Frame, app: &App, areas: &Areas) {
+pub fn draw(frame: &mut Frame, app: &App, areas: &Areas, now: SystemTime) {
     draw_orchestrator(frame, app, areas.main);
-    subagent_view::draw(frame, app.column(), areas.subagents, SystemTime::now());
+    subagent_view::draw(frame, app.column(), areas.subagents, now);
     draw_status_line(frame, app, areas.status);
+    if let Some((area, selection)) = app.selection() {
+        highlight(frame.buffer_mut(), area, &selection);
+    }
+}
+
+/// Show the selected cells of `area` in reverse video.
+pub fn highlight(buf: &mut Buffer, area: Rect, selection: &Selection) {
+    let shown = area.intersection(buf.area);
+    for y in shown.top()..shown.bottom() {
+        for x in shown.left()..shown.right() {
+            let cell = mouse::Cell {
+                row: y - area.y,
+                col: x - area.x,
+            };
+            if selection.contains(cell) {
+                let c = &mut buf[(x, y)];
+                c.modifier.toggle(Modifier::REVERSED);
+            }
+        }
+    }
 }
 
 fn status_span(app: &App) -> Span<'static> {
@@ -81,13 +109,27 @@ fn draw_orchestrator(frame: &mut Frame, app: &App, area: Rect) {
     title.push(status_span(app));
     title.push(Span::raw(" "));
 
+    let parser = term.parser();
+    let scrolled = parser.screen().scrollback();
+    if scrolled > 0 {
+        title.push(Span::raw("· "));
+        title.push(format!("scrolled ↑{scrolled}").yellow());
+        title.push(Span::raw(" "));
+    }
+
     let border = match app.mode() {
         Mode::Insert => Style::new().fg(Color::Cyan),
         Mode::Command => Style::new().fg(Color::Yellow),
     };
     let block = pane_block().title(Line::from(title)).border_style(border);
-    let parser = term.parser();
-    frame.render_widget(PseudoTerminal::new(parser.screen()).block(block), area);
+    let mut widget = PseudoTerminal::new(parser.screen()).block(block);
+    if scrolled > 0 {
+        // The cursor belongs to the live screen, not the scrollback being shown.
+        let mut cursor = Cursor::default();
+        cursor.hide();
+        widget = widget.cursor(cursor);
+    }
+    frame.render_widget(widget, area);
 }
 
 fn draw_status_line(frame: &mut Frame, app: &App, area: Rect) {

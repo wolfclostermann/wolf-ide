@@ -4,9 +4,12 @@
 //! main pane and the subagent column replaying its subagents' transcripts live.
 
 mod app;
+mod clipboard;
 mod input;
 mod keys;
+mod mouse;
 mod platform;
+mod selection;
 mod session;
 mod subagent;
 mod subagent_view;
@@ -63,8 +66,10 @@ fn main() -> anyhow::Result<()> {
 
 /// The modes `wi` needs from the real terminal. Sent at start and again after every resize.
 fn set_modes() -> io::Result<()> {
-    // Best effort: keys still work without bracketed paste (pastes then arrive as keys).
+    // Best effort: keys still work without bracketed paste (pastes then arrive as keys), and
+    // without mouse reporting the terminal keeps the mouse to itself.
     let _ = execute!(io::stdout(), EnableBracketedPaste);
+    let _ = input::set_mouse_capture(true);
     Ok(())
 }
 

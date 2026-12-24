@@ -72,14 +72,16 @@ impl Activity {
     }
 }
 
-/// vt100 callbacks: window title, bell, and replies to terminal queries. OSC 52 clipboard writes
-/// are not handled yet.
+/// vt100 callbacks: window title, bell, OSC 52 clipboard writes and replies to terminal queries.
 #[derive(Debug, Default)]
 pub struct Events {
     pub title: Option<String>,
     pub bell: bool,
     /// Answers to the program's terminal queries, to be written to its input.
     pub replies: Vec<u8>,
+    /// OSC 52 clipboard writes, as `(selector, base64 data)`, to forward to the real terminal.
+    /// Clipboard reads (`?`) are not answered.
+    pub clipboard: Vec<(Vec<u8>, Vec<u8>)>,
 }
 
 impl vt100::Callbacks for Events {
@@ -121,6 +123,14 @@ impl vt100::Callbacks for Events {
     fn set_window_title(&mut self, _: &mut vt100::Screen, title: &[u8]) {
         let title = String::from_utf8_lossy(title).trim().to_string();
         self.title = (!title.is_empty()).then_some(title);
+    }
+
+    fn copy_to_clipboard(&mut self, _: &mut vt100::Screen, ty: &[u8], data: &[u8]) {
+        /// Writes beyond this are dropped rather than piling up between ticks.
+        const MAX_PENDING: usize = 16;
+        if self.clipboard.len() < MAX_PENDING {
+            self.clipboard.push((ty.to_vec(), data.to_vec()));
+        }
     }
 }
 
@@ -290,6 +300,29 @@ impl Term {
         self.parser().callbacks().title.clone()
     }
 
+    /// Scroll the view `delta` lines (positive: back into the scrollback), clamped to what the
+    /// scrollback holds. While scrolled back, new output leaves the view where it is (vt100).
+    pub fn scroll(&self, delta: isize) {
+        let mut parser = self.parser();
+        let offset = parser.screen().scrollback().saturating_add_signed(delta);
+        parser.screen_mut().set_scrollback(offset);
+    }
+
+    /// Back to the live screen; whether the view was scrolled.
+    pub fn scroll_to_live(&self) -> bool {
+        let mut parser = self.parser();
+        let scrolled = parser.screen().scrollback() > 0;
+        if scrolled {
+            parser.screen_mut().set_scrollback(0);
+        }
+        scrolled
+    }
+
+    /// The program's OSC 52 clipboard writes since the last call.
+    pub fn take_clipboard(&self) -> Vec<(Vec<u8>, Vec<u8>)> {
+        std::mem::take(&mut self.parser().callbacks_mut().clipboard)
+    }
+
     /// Whether the program rang the bell since the last call (an attention signal).
     #[allow(dead_code)] // Attention flags come with more than one pane (milestone 4).
     pub fn take_bell(&self) -> bool {
@@ -424,6 +457,30 @@ mod tests {
         p.process(b"\x1b]2;hello title\x07x\x07");
         assert_eq!(p.callbacks().title.as_deref(), Some("hello title"));
         assert!(p.callbacks().bell);
+    }
+
+    #[test]
+    fn clipboard_writes_are_collected_and_reads_ignored() {
+        let mut p = Parser::new_with_callbacks(5, 20, 0, Events::default());
+        p.process(b"\x1b]52;c;aGk=\x07\x1b]52;c;?\x07");
+        assert_eq!(
+            p.callbacks().clipboard,
+            vec![(b"c".to_vec(), b"aGk=".to_vec())]
+        );
+    }
+
+    #[test]
+    fn scrolling_back_is_clamped_and_stays_put_under_output() {
+        let mut p = Parser::new_with_callbacks(3, 10, 100, Events::default());
+        for i in 0..10 {
+            p.process(format!("line {i}\r\n").as_bytes());
+        }
+        // 10 lines and the empty cursor line on 3 rows: 8 in the scrollback.
+        p.screen_mut().set_scrollback(1000);
+        assert_eq!(p.screen().scrollback(), 8);
+        p.screen_mut().set_scrollback(2);
+        p.process(b"more\r\n");
+        assert_eq!(p.screen().scrollback(), 3);
     }
 
     #[test]

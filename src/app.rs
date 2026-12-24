@@ -1,6 +1,9 @@
 //! The `App` state machine and the event loop (clanker-wrangler §3.1, §3.3): panes, focus, mode,
 //! every user action. Owns all UI state on the main thread.
 
+mod mouse;
+
+use std::io::Write;
 use std::path::Path;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime};
@@ -11,10 +14,13 @@ use ratatui::backend::Backend;
 use ratatui::crossterm::event::{Event, KeyCode, KeyEvent};
 use ratatui::layout::Rect;
 
+use crate::clipboard;
 use crate::input;
 use crate::keys;
+use crate::selection::Selection;
 use crate::session::{self, Launch};
 use crate::subagent::{Column, Config as ColumnConfig, Status as AgentStatus};
+use crate::subagent_view::{self, Region};
 use crate::term::{Status, Term};
 use crate::transcript::SessionWatcher;
 use crate::ui;
@@ -50,6 +56,8 @@ pub struct FrameKey {
     pub column_seq: u64,
     /// Whole seconds the running subagents have run, so their clocks tick once a second.
     pub clocks: u64,
+    /// Bumped when the mouse changes what is shown (scrolling, selection).
+    pub view_seq: u64,
 }
 
 /// How often to poll the subagent transcripts: fast while a subagent or the orchestrator is
@@ -75,6 +83,13 @@ pub struct App {
     column: Column,
     column_seq: u64,
     last_poll: Option<Instant>,
+    /// Where things were drawn last, for the mouse.
+    areas: Option<ui::Areas>,
+    regions: Vec<Region>,
+    mouse: mouse::State,
+    view_seq: u64,
+    /// Bytes for the real terminal (OSC 52 clipboard writes), written by the event loop.
+    to_terminal: Vec<u8>,
 }
 
 impl App {
@@ -96,6 +111,11 @@ impl App {
             column: Column::new(ColumnConfig::default()),
             column_seq: 0,
             last_poll: None,
+            areas: None,
+            regions: Vec::new(),
+            mouse: mouse::State::default(),
+            view_seq: 0,
+            to_terminal: Vec::new(),
         })
     }
 
@@ -124,6 +144,22 @@ impl App {
     pub fn tick(&mut self) {
         self.term.poll_exit();
         self.poll_column(Instant::now());
+        // Forward the pane's clipboard writes (clanker-wrangler §3.3).
+        for (selector, data) in self.term.take_clipboard() {
+            if let Some(seq) = clipboard::forward(&selector, &data) {
+                self.to_terminal.extend(seq);
+            }
+        }
+    }
+
+    /// Bytes to write to the real terminal, outside the drawn frame.
+    pub fn take_terminal_output(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.to_terminal)
+    }
+
+    /// The selection to highlight: the content area it lies in and the cells.
+    pub fn selection(&self) -> Option<(Rect, Selection)> {
+        self.mouse.selection()
     }
 
     fn poll_column(&mut self, now: Instant) {
@@ -164,6 +200,7 @@ impl App {
             mode: self.mode,
             column_seq: self.column_seq,
             clocks: self.running_seconds(),
+            view_seq: self.view_seq,
         }
     }
 
@@ -177,19 +214,33 @@ impl App {
             .sum()
     }
 
-    /// Fit the orchestrator's PTY to its pane.
-    pub fn resize_panes(&mut self, areas: &ui::Areas) {
+    /// Fit the orchestrator's PTY to its pane, and remember where the frame drawn at `now` puts
+    /// everything, for the mouse.
+    pub fn layout_frame(&mut self, areas: &ui::Areas, now: SystemTime) {
         self.term.resize(areas.main_term_size());
+        self.areas = Some(*areas);
+        self.regions = subagent_view::regions(&self.column, areas.subagents, now);
     }
 
     pub fn handle_event(&mut self, event: Event) {
         match event {
             Event::Key(key) if keys::is_press(&key) => self.handle_key(key),
             Event::Paste(text) if self.mode == Mode::Insert => {
+                self.typed_into_pane();
                 let bracketed = self.term.parser().screen().bracketed_paste();
                 self.term.write(keys::encode_paste(&text, bracketed));
             }
+            Event::Mouse(ev) => self.handle_mouse(ev),
             _ => {}
+        }
+    }
+
+    /// Input for the pane: back to the live screen, and the selection goes.
+    fn typed_into_pane(&mut self) {
+        let scrolled = self.term.scroll_to_live();
+        let selected = self.mouse.clear_selection();
+        if scrolled || selected {
+            self.view_seq += 1;
         }
     }
 
@@ -199,6 +250,7 @@ impl App {
                 if keys::is_command_key(&key) {
                     self.mode = Mode::Command;
                 } else {
+                    self.typed_into_pane();
                     let app_cursor = self.term.parser().screen().application_cursor();
                     self.term.write(keys::encode_key(&key, app_cursor));
                 }
@@ -269,8 +321,9 @@ where
         if needs_draw(&key, last_key.as_ref(), last_draw.elapsed(), forced) {
             terminal.draw(|frame| {
                 let areas = ui::layout(frame.area());
-                app.resize_panes(&areas);
-                ui::draw(frame, app, &areas);
+                let now = SystemTime::now();
+                app.layout_frame(&areas, now);
+                ui::draw(frame, app, &areas, now);
             })?;
             // Resizing may have changed the key; take it after drawing.
             last_key = Some(app.frame_key());
@@ -295,6 +348,13 @@ where
                 }
             }
         }
+
+        let out = app.take_terminal_output();
+        if !out.is_empty() {
+            // Best effort: a terminal that ignores OSC 52 just doesn't get the clipboard.
+            let mut stdout = std::io::stdout();
+            let _ = stdout.write_all(&out).and_then(|_| stdout.flush());
+        }
     }
     Ok(())
 }
@@ -311,6 +371,7 @@ mod tests {
             mode: Mode::Insert,
             column_seq: 0,
             clocks: 0,
+            view_seq: 0,
         }
     }
 
