@@ -4,12 +4,10 @@
 
 - **Agent:** Claude Code (Opus 5.5)
 - **Timestamp:** 2026-12-24
-- **Branch:** `m1/scaffold` (milestone 1, PR into `main`); `m1/mouse` stacked on it, awaiting the
-  user's hand test
-- **Status:** milestone 1 functionally complete. Public repo
-  https://github.com/wolfclostermann/wolf-ide; PR https://github.com/wolfclostermann/wolf-ide/pull/1
-  is green on Windows and macOS. Test build of `m1/mouse`:
-  `.claude/worktrees/mouse/target/release/wi.exe`.
+- **Branch:** `m1/scaffold` (milestone 1, PR https://github.com/wolfclostermann/wolf-ide/pull/1 into
+  `main`, green on Windows and macOS). Everything from milestone 1 is merged onto it.
+- **Status:** milestone 1 complete and hand-tested by the user. A read-through found bugs (below);
+  none is fixed yet.
 
 ## Objective
 
@@ -26,11 +24,103 @@ read-only panes for each subagent and a live build pane. Full spec: `docs/SPEC.m
   arrive whole and bare Ctrl is visible. Tested by the user in Windows Terminal (over RDP).
 - `transcript`, `subagent`, `subagent_view`: live subagent column (SPEC §5), tested by the user.
 - `keyprobe` binary for checking what a terminal reports.
-- `m1/mouse` (not merged): wheel scrolling, click-to-focus, drag-select copying via OSC 52,
+- Mouse (merged from `m1/mouse`, hand-tested by the user): wheel scrolling, click-to-focus, drag-select copying via OSC 52,
   forwarding to programs that want the mouse, OSC 52 from panes. SPEC §4.4 "Mouse".
 - The clanker-wrangler spec (the user's work tool that wolf-ide is rebuilt from) is kept out of
   the public repo at `~/Documents/wolf-ide-private/clanker-wrangler-spec.md`; it was removed from
   git history before the first push.
+
+## How input reaches the screen
+
+From a read-through by a Claude session run inside `wi` while hand-testing `m1/mouse`. Line numbers are for `eb9bf06` (same code as the `m1/mouse` merge into `m1/scaffold`).
+
+```text
+Windows: CONIN$ records → platform/input.rs → vt_input.rs        Unix: crossterm
+  → App::handle_event → keys.rs / mouse.rs encode → Term::write → pty-writer thread → claude
+claude → PTY → pty-reader thread → vt100 parser, output_seq += 1
+agent-<id>.jsonl → Tail::poll → parse_line → SessionWatcher → Column, column_seq += 1
+FrameKey changed → terminal.draw → ui.rs + subagent_view.rs
+```
+
+- **Main loop** (`app::run`, `src/app.rs:305-360`): `tick`, draw if the `FrameKey` changed (or on a
+  resize, or once a second), wait up to 50 ms for input, handle it, then write OSC 52 to the real
+  terminal. PTY output and transcripts don't wake the loop; it finds them by polling.
+- **Threads:** console input, transcripts and drawing all run on the main thread. Only the PTY has
+  threads of its own (`pty-reader`, `pty-writer`, `pty-reaper`, `src/term.rs:348-418`).
+- **`vt_input::Parser`** has no clock and makes no system calls. Layer 1 (`feed_unit`, 119)
+  decodes win32-input-mode sequences; layer 2 (`char_in`, 240) handles CSI, SS3, paste and mouse.
+  The caller settles unfinished input with `expire` (189): 30 ms, or 1 s inside a paste.
+- **Mouse:** `State::route` (`src/app/mouse.rs:85`) decides and is pure; `App::apply` (241) acts.
+- **Resize:** the PTY is resized inside the draw, by `App::layout_frame` (`src/app.rs:219`).
+- **`Tail::poll`** (`src/transcript.rs:83`): one stat when idle, reads from the saved offset, keeps
+  partial lines, starts again if the file shrank or its first 256 bytes changed.
+
+## Bugs found
+
+All were traced in the code; none has been reproduced by running `wi`. Fixes are suggestions.
+
+### Worth fixing first
+
+1. **Bare Shift, Ctrl or Alt ends scrollback and clears the selection (Windows).** They arrive as
+   `KeyCode::Modifier` presses (`src/platform/vt_input.rs:447-503`), and `handle_key` calls
+   `typed_into_pane` before encoding (`src/app.rs:253`), though they encode to no bytes. SPEC §4.4
+   says only a key *sent to the pane* does this. Fix: encode first, and call `typed_into_pane` only
+   if there are bytes. **Affects the hand test.**
+2. **A wheel event during a forwarded drag ends the forwarding** (`src/app/mouse.rs:145`). A
+   release outside the pane then never reaches the program, against SPEC §4.4. Fix: keep
+   `forwarding` set for wheel events. Check a second button press mid-drag too: the first release
+   ends forwarding while another button is still down. **Affects the hand test.**
+3. **Output can show up to 1 s late.** `last_key` is retaken after the draw (`src/app.rs:329`), so
+   output parsed after the pane rendered but before that line counts as drawn. Fix: read
+   `output_seq` before rendering and keep that value in `last_key`. The key is retaken because a
+   resize may change it, so keep that behaviour for the other fields.
+4. **Slow frames can corrupt input (Windows).** `Reader::poll` calls `expire` before looking for
+   queued records (`src/platform/input.rs:236-241`). If a sequence is split across two reads and
+   the frame between them takes 30 ms or more, its start is dropped and its tail is typed into the
+   pane. How often is unknown. Fix: read queued records before expiring.
+5. **Draining stops after one batch (Windows).** `poll(Duration::ZERO)` returns before reading the
+   console (`src/platform/input.rs:242`), so a frame handles at most 128 records. This makes 4 more
+   likely. Fix together with 4.
+
+### Smaller
+
+6. **An end marker inside a paste ends it early** (`src/platform/vt_input.rs:284-291`) and the rest
+   is typed as keys. The stripping in `encode_paste` (`src/keys.rs:143`) runs too late to help.
+7. **A paste loses a blank line where LF follows CRLF (Windows).** conhost sends CRLF as `\r` and LF
+   as `\n`, so the two together look like one CRLF to `encode_paste` (`src/keys.rs:141`).
+8. **Subagent prose loses its indentation.** `wrap` drops leading spaces
+   (`src/subagent_view.rs:466-505`), which flattens indented code.
+9. **The first line of many tool results shows twice**, as the summary and as the first body line
+   (`src/transcript.rs:387-442`, drawn by `tool_lines`, `src/subagent_view.rs:373`). It happens for
+   errors and wherever the summary comes from the text. Diffs are unaffected.
+10. **A panic on a PTY thread restores the real terminal while the UI keeps drawing.** The panic
+    hook covers every thread (`src/main.rs:98-104`).
+11. **Raw mode stays on if `enter_terminal` fails partway:** `?` at `src/main.rs:49` skips
+    `restore_terminal`.
+12. **A transcript reset can be lost.** If the seek or read fails after `clear()`
+    (`src/transcript.rs:104-111`), the next poll re-reads the file without reporting a reset, so
+    the pane shows its content twice.
+13. **Copied text can differ from what was selected:** a selection stores screen cells and the text
+    is read on release (`src/app/mouse.rs:290-309`), so output that scrolls the pane mid-drag
+    changes it.
+
+### Unconfirmed
+
+- A long transcript may stall typing: reading, parsing and drawing it share the main thread.
+- An npm-installed `claude` may not start on Windows: portable-pty's lookup may pick the
+  extensionless script over `claude.cmd`.
+- Alt+numpad characters may be lost on Windows, as they arrive on the Alt key's release.
+
+### Questions for the user
+
+- A paste in COMMAND mode is silently dropped (`src/app.rs:228`). SPEC §4.4 doesn't say what should
+  happen.
+
+### Test gaps
+
+`app::run`, `App::handle_event`, `App::apply`, `src/platform/input.rs` and `src/ui.rs` have no
+direct tests, and bugs 1 to 5 are mostly there. `vt_input`, `transcript` and `State::route` are
+well covered; bug 2 can be tested in `State::route` as it stands.
 
 ## Gotchas / blockers
 
@@ -47,7 +137,9 @@ read-only panes for each subagent and a live build pane. Full spec: `docs/SPEC.m
 
 ## Next actions
 
-1. User hand-tests `m1/mouse` (wheel, drag-copy to the Mac over RDP, subagent panes); then merge
-   it onto `m1/scaffold`.
-2. Merge the milestone 1 PR into `main` once CI is green and the user agrees.
-3. Milestone 2 (SPEC §9): tracker and task worktrees, the sidebar, the new-task form, the brief.
+1. Fix bugs 1–5 (and the cheap smaller ones) on a branch off `m1/scaffold`, with tests.
+2. Show visual feedback when a selection is copied (a transient status-line notice and a brief
+   flash of the selection), for subagent panes and `wi`'s own selections in the main pane. The
+   user asked for this: Claude Code shows feedback when it copies, `wi` doesn't.
+3. Merge the milestone 1 PR into `main` once CI is green and the user agrees.
+4. Milestone 2 (SPEC §9): tracker and task worktrees, the sidebar, the new-task form, the brief.
