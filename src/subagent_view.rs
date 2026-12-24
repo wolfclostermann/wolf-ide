@@ -469,6 +469,10 @@ fn wrap(text: &str, w: usize) -> Vec<String> {
     for raw in text.trim_end().lines() {
         let raw = raw.replace('\t', "    ");
         let body = raw.trim_start_matches(' ');
+        if body.is_empty() {
+            out.push(String::new());
+            continue;
+        }
         let mut indent = raw.len() - body.len();
         // An indent that leaves no room for text is dropped rather than looped on.
         if indent + 1 >= w {
@@ -942,6 +946,8 @@ mod tests {
         // An indent wider than the pane is dropped, and nothing loops.
         assert_eq!(wrap("        abcdef", 4), vec!["abcd", "ef"]);
         assert_eq!(wrap("   x", 1), vec!["x"]);
+        // A line of only spaces is an empty row.
+        assert_eq!(wrap("a\n    \nb", 10), vec!["a", "", "b"]);
     }
 
     #[test]
