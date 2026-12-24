@@ -79,7 +79,10 @@ PTY details settled in milestone 1:
     does not pass `CSI ? 9001 h/l` on to the terminal.
   - Records are read with `ReadConsoleInputW`: key-down characters are the VT input; records the
     console did not translate (window size, focus, and in the fallback below releases and bare
-    modifiers) are decoded directly.
+    modifiers) are decoded directly. Each poll first reads everything queued (in batches of 128),
+    even with a zero timeout, and only then settles a sequence that has waited past its timeout,
+    so a slow frame between two reads can't split a sequence whose rest is already queued
+    (`platform::input_poll`, tested on every platform).
   - **Pastes:** `wi` enables bracketed paste; both Windows Terminal and conhost's own paste then
     wrap the text in `CSI 200 ~` … `CSI 201 ~`. In win32-input-mode the markers arrive as
     injected text (`Vk` 0) and the pasted characters as key presses (a CRLF as one Enter, LF as
