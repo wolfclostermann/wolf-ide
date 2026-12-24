@@ -312,6 +312,12 @@ scrolled Claude Code's prompt history instead of the pane.
   blanks dropped), or from the subagent pane's drawn lines. A click without movement selects
   nothing. The highlight stays until the next click or input to the pane. A missed release (button
   let go outside the window) ends the selection at the next plain move or press.
+- **Feedback.** A **notice** is a message in the bottom status line for 5 s; a newer one replaces
+  it. It and its expiry are part of the frame key, so showing and clearing each redraw. Copying a
+  non-empty selection shows `Copied N characters` (`Copied 1 character`; N counts characters, not
+  bytes), and flashes the selected cells (reverse video, green) for 250 ms before they settle into
+  the usual highlight; an empty copy shows nothing. A paste in COMMAND mode is still dropped, with
+  the notice `Paste ignored in COMMAND mode`. Code: `notice`.
 - **OSC 52 from panes** (clanker-wrangler §3.3): vt100 0.16's `copy_to_clipboard` callback collects
   a program's clipboard writes; each tick forwards them to the real terminal, after checking the
   selector (`cpqs0-7`) and data (base64 characters only) so a pane can't smuggle other sequences

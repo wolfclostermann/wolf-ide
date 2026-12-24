@@ -6,9 +6,12 @@ use ratatui::crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEven
 use ratatui::layout::{Position, Rect};
 use vt100::MouseProtocolMode;
 
-use super::{App, Mode};
+use std::time::Instant;
+
+use super::{App, FLASH, Mode};
 use crate::clipboard;
 use crate::mouse::{self, Cell, WHEEL_LINES};
+use crate::notice;
 use crate::selection::{self, Selection};
 use crate::subagent_view::{self, Region};
 
@@ -238,7 +241,7 @@ impl State {
 }
 
 impl App {
-    pub(super) fn handle_mouse(&mut self, ev: MouseEvent) {
+    pub(super) fn handle_mouse(&mut self, ev: MouseEvent, now: Instant) {
         let Some(areas) = self.areas else { return };
         let pane = {
             let parser = self.term.parser();
@@ -252,11 +255,11 @@ impl App {
             .mouse
             .route(&ev, areas.main, areas.main_inner(), &self.regions, pane);
         for action in actions {
-            self.apply(&ev, action);
+            self.apply(&ev, action, now);
         }
     }
 
-    fn apply(&mut self, ev: &MouseEvent, action: Action) {
+    fn apply(&mut self, ev: &MouseEvent, action: Action, now: Instant) {
         match action {
             Action::Forward(cell) => {
                 let bytes = {
@@ -320,8 +323,10 @@ impl App {
                         None => String::new(),
                     },
                 };
-                if !text.is_empty() {
+                if let Some(message) = notice::copied(&text) {
                     self.to_terminal.extend(clipboard::osc52(&text));
+                    self.notices.show(message, now);
+                    self.flash_until = Some(now + FLASH);
                 }
                 self.view_seq += 1;
             }
