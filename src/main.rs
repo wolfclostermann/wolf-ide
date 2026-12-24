@@ -17,6 +17,7 @@ mod subagent_view;
 mod term;
 mod transcript;
 mod ui;
+mod version;
 
 use std::io::{self, Write};
 use std::time::{Duration, Instant};
@@ -35,6 +36,12 @@ use ratatui::layout::Rect;
 const QUIT_REAP_TIMEOUT: Duration = Duration::from_secs(2);
 
 fn main() -> anyhow::Result<()> {
+    // Before anything touches the terminal. Other arguments are ignored, as before.
+    if matches!(std::env::args().nth(1).as_deref(), Some("--version" | "-V")) {
+        println!("{}", version::line());
+        return Ok(());
+    }
+
     let cwd = std::env::current_dir().context("reading the current directory")?;
     let (cols, rows) = terminal::size().context("reading the terminal size")?;
     let command_override = std::env::var(session::COMMAND_ENV).ok();

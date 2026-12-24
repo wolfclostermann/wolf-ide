@@ -110,6 +110,16 @@ PTY details settled in milestone 1:
 - `keyprobe` reads through the same seam (`--crossterm` for crossterm's reader, `--mouse` for
   mouse reports).
 
+### 2.2 Version
+
+`wi --version` / `-V` prints `wi <version> (<short hash>[-dirty] <commit date>)`, e.g.
+`wi 0.1.0 (bc7c128 2026-12-24)`, so an installed binary can be traced to its commit. `-dirty`
+means tracked files had uncommitted changes at build time. Without git, or outside a checkout, it
+prints `wi 0.1.0 (unknown commit)`; the build never fails over git. `build.rs` runs `git` (no
+dependencies), sets `WI_GIT_*` env vars and reruns when HEAD, the branch ref, `packed-refs`, the
+index or the sources change (paths come from `git rev-parse`, as `.git` is a file in worktrees).
+The flag is checked first in `main()`, before the terminal is touched; other arguments are ignored.
+
 ---
 
 ## 3. Data model and files
