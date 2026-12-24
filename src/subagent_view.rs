@@ -462,26 +462,39 @@ fn fit(s: &str, w: usize) -> String {
     out
 }
 
-/// Word-wraps `text` to `w` cells, keeping its line breaks; over-long words are split.
+/// Word-wraps `text` to `w` cells, keeping its line breaks and each line's leading spaces
+/// (continuation rows repeat them); over-long words are split.
 fn wrap(text: &str, w: usize) -> Vec<String> {
     let mut out = Vec::new();
     for raw in text.trim_end().lines() {
         let raw = raw.replace('\t', "    ");
-        let mut line = String::new();
+        let body = raw.trim_start_matches(' ');
+        if body.is_empty() {
+            out.push(String::new());
+            continue;
+        }
+        let mut indent = raw.len() - body.len();
+        // An indent that leaves no room for text is dropped rather than looped on.
+        if indent + 1 >= w {
+            indent = 0;
+        }
+        let pad = " ".repeat(indent);
+        let avail = w.saturating_sub(indent).max(1);
+        let mut line = pad.clone();
         let mut used = 0;
-        for word in raw.split(' ') {
+        for word in body.split(' ') {
             let ww = width(word);
             let sep = usize::from(used > 0);
-            if used > 0 && used + sep + ww > w {
-                out.push(std::mem::take(&mut line));
+            if used > 0 && used + sep + ww > avail {
+                out.push(std::mem::replace(&mut line, pad.clone()));
                 used = 0;
             }
-            if ww > w {
+            if ww > avail {
                 // Split the word across lines.
                 for c in word.chars() {
                     let cw = char_width(c);
-                    if used + cw > w {
-                        out.push(std::mem::take(&mut line));
+                    if used + cw > avail && used > 0 {
+                        out.push(std::mem::replace(&mut line, pad.clone()));
                         used = 0;
                     }
                     line.push(c);
@@ -920,6 +933,21 @@ mod tests {
             .map_or(now, |t| t + Duration::from_secs(5));
         let out = render_at(&c, 90, 50, now);
         println!("{}", out.join("\n"));
+    }
+
+    #[test]
+    fn wrap_keeps_indentation() {
+        assert_eq!(
+            wrap("fn a() {\n    let x = 1;\n}", 20),
+            vec!["fn a() {", "    let x = 1;", "}"]
+        );
+        // Continuation rows keep the indent.
+        assert_eq!(wrap("  aaa bbb ccc", 9), vec!["  aaa bbb", "  ccc"]);
+        // An indent wider than the pane is dropped, and nothing loops.
+        assert_eq!(wrap("        abcdef", 4), vec!["abcd", "ef"]);
+        assert_eq!(wrap("   x", 1), vec!["x"]);
+        // A line of only spaces is an empty row.
+        assert_eq!(wrap("a\n    \nb", 10), vec!["a", "", "b"]);
     }
 
     #[test]
