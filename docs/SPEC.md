@@ -279,6 +279,11 @@ Details (decided when building it):
 - The focused subagent always has a pane, taking the place of the least recently active one
   (even a collapsed finished one expands while focused).
 - `s` / `S` step through the column order (panes and rows alike), wrapping.
+- Drawing (`src/subagent_view.rs`): a pane shows the *end* of its content (no scrolling yet); the
+  title carries `type · model · description` and, right-aligned, status and elapsed (`0m41`,
+  `1m20`, `1h05`); a focused pane has a magenta border. Rows read
+  `▸ type · model · status · elapsed · description`, indented two cells per nesting level, below
+  the panes. Polling is every 500 ms while a subagent runs or the orchestrator is working, else 2 s.
 
 ### 5.4 Config
 
