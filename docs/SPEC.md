@@ -271,6 +271,9 @@ scrolled Claude Code's prompt history instead of the pane.
   wheel; 1002 also drags; 1003 also motion) and encoding (SGR, or the legacy byte encoding, which
   drops events past column / row 223; UTF-8 1005). After a press, its drags and release follow it
   to the program even outside the pane, clamped to the edge, so the program never misses a release.
+  This lasts until every button pressed on the program is released (a second press mid-drag is
+  forwarded too); the wheel meanwhile is routed as usual and doesn't end it. A plain move (no
+  button down) means a release was missed and ends it.
   Forwarding an event returns the view to live first. **Shift** takes the mouse back for `wi`
   (wheel scrolls, drag selects); in Windows Terminal Shift is the terminal's own bypass, so this
   only matters in terminals that pass Shift+mouse through.
