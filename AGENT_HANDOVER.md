@@ -4,10 +4,12 @@
 
 - **Agent:** Claude Code (Opus 5.5)
 - **Timestamp:** 2026-12-24
-- **Branch:** `m1/scaffold` (milestone 1, PR https://github.com/wolfclostermann/wolf-ide/pull/1 into
-  `main`, green on Windows and macOS). Everything from milestone 1 is merged onto it.
-- **Status:** milestone 1 complete and hand-tested by the user. A read-through found bugs (below);
-  none is fixed yet.
+- **Branch:** `m1/fixes` (local only, not pushed): `m1/scaffold` plus the merged fix branches
+  `m1/input-fixes`, `m1/render-fixes` and `m1/copy-feedback`. `m1/scaffold` is milestone 1, PR
+  https://github.com/wolfclostermann/wolf-ide/pull/1 into `main`, green on Windows and macOS.
+- **Status:** bugs 1–9 and next action 2 (copy feedback) are done on `m1/fixes`; fmt, clippy and
+  tests pass on Windows (macOS only clippy-checked locally). The user is building and
+  hand-testing `m1/fixes`; if it's good, merge it into `m1/scaffold` and push.
 
 ## Objective
 
@@ -57,7 +59,11 @@ FrameKey changed → terminal.draw → ui.rs + subagent_view.rs
 
 ## Bugs found
 
-All were traced in the code; none has been reproduced by running `wi`. Fixes are suggestions.
+All were traced in the code; none has been reproduced by running `wi`. **Bugs 1–9 are fixed on
+`m1/fixes`** (1–7 by architect on `m1/input-fixes`, 8–9 by builder on `m1/render-fixes`), each with
+a regression test; 10–13 and the unconfirmed ones are open. Unverified assumptions from the bug-6
+fix, in SPEC §2.1: that conhost sends a pasted ESC as an Esc key press, and that xterm strips ESC
+from bracketed pastes by default.
 
 ### Worth fixing first
 
@@ -113,8 +119,8 @@ All were traced in the code; none has been reproduced by running `wi`. Fixes are
 
 ### Questions for the user
 
-- A paste in COMMAND mode is silently dropped (`src/app.rs:228`). SPEC §4.4 doesn't say what should
-  happen.
+- ~~A paste in COMMAND mode is silently dropped.~~ Decided: still dropped, with the notice
+  `Paste ignored in COMMAND mode` (SPEC §4.4 "Feedback", done on `m1/copy-feedback`).
 
 ### Test gaps
 
@@ -151,13 +157,16 @@ copy (`cargo install --path . --bin wi`, into `~/.cargo/bin`).
 - Delegate per the `delegate` skill, as before: architect for input, PTY and threading bugs;
   builder for rendering.
 
-1. Fix bugs 1–5 above (input and the event loop, so architect), with tests, plus the cheap smaller
-   ones (6–9 are rendering and paste, builder-sized). Ask the user about the COMMAND-mode paste
-   question.
-2. Show visual feedback when a selection is copied: a transient status-line notice
-   (`Copied N characters`, five seconds as clanker-wrangler's notices) and a brief flash of the
-   selection, for subagent panes and `wi`'s own selections in the main pane. The user asked for
-   this: Claude Code shows feedback when it copies, `wi` doesn't.
+1. ~~Fix bugs 1–9~~ and ~~copy feedback~~: done on `m1/fixes`. The copy feedback is a 5 s
+   status-line notice (`src/notice.rs`), `Copied N characters`, and the selection flashing green
+   for 250 ms. Builder's calls for the user to confirm: the selection stays highlighted after the
+   flash, and on a narrow terminal in COMMAND mode the notice can be cut off by the key hints.
+2. **Now:** the user hand-tests `m1/fixes` (quit `wi`, `cargo install --path . --bin wi` from the
+   repo root with `m1/fixes` checked out). If good: merge `m1/fixes` into `m1/scaffold`, push, let
+   PR 1's CI run, then delete the merged `m1/input-fixes`, `m1/render-fixes`, `m1/copy-feedback`
+   and `m1/fixes` branches. If not: fix on a branch off `m1/fixes`.
 3. Merge PR 1 into `main` once CI is green and the user agrees (the user merges or says to).
-4. Milestone 2 (SPEC §9): tracker and task worktrees, the sidebar, the new-task form, the brief.
+4. Smaller open bugs 10–13 (panic hook, raw mode on failed start, transcript reset, selection
+   text read on release).
+5. Milestone 2 (SPEC §9): tracker and task worktrees, the sidebar, the new-task form, the brief.
    Plan it and split it between agents first.
