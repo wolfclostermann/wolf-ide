@@ -8,6 +8,7 @@ mod keys;
 mod platform;
 mod session;
 mod subagent;
+mod subagent_view;
 mod term;
 mod transcript;
 mod ui;

@@ -9,9 +9,6 @@
 //! - [`SessionWatcher`]: one `subagents/` folder; [`SessionWatcher::poll`] does the work and
 //!   queues [`Update`]s for the model (`crate::subagent::Column`).
 
-// Not wired into `main` until the UI lands (milestone 1); the tests exercise all of it.
-#![allow(dead_code)]
-
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom};
@@ -71,11 +68,13 @@ impl Tail {
         }
     }
 
+    #[allow(dead_code)] // Diagnostics (later milestones).
     pub fn path(&self) -> &Path {
         &self.path
     }
 
     /// Bytes consumed so far.
+    #[allow(dead_code)] // Diagnostics (later milestones).
     pub fn offset(&self) -> u64 {
         self.offset
     }
@@ -751,6 +750,7 @@ impl SessionWatcher {
     }
 
     /// Ids (`agent-<id>.jsonl` → `<id>`) of the transcripts found so far.
+    #[allow(dead_code)] // Diagnostics (later milestones).
     pub fn agent_ids(&self) -> impl Iterator<Item = &str> {
         self.agents.keys().map(String::as_str)
     }

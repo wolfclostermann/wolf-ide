@@ -1,9 +1,6 @@
 //! Claude Code sessions (SPEC §5.1, §7): chosen session ids, the `~/.claude/projects/<cwd-slug>/`
 //! folder for a working directory, and the orchestrator command line.
 
-// Not wired into `main` until the UI lands (milestone 1).
-#![allow(dead_code)]
-
 use std::fs;
 use std::path::{Path, PathBuf};
 

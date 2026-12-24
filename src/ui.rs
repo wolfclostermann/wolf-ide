@@ -1,6 +1,8 @@
 //! Drawing everything: the task layout (SPEC §4.2) with the orchestrator in the main area and the
 //! subagent column on the right, and the bottom status line.
 
+use std::time::SystemTime;
+
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style, Stylize};
@@ -9,6 +11,7 @@ use ratatui::widgets::{Block, Paragraph};
 use tui_term::widget::PseudoTerminal;
 
 use crate::app::{App, Mode};
+use crate::subagent_view;
 use crate::term::{Size, Status};
 
 /// The screen regions of the task layout (milestone 1: no sidebar yet).
@@ -50,12 +53,7 @@ fn pane_block() -> Block<'static> {
 
 pub fn draw(frame: &mut Frame, app: &App, areas: &Areas) {
     draw_orchestrator(frame, app, areas.main);
-    frame.render_widget(
-        pane_block()
-            .title(" subagents ")
-            .border_style(Style::new().fg(Color::DarkGray)),
-        areas.subagents,
-    );
+    subagent_view::draw(frame, app.column(), areas.subagents, SystemTime::now());
     draw_status_line(frame, app, areas.status);
 }
 
@@ -100,7 +98,7 @@ fn draw_status_line(frame: &mut Frame, app: &App, area: Rect) {
         ),
         Mode::Command => (
             Span::styled(" COMMAND ", Style::new().black().on_yellow()),
-            "  q quit · i/Esc insert · Ctrl-a send Ctrl-a",
+            "  q quit · i/Esc insert · s/S subagent · f full/messages · Ctrl-a send Ctrl-a",
         ),
     };
     let left = Line::from(vec![mode.add_modifier(Modifier::BOLD), Span::raw(keys)]);

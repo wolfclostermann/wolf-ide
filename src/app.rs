@@ -3,7 +3,7 @@
 
 use std::path::Path;
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::Result;
 use ratatui::Terminal;
@@ -13,7 +13,9 @@ use ratatui::layout::Rect;
 
 use crate::keys;
 use crate::session::{self, Launch};
+use crate::subagent::{Column, Config as ColumnConfig, Status as AgentStatus};
 use crate::term::{Status, Term};
+use crate::transcript::SessionWatcher;
 use crate::ui;
 
 /// Lines of scrollback kept per pane (the config's `scrollback` default, SPEC §3.3).
@@ -22,6 +24,10 @@ pub const SCROLLBACK: usize = 10_000;
 const EVENT_POLL: Duration = Duration::from_millis(50);
 /// Redraw at least this often while idle (clocks, file changes).
 const IDLE_REDRAW: Duration = Duration::from_secs(1);
+/// Transcript poll interval while something is running (SPEC §5.1).
+const POLL_FAST: Duration = Duration::from_millis(500);
+/// Transcript poll interval when nothing is.
+const POLL_SLOW: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Mode {
@@ -39,6 +45,21 @@ pub struct FrameKey {
     pub status: Status,
     pub exit_code: Option<u32>,
     pub mode: Mode,
+    /// Bumped when the subagent column changes (new transcript lines, focus, mode).
+    pub column_seq: u64,
+    /// Whole seconds the running subagents have run, so their clocks tick once a second.
+    pub clocks: u64,
+}
+
+/// How often to poll the subagent transcripts: fast while a subagent or the orchestrator is
+/// working, slowly otherwise.
+pub fn poll_interval(fast: bool) -> Duration {
+    if fast { POLL_FAST } else { POLL_SLOW }
+}
+
+/// Whether a transcript poll is due, `since_last` after the previous one (`None`: never polled).
+pub fn poll_due(since_last: Option<Duration>, fast: bool) -> bool {
+    since_last.is_none_or(|d| d >= poll_interval(fast))
 }
 
 pub struct App {
@@ -46,12 +67,21 @@ pub struct App {
     term: Term,
     mode: Mode,
     quit: bool,
+    /// Watches the session's `subagents/` folder; `None` if the projects root is unknown.
+    watcher: Option<SessionWatcher>,
+    /// The watched folder is the right one (it exists, or a scan found the session).
+    located: bool,
+    column: Column,
+    column_seq: u64,
+    last_poll: Option<Instant>,
 }
 
 impl App {
     /// Start the orchestrator in `cwd` at the size the main pane will have in a `screen` this big.
     pub fn new(cwd: &Path, screen: Rect, command_override: Option<&str>) -> Result<App> {
         let launch = Launch::new_session();
+        let watcher =
+            session::subagents_dir(cwd, &launch.session_id.to_string()).map(SessionWatcher::new);
         let command = session::orchestrator_command(&launch, command_override);
         let size = ui::layout(screen).main_term_size();
         let term = Term::spawn(cwd, &command, size, SCROLLBACK)?;
@@ -60,6 +90,11 @@ impl App {
             term,
             mode: Mode::Insert,
             quit: false,
+            watcher,
+            located: false,
+            column: Column::new(ColumnConfig::default()),
+            column_seq: 0,
+            last_poll: None,
         })
     }
 
@@ -71,6 +106,10 @@ impl App {
         &self.term
     }
 
+    pub fn column(&self) -> &Column {
+        &self.column
+    }
+
     pub fn mode(&self) -> Mode {
         self.mode
     }
@@ -79,9 +118,41 @@ impl App {
         self.quit
     }
 
-    /// Per-loop housekeeping: notice the orchestrator exiting.
+    /// Per-loop housekeeping: notice the orchestrator exiting, poll the subagent transcripts when
+    /// due.
     pub fn tick(&mut self) {
         self.term.poll_exit();
+        self.poll_column(Instant::now());
+    }
+
+    fn poll_column(&mut self, now: Instant) {
+        let fast = self.column.any_running() || self.term.status() == Status::Working;
+        let since = self.last_poll.map(|t| now.saturating_duration_since(t));
+        if !poll_due(since, fast) {
+            return;
+        }
+        self.last_poll = Some(now);
+        self.locate_session();
+        if let Some(watcher) = &mut self.watcher
+            && self.column.sync(watcher, SystemTime::now())
+        {
+            self.column_seq += 1;
+        }
+    }
+
+    /// Settles which folder to watch: the expected one once it exists, else the session's folder
+    /// found by scanning the projects root (for slugs we couldn't predict). Retried on each poll
+    /// until one of them works.
+    fn locate_session(&mut self) {
+        if self.located {
+            return;
+        }
+        if self.watcher.as_ref().is_some_and(|w| w.dir().is_dir()) {
+            self.located = true;
+        } else if let Some(dir) = session::find_session_dir(&self.launch.session_id.to_string()) {
+            self.watcher = Some(SessionWatcher::new(dir.join("subagents")));
+            self.located = true;
+        }
     }
 
     pub fn frame_key(&self) -> FrameKey {
@@ -90,7 +161,19 @@ impl App {
             status: self.term.status(),
             exit_code: self.term.exit_code(),
             mode: self.mode,
+            column_seq: self.column_seq,
+            clocks: self.running_seconds(),
         }
+    }
+
+    fn running_seconds(&self) -> u64 {
+        let now = SystemTime::now();
+        self.column
+            .agents()
+            .iter()
+            .filter(|a| a.status() == AgentStatus::Running)
+            .map(|a| a.elapsed(now).as_secs())
+            .sum()
     }
 
     /// Fit the orchestrator's PTY to its pane.
@@ -129,6 +212,18 @@ impl App {
                 match key.code {
                     KeyCode::Char('q') => self.quit = true,
                     KeyCode::Char('i') | KeyCode::Esc => self.mode = Mode::Insert,
+                    KeyCode::Char('s') => {
+                        self.column.focus_next();
+                        self.column_seq += 1;
+                    }
+                    KeyCode::Char('S') => {
+                        self.column.focus_prev();
+                        self.column_seq += 1;
+                    }
+                    KeyCode::Char('f') => {
+                        self.column.toggle_focused_mode();
+                        self.column_seq += 1;
+                    }
                     _ => {}
                 }
             }
@@ -213,7 +308,33 @@ mod tests {
             status,
             exit_code: None,
             mode: Mode::Insert,
+            column_seq: 0,
+            clocks: 0,
         }
+    }
+
+    #[test]
+    fn polls_fast_when_busy_and_slow_when_idle() {
+        let ms = Duration::from_millis;
+        assert!(poll_due(None, false), "first poll is immediate");
+        assert!(!poll_due(Some(ms(499)), true));
+        assert!(poll_due(Some(ms(500)), true));
+        assert!(!poll_due(Some(ms(1999)), false));
+        assert!(poll_due(Some(ms(2000)), false));
+        assert_eq!(poll_interval(true), ms(500));
+        assert_eq!(poll_interval(false), ms(2000));
+    }
+
+    #[test]
+    fn a_changed_column_or_clock_redraws() {
+        let k = key(1, Status::Idle);
+        let short = Duration::from_millis(100);
+        let mut seq = k.clone();
+        seq.column_seq = 1;
+        assert!(needs_draw(&seq, Some(&k), short, false));
+        let mut clock = k.clone();
+        clock.clocks = 1;
+        assert!(needs_draw(&clock, Some(&k), short, false));
     }
 
     #[test]

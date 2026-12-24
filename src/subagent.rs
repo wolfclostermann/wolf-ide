@@ -5,9 +5,6 @@
 //! No drawing here: a renderer asks [`Column::layout`] what to draw and reads [`Subagent`]s.
 //! Time is always passed in (`now`), so the rules are testable without a clock.
 
-// Not wired into `main` until the UI lands (milestone 1); the tests exercise all of it.
-#![allow(dead_code)]
-
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, SystemTime};
@@ -103,6 +100,7 @@ pub struct ToolCall {
 
 impl ToolCall {
     /// An `Agent`/`Task` call: it spawned a nested subagent whose `meta.toolUseId` is `id`.
+    #[allow(dead_code)] // Used when panes link to their parent call (later milestones).
     pub fn spawns_agent(&self) -> bool {
         matches!(self.name.as_str(), "Agent" | "Task")
     }
@@ -167,6 +165,7 @@ impl Subagent {
     }
 
     /// The prompt it was given (its first user message).
+    #[allow(dead_code)] // Used by the swap-pane view (later milestones).
     pub fn prompt(&self) -> Option<&str> {
         self.items.iter().find_map(|i| match i {
             Item::User(t) => Some(t.as_str()),
@@ -254,6 +253,7 @@ impl Column {
         }
     }
 
+    #[allow(dead_code)] // Read by the config UI and swap-pane (later milestones).
     pub fn config(&self) -> &Config {
         &self.config
     }
@@ -420,6 +420,7 @@ impl Column {
         layout
     }
 
+    #[allow(dead_code)] // The sidebar and `Z` swap need it (later milestones).
     pub fn focused(&self) -> Option<&str> {
         self.focus.as_deref()
     }
@@ -430,6 +431,7 @@ impl Column {
     }
 
     /// Focuses a subagent by id, or clears focus (e.g. when focus leaves the column).
+    #[allow(dead_code)] // Focus moves in and out of the column (later milestones).
     pub fn set_focus(&mut self, id: Option<&str>) {
         self.focus = id.filter(|id| self.get(id).is_some()).map(str::to_owned);
     }
