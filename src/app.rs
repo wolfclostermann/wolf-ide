@@ -8,9 +8,10 @@ use std::time::{Duration, Instant, SystemTime};
 use anyhow::Result;
 use ratatui::Terminal;
 use ratatui::backend::Backend;
-use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent};
+use ratatui::crossterm::event::{Event, KeyCode, KeyEvent};
 use ratatui::layout::Rect;
 
+use crate::input;
 use crate::keys;
 use crate::session::{self, Launch};
 use crate::subagent::{Column, Config as ColumnConfig, Status as AgentStatus};
@@ -277,10 +278,10 @@ where
             forced = false;
         }
 
-        if event::poll(EVENT_POLL)? {
+        if input::poll(EVENT_POLL)? {
             // Drain the queue so a paste or fast typing costs one frame, not one per key.
             loop {
-                match event::read()? {
+                match input::read()? {
                     Event::Resize(..) => {
                         // Best effort: a terminal without some mode still works.
                         let _ = reset_modes();
@@ -289,7 +290,7 @@ where
                     }
                     ev => app.handle_event(ev),
                 }
-                if app.should_quit() || !event::poll(Duration::ZERO)? {
+                if app.should_quit() || !input::poll(Duration::ZERO)? {
                     break;
                 }
             }

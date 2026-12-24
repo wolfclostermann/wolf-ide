@@ -20,3 +20,7 @@ tui-term = "0.3.4"
 uuid = { version = "1.29.3", features = ["v4"] }
 # Pinned to the vt100 that tui-term 0.3 renders; move both together.
 vt100 = "0.16"
+
+[target.'cfg(windows)'.dependencies]
+# Console input (src/platform/input.rs). Already in the tree through portable-pty.
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_Threading"] }

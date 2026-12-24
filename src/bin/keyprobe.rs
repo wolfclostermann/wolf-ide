@@ -1,7 +1,17 @@
-//! `keyprobe`: shows which key events this terminal reports, in particular whether a bare
-//! Ctrl press / release is visible (needed for wolf-ide's double-tap Ctrl; SPEC §2.1).
+//! `keyprobe`: shows which events this terminal reports through `wi`'s input reader
+//! (`src/input.rs`), in particular whether a bare Ctrl press / release is visible (needed for
+//! double-tap Ctrl) and whether a paste arrives as one `Paste` event (SPEC §2.1).
 //!
-//! Run with `cargo run --bin keyprobe`. Quit with `q` three times in a row or Ctrl-C twice.
+//! Run with `cargo run --bin keyprobe`. `--crossterm` reads with crossterm's own reader instead,
+//! for comparison; `--mouse` turns on mouse reporting. Quit with `q` three times in a row or
+//! Ctrl-C twice.
+
+// The same input reader `wi` uses.
+#[path = "../input.rs"]
+mod input;
+#[allow(dead_code)]
+#[path = "../platform/mod.rs"]
+mod platform;
 
 use std::io::{self, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -21,12 +31,17 @@ use ratatui::crossterm::{
 static FLAGS_PUSHED: AtomicBool = AtomicBool::new(false);
 /// Whether raw mode / bracketed paste are active and still need undoing.
 static TERM_ACTIVE: AtomicBool = AtomicBool::new(false);
+/// Whether `wi`'s input reader was enabled (not `--crossterm`) and still needs restoring.
+static READER_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 /// Undo everything `main` set up. Safe to call more than once and from a panic hook.
 fn restore_terminal() {
     let mut out = io::stdout();
     if FLAGS_PUSHED.swap(false, Ordering::SeqCst) {
         let _ = execute!(out, PopKeyboardEnhancementFlags);
+    }
+    if READER_ACTIVE.swap(false, Ordering::SeqCst) {
+        input::restore();
     }
     if TERM_ACTIVE.swap(false, Ordering::SeqCst) {
         let _ = execute!(out, DisableBracketedPaste);
@@ -150,13 +165,20 @@ fn say(out: &mut impl Write, text: &str) -> io::Result<()> {
     out.flush()
 }
 
-fn run() -> Result<()> {
+fn run(use_crossterm: bool, mouse: bool) -> Result<()> {
     let mut out = io::stdout();
 
     enable_raw_mode()?;
     TERM_ACTIVE.store(true, Ordering::SeqCst);
     let _guard = TerminalGuard;
     execute!(out, EnableBracketedPaste)?;
+    if !use_crossterm {
+        input::enable()?;
+        READER_ACTIVE.store(true, Ordering::SeqCst);
+        if mouse {
+            input::set_mouse_capture(true)?;
+        }
+    }
 
     say(
         &mut out,
@@ -168,8 +190,23 @@ fn run() -> Result<()> {
     )?;
     say(
         &mut out,
+        "Paste multi-line text: it should show as one Paste event.",
+    )?;
+    say(
+        &mut out,
         "Quit: press q three times in a row, or Ctrl-C twice.",
     )?;
+    let reader = if use_crossterm {
+        "crossterm (--crossterm)".to_string()
+    } else {
+        input::describe()
+    };
+    let mouse_note = if mouse && !use_crossterm {
+        ", mouse reporting on"
+    } else {
+        ""
+    };
+    say(&mut out, &format!("reader: {reader}{mouse_note}"))?;
 
     let supported = supports_keyboard_enhancement().unwrap_or(false);
     say(
@@ -206,7 +243,11 @@ fn run() -> Result<()> {
     let mut verdict = Verdict::default();
     let mut quit = QuitCounter::default();
     loop {
-        let ev = event::read()?;
+        let ev = if use_crossterm {
+            event::read()?
+        } else {
+            input::read()?
+        };
         say(&mut out, &format!("{ev:?}"))?;
         if let Event::Key(key) = &ev {
             say(&mut out, &format!("  {}", summarize_key(key)))?;
@@ -219,6 +260,9 @@ fn run() -> Result<()> {
         }
     }
     say(&mut out, &format!("final: {}", verdict.line()))?;
+    if !use_crossterm {
+        say(&mut out, &format!("reader: {}", input::describe()))?;
+    }
     Ok(())
 }
 
@@ -228,7 +272,8 @@ fn main() -> Result<()> {
         restore_terminal();
         default_hook(info);
     }));
-    run()
+    let has = |flag: &str| std::env::args().any(|a| a == flag);
+    run(has("--crossterm"), has("--mouse"))
 }
 
 #[cfg(test)]
