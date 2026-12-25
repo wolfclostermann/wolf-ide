@@ -4,12 +4,12 @@
 
 - **Agent:** Claude Code (Opus 5.6)
 - **Timestamp:** 2026-12-25
-- **Branch:** `m1/small-fixes` (bugs 10–13, refusing the classic console), on top of
-  `keys/double-tap-ctrl` (https://github.com/wolfclostermann/wolf-ide/pull/2, which the user said
-  to merge once CI passes). Milestone 1 (https://github.com/wolfclostermann/wolf-ide/pull/1) is in
-  `main`.
-- **Status:** checks pass on Windows. `m1/small-fixes` awaits the user's go-ahead to merge. A
-  decision on double-tap Ctrl on macOS is open (below).
+- **Branch:** `m1/small-fixes`, off `main`, pushed as
+  https://github.com/wolfclostermann/wolf-ide/pull/3 (open).
+- **Status:** milestone 1 (https://github.com/wolfclostermann/wolf-ide/pull/1) and double-tap Ctrl
+  (https://github.com/wolfclostermann/wolf-ide/pull/2) are merged into `main`. PR 3 (bugs 10–13,
+  refusing the classic console) passed CI on Windows and macOS at `686a845`; only this handover
+  changed after that. It is not merged: the user hasn't yet hand-tested it or said to merge.
 
 ## Objective
 
@@ -61,7 +61,7 @@ FrameKey changed → terminal.draw → ui.rs + subagent_view.rs
 
 All were traced in the code; none has been reproduced by running `wi`. **Bugs 1–9 are fixed**, merged
 into `m1/scaffold` and hand-tested by the user (1–7 by architect on `m1/input-fixes`, 8–9 by builder on `m1/render-fixes`), each with
-a regression test; **10–13 are fixed** on `m1/small-fixes`, also with regression
+a regression test; **10–13 are fixed** in PR 3 (above), also with regression
 tests; the unconfirmed ones are open. Unverified assumptions from the bug-6
 fix, in SPEC §2.1: that conhost sends a pasted ESC as an Esc key press, and that xterm strips ESC
 from bracketed pastes by default.
@@ -127,7 +127,8 @@ from bracketed pastes by default.
 
 `app::run`, `App::handle_event`, `App::apply`, `src/platform/input.rs` and `src/ui.rs` have no
 direct tests, and bugs 1 to 5 are mostly there. `vt_input`, `transcript` and `State::route` are
-well covered; bug 2 can be tested in `State::route` as it stands.
+well covered. The panic hook is only tested through its message log (`panics::Log`), not by a real
+background panic in a running `wi`.
 
 ## Gotchas / blockers
 
@@ -135,7 +136,10 @@ well covered; bug 2 can be tested in `State::route` as it stands.
   anything from the user's work.
 - vt100 is pinned to 0.16 because tui-term 0.3.4 renders that version.
 - Thinking blocks are recorded with empty text; transcripts are written a step at a time.
-- No `SessionStart` hook yet: `/clear` in the orchestrator loses the subagent folder until M4.
+- No `SessionStart` hook yet: `/clear` and `/resume` in the orchestrator lose the subagent folder
+  (next action 2).
+- `wi` refuses to run in a classic console window (SPEC §2.1), so test it in Windows Terminal.
+- There is no Python on this machine; use Perl (Git Bash) or PowerShell for scripts.
 - Nested subagent (spawnDepth > 1) parent linking is unverified against real data.
 - With mouse capture on, Windows Terminal's own selection needs Shift.
 - CI's stable Rust can be newer than the local one, with new clippy lints: run `rustup update
@@ -144,36 +148,30 @@ well covered; bug 2 can be tested in `State::route` as it stands.
 
 ## Next actions
 
-The next session runs **inside `wi`** (dogfooding), started from the repo root with the installed
-copy (`cargo install --path . --bin wi`, into `~/.cargo/bin`).
+The user runs real work in `wi`, several instances at once (each has its own session id and there
+is no shared state, so that is fine until the tracker arrives).
 
-- **Branch from `main`**: milestone 1 (https://github.com/wolfclostermann/wolf-ide/pull/1) is
-  merged.
-- **Don't build over the running `wi`:** `cargo build` writes `target\`, which is fine. Only
-  `cargo install` replaces the running `~/.cargo/bin/wi.exe`, and Windows refuses while it runs.
-  The user quits `wi` to re-install.
-- **Limits of running in `wi`:** no `/clear` (it disconnects the subagent column), and no resume
-  inside `wi` yet (`claude --resume <session-id>` in a plain terminal recovers a session).
-- Delegate per the `delegate` skill, as before: architect for input, PTY and threading bugs;
-  builder for rendering.
+**Installed binaries** (`~/.cargo/bin`): `wi.exe` is `b71a80a` (double-tap Ctrl, no fixes) and was
+in use by the user's other tasks; `wi-next.exe` is a release build of `686a845` (PR 3), copied there
+so those needn't be ended. `--version` prints `wi` for both; the commit tells them apart. Once the
+other tasks are done: quit `wi`, `cargo install --path . --bin wi`, delete `wi-next.exe`. `cargo
+install` can't replace a running `wi.exe`; `cargo build` is fine.
 
-1. ~~Fix bugs 1–9~~ and ~~copy feedback~~, ~~hand test~~: done and on `m1/scaffold`. The copy
-   feedback is a 5 s status-line notice (`src/notice.rs`), `Copied N characters`, and the
-   selection flashing green for 250 ms. Accepted by the user: the selection stays highlighted
-   after the flash, and on a narrow terminal in COMMAND mode the key hints can cut off the notice.
-2. ~~`wi --version`~~: prints the build's commit, e.g. `wi 0.1.0 (755baf2 2026-12-24)` (SPEC
-   §2.2, `build.rs`, `src/version.rs`). Use it to check what an installed `wi` was built from.
-3. ~~Merge PR 1 into `main`~~: done.
-4. ~~Double-tap Ctrl~~: done on `keys/double-tap-ctrl`, hand-tested by the user. A
-   double tap of bare Ctrl toggles INSERT / COMMAND (`keys::DoubleTap`, SPEC §4.4 "Double-tap
-   Ctrl", with the rules decided there); off with a notice where bare modifiers aren't reported
-   (`input::bare_modifiers`). `cargo run --bin keyprobe` prints `>> double tap Ctrl` per tap. **Decision
-   needed on macOS:** the kitty flags lose composed text (Option+key, dead keys) because
-   crossterm 0.29 doesn't parse "associated text", so they are opt-in (`WI_KITTY_KEYBOARD=1`,
-   SPEC §2.1). Options: keep opt-in, accept the loss, or read Unix input ourselves.
-5. ~~Smaller bugs 10–13~~ and ~~refusing the classic console~~: done on `m1/small-fixes`. While a
-   selection is dragged, the pane it is in holds still (`App::frozen_screen`; the subagent column
-   stops polling). The refusal was checked by starting `wi` in conhost, in Windows Terminal and
-   through the default terminal. Awaiting the user's hand test of dragging during output.
-6. Milestone 2 (SPEC §9): tracker and task worktrees, the sidebar, the new-task form, the brief.
-   Plan it and split it between agents first.
+1. **PR 3:** the user hand-tests in `wi-next`: drag-select while Claude is writing, in the main pane
+   and in a subagent pane. The pane should hold still until the release and the copy match the
+   highlight. Merge when the user says so, then delete the branch locally and on the remote.
+2. **Following session changes: proposed, the user hasn't answered.** `/resume` (like `/clear`)
+   moves Claude to another session, but `wi` only watches the folder of the id it chose at the start
+   (`App::locate_session`), so the subagent column and the id in the status line go stale. From
+   reading the code; `/resume` hasn't been tried in `wi`. The proposal is to bring forward from
+   milestone 4, before milestone 2: the `SessionStart` hook that tells `wi` the new session id, and
+   `wi --resume <id>` (arguments other than `--version` are ignored today).
+3. **Decision open: double-tap Ctrl on macOS.** The kitty flags lose composed text (Option+key, dead
+   keys) because crossterm 0.29 doesn't parse "associated text", so they are opt-in
+   (`WI_KITTY_KEYBOARD=1`, SPEC §2.1). Options: keep opt-in (recommended to the user, no answer yet),
+   accept the loss, or read Unix input ourselves.
+4. **Milestone 2** (SPEC §9): tracker and task worktrees, the sidebar, the new-task form, the brief.
+   Plan it and split it between agents first (`delegate` skill). Settle what several `wi` instances
+   sharing the tracker files should do; the spec doesn't cover it.
+
+Branch new work from `main`.
