@@ -86,6 +86,14 @@ impl State {
         self.drag.as_ref().map(|d| (d.area, d.selection))
     }
 
+    /// The pane a selection is being dragged in: what it shows stays still until the release.
+    pub fn selecting(&self) -> Option<&Target> {
+        self.drag
+            .as_ref()
+            .filter(|_| self.selecting)
+            .map(|d| &d.target)
+    }
+
     /// Drop the selection; whether there was one.
     pub fn clear_selection(&mut self) -> bool {
         self.selecting = false;
@@ -257,6 +265,13 @@ impl App {
         for action in actions {
             self.apply(&ev, action, now);
         }
+        // After the actions: a copy reads the screen its drag froze, and the press that ends
+        // one drag may start another.
+        if self.mouse.selecting() != Some(&Target::Main) {
+            self.frozen = None;
+        } else if self.frozen.is_none() || matches!(ev.kind, MouseEventKind::Down(_)) {
+            self.frozen = Some(selection::freeze(self.term.parser().screen()));
+        }
     }
 
     fn apply(&mut self, ev: &MouseEvent, action: Action, now: Instant) {
@@ -314,7 +329,10 @@ impl App {
                 selection,
             } => {
                 let text = match target {
-                    Target::Main => selection::screen_text(self.term.parser().screen(), &selection),
+                    Target::Main => match &self.frozen {
+                        Some(frozen) => selection::screen_text(frozen.screen(), &selection),
+                        None => selection::screen_text(self.term.parser().screen(), &selection),
+                    },
                     Target::Subagent(id) => match self.column.get(&id) {
                         Some(agent) => selection::lines_text(
                             &subagent_view::shown_text(agent, area),

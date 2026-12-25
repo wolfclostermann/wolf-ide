@@ -145,7 +145,9 @@ fn draw_orchestrator(frame: &mut Frame, app: &App, area: Rect) {
         Mode::Command => Style::new().fg(Color::Yellow),
     };
     let block = pane_block().title(Line::from(title)).border_style(border);
-    let mut widget = PseudoTerminal::new(parser.screen()).block(block);
+    // While a selection is dragged the pane holds still; only the title stays live.
+    let screen = app.frozen_screen().unwrap_or(parser.screen());
+    let mut widget = PseudoTerminal::new(screen).block(block);
     if scrolled > 0 {
         // The cursor belongs to the live screen, not the scrollback being shown.
         let mut cursor = Cursor::default();

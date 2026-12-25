@@ -55,6 +55,8 @@ pub struct Tail {
     head: Vec<u8>,
     /// Bytes after the last newline, waiting for the rest of their line.
     partial: Vec<u8>,
+    /// What was read before is void, but no poll has succeeded in saying so yet.
+    reset_due: bool,
 }
 
 impl Tail {
@@ -65,6 +67,7 @@ impl Tail {
             seen: None,
             head: Vec::new(),
             partial: Vec::new(),
+            reset_due: false,
         }
     }
 
@@ -84,10 +87,9 @@ impl Tail {
         let md = match fs::metadata(&self.path) {
             Ok(md) => md,
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                let had_data = self.offset > 0;
-                self.clear();
+                self.void();
                 return Ok(TailRead {
-                    reset: had_data,
+                    reset: std::mem::take(&mut self.reset_due),
                     lines: Vec::new(),
                 });
             }
@@ -99,29 +101,41 @@ impl Tail {
             return Ok(TailRead::default());
         }
 
-        let mut out = TailRead::default();
-        let mut file = File::open(&self.path)?;
-        if len < self.offset || !self.head_matches(&mut file)? {
-            self.clear();
-            out.reset = true;
+        self.read_from(&mut File::open(&self.path)?, len, mtime)
+    }
+
+    /// Reads what `file`, now `len` bytes long, holds past the offset. After an error the next
+    /// call picks up where this one failed, a reset still to be reported included.
+    fn read_from(
+        &mut self,
+        file: &mut (impl Read + Seek),
+        len: u64,
+        mtime: Option<SystemTime>,
+    ) -> io::Result<TailRead> {
+        let mut lines = Vec::new();
+        if len < self.offset || !self.head_matches(file)? {
+            self.void();
         }
         if len > self.offset {
             file.seek(SeekFrom::Start(self.offset))?;
             let mut buf = Vec::with_capacity((len - self.offset) as usize);
-            (&mut file).take(len - self.offset).read_to_end(&mut buf)?;
+            file.take(len - self.offset).read_to_end(&mut buf)?;
             if self.head.len() < HEAD_LEN && self.head.len() as u64 == self.offset {
                 let want = (HEAD_LEN - self.head.len()).min(buf.len());
                 self.head.extend_from_slice(&buf[..want]);
             }
             self.offset += buf.len() as u64;
             self.partial.extend_from_slice(&buf);
-            out.lines = self.take_complete_lines();
+            lines = self.take_complete_lines();
         }
         self.seen = Some((len, mtime));
-        Ok(out)
+        Ok(TailRead {
+            reset: std::mem::take(&mut self.reset_due),
+            lines,
+        })
     }
 
-    fn head_matches(&self, file: &mut File) -> io::Result<bool> {
+    fn head_matches(&self, file: &mut (impl Read + Seek)) -> io::Result<bool> {
         if self.head.is_empty() {
             return Ok(true);
         }
@@ -151,7 +165,9 @@ impl Tail {
         lines
     }
 
-    fn clear(&mut self) {
+    /// Starts again from the beginning, with a reset to report if anything had been read.
+    fn void(&mut self) {
+        self.reset_due |= self.offset > 0;
         self.offset = 0;
         self.seen = None;
         self.head.clear();
@@ -959,6 +975,52 @@ mod tests {
         let read = tail.poll().unwrap();
         assert!(read.reset);
         assert_eq!(read.lines, vec!["bbbb", "cccc"]);
+    }
+
+    /// Reads fail until told otherwise, after `ok_reads` that work.
+    struct Flaky {
+        inner: io::Cursor<Vec<u8>>,
+        ok_reads: usize,
+    }
+
+    impl Read for Flaky {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.ok_reads == 0 {
+                return Err(io::Error::other("sharing violation"));
+            }
+            self.ok_reads -= 1;
+            self.inner.read(buf)
+        }
+    }
+
+    impl Seek for Flaky {
+        fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+            self.inner.seek(pos)
+        }
+    }
+
+    #[test]
+    fn tail_reports_a_reset_even_if_the_read_after_it_fails() {
+        let file = |text: &str, ok_reads| Flaky {
+            inner: io::Cursor::new(text.as_bytes().to_vec()),
+            ok_reads,
+        };
+        let mut tail = Tail::new("unused");
+        let first = tail.read_from(&mut file("old\n", 99), 4, None).unwrap();
+        assert_eq!((first.reset, first.lines.len()), (false, 1));
+        // Replaced: the head is read and differs, then reading the content fails.
+        let new = "new one\nnew two\n";
+        let len = new.len() as u64;
+        assert!(tail.read_from(&mut file(new, 1), len, None).is_err());
+        let read = tail.read_from(&mut file(new, 99), len, None).unwrap();
+        assert!(read.reset, "the old lines are void");
+        assert_eq!(read.lines, ["new one", "new two"]);
+        // Reported once.
+        let len = len + 6;
+        let more = format!("{new}three\n");
+        let read = tail.read_from(&mut file(&more, 99), len, None).unwrap();
+        assert!(!read.reset);
+        assert_eq!(read.lines, ["three"]);
     }
 
     #[test]
