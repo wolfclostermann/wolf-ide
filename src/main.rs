@@ -85,6 +85,8 @@ fn enter_terminal() -> anyhow::Result<()> {
     enable_raw_mode().context("enabling raw mode")?;
     input::enable().context("switching the terminal to VT input")?;
     execute!(io::stdout(), EnterAlternateScreen).context("entering the alternate screen")?;
+    // Best effort: without it double-tap Ctrl is off and the app says so (SPEC §4.4).
+    let _ = input::enable_keyboard();
     set_modes()?;
     Ok(())
 }

@@ -5,22 +5,96 @@
 //!   read as console records and decoded by [`super::vt_input`]. crossterm's Windows reader turns
 //!   every record into a key and never reports a paste; this reports bracketed pastes, every key
 //!   with its exact modifiers, releases and bare modifier presses.
+//!
+//! [`bare_modifiers`] says whether bare modifier presses and releases are reported, which
+//! double-tap Ctrl needs (SPEC §4.4).
 
-pub use imp::{describe, enable, poll, read, restore, set_mouse_capture};
+pub use imp::{
+    bare_modifiers, describe, enable, enable_keyboard, poll, read, restore, set_mouse_capture,
+};
+
+/// Whether the terminal reports bare modifier presses and releases (double-tap Ctrl needs them).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BareModifiers {
+    /// Not known yet (Windows: no key has been pressed since start).
+    Unknown,
+    Reported,
+    /// Not reported, and why, for the status-line notice.
+    NotReported(&'static str),
+}
 
 #[cfg(unix)]
 mod imp {
     use std::io;
+    use std::sync::atomic::{AtomicU8, Ordering};
     use std::time::Duration;
 
-    use ratatui::crossterm::event::{self, DisableMouseCapture, EnableMouseCapture, Event};
-    use ratatui::crossterm::execute;
+    use ratatui::crossterm::event::{
+        self, DisableMouseCapture, EnableMouseCapture, Event, KeyboardEnhancementFlags,
+        PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+    };
+    use ratatui::crossterm::{execute, terminal};
+
+    use super::BareModifiers;
+
+    /// Opt-in to the kitty keyboard protocol (`1`), provisional (SPEC §2.1 "Double-tap Ctrl on
+    /// macOS"): it makes bare Ctrl visible, but crossterm 0.29 can't read the text a key
+    /// composes under it (macOS Option+key, dead keys), so that text is lost.
+    pub const KITTY_ENV: &str = "WI_KITTY_KEYBOARD";
+
+    /// The kitty flags: bare modifiers need "all keys as escape codes" and "event types";
+    /// "alternate keys" folds Shift into the character (Shift+1 is `!`, not `1`).
+    const KITTY_FLAGS: KeyboardEnhancementFlags =
+        KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
+            .union(KeyboardEnhancementFlags::REPORT_EVENT_TYPES)
+            .union(KeyboardEnhancementFlags::REPORT_ALTERNATE_KEYS)
+            .union(KeyboardEnhancementFlags::REPORT_ALL_KEYS_AS_ESCAPE_CODES);
+
+    const KITTY_OFF: u8 = 0;
+    const KITTY_PUSHED: u8 = 1;
+    const KITTY_UNSUPPORTED: u8 = 2;
+    /// What [`enable_keyboard`] did; [`restore`] pops the flags if they were pushed (an atomic,
+    /// so the panic hook can).
+    static KITTY: AtomicU8 = AtomicU8::new(KITTY_OFF);
 
     pub fn enable() -> io::Result<()> {
         Ok(())
     }
 
+    /// With the opt-in, push the kitty keyboard flags if the terminal supports them. Call after
+    /// entering the alternate screen: terminals keep one flag stack per screen.
+    pub fn enable_keyboard() -> io::Result<()> {
+        if std::env::var_os(KITTY_ENV).is_none_or(|v| v != "1") {
+            return Ok(());
+        }
+        if terminal::supports_keyboard_enhancement().unwrap_or(false) {
+            execute!(io::stdout(), PushKeyboardEnhancementFlags(KITTY_FLAGS))?;
+            KITTY.store(KITTY_PUSHED, Ordering::SeqCst);
+        } else {
+            KITTY.store(KITTY_UNSUPPORTED, Ordering::SeqCst);
+        }
+        Ok(())
+    }
+
+    pub fn bare_modifiers() -> BareModifiers {
+        match KITTY.load(Ordering::SeqCst) {
+            KITTY_PUSHED => BareModifiers::Reported,
+            KITTY_UNSUPPORTED => {
+                BareModifiers::NotReported("this terminal has no kitty keyboard protocol")
+            }
+            _ => BareModifiers::NotReported("off here unless WI_KITTY_KEYBOARD=1"),
+        }
+    }
+
+    /// Undo [`enable_keyboard`] and mouse capture. Safe to call twice and from a panic hook;
+    /// call before leaving the alternate screen.
     pub fn restore() {
+        if KITTY
+            .compare_exchange(KITTY_PUSHED, KITTY_OFF, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+        {
+            let _ = execute!(io::stdout(), PopKeyboardEnhancementFlags);
+        }
         let _ = set_mouse_capture(false);
     }
 
@@ -69,6 +143,7 @@ mod imp {
     };
     use windows_sys::Win32::System::Threading::{INFINITE, WaitForSingleObject};
 
+    use super::BareModifiers;
     use crate::platform::input_poll::{Reader, Source};
     use crate::platform::vt_input::{KeyRecord, Parser};
 
@@ -209,6 +284,23 @@ mod imp {
                 return Ok(event);
             }
             reader.poll(&mut console, Duration::from_secs(3600))?;
+        }
+    }
+
+    /// Nothing more to do: [`enable`] asked for win32-input-mode, which reports bare modifiers.
+    pub fn enable_keyboard() -> io::Result<()> {
+        Ok(())
+    }
+
+    /// Reported once a win32-input sequence has arrived; not reported once a key press came
+    /// without one (the console ignored `CSI ? 9001 h`, SPEC §2.1 "Fallback").
+    pub fn bare_modifiers() -> BareModifiers {
+        match reader().as_ref() {
+            Some(r) if r.parser.win32_seen() => BareModifiers::Reported,
+            Some(r) if r.parser.press_seen() => {
+                BareModifiers::NotReported("this console has no win32-input-mode")
+            }
+            _ => BareModifiers::Unknown,
         }
     }
 

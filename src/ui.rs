@@ -156,14 +156,23 @@ fn draw_orchestrator(frame: &mut Frame, app: &App, area: Rect) {
 }
 
 fn draw_status_line(frame: &mut Frame, app: &App, area: Rect, now: Instant) {
+    let tap = app.double_tap_enabled();
     let (mode, keys) = match app.mode() {
         Mode::Insert => (
             Span::styled(" INSERT ", Style::new().black().on_cyan()),
-            "  Ctrl-a command",
+            if tap {
+                "  Ctrl Ctrl / Ctrl-a command"
+            } else {
+                "  Ctrl-a command"
+            },
         ),
         Mode::Command => (
             Span::styled(" COMMAND ", Style::new().black().on_yellow()),
-            "  q quit · i/Esc insert · s/S subagent · f full/messages · Ctrl-a send Ctrl-a",
+            if tap {
+                "  q quit · i/Esc/Ctrl Ctrl insert · s/S subagent · f full/messages · Ctrl-a send Ctrl-a"
+            } else {
+                "  q quit · i/Esc insert · s/S subagent · f full/messages · Ctrl-a send Ctrl-a"
+            },
         ),
     };
     let mut left = vec![mode.add_modifier(Modifier::BOLD), Span::raw(keys)];

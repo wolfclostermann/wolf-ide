@@ -11,11 +11,11 @@ use std::time::{Duration, Instant, SystemTime};
 use anyhow::Result;
 use ratatui::Terminal;
 use ratatui::backend::Backend;
-use ratatui::crossterm::event::{Event, KeyCode, KeyEvent};
+use ratatui::crossterm::event::{Event, KeyCode, KeyEvent, MouseEventKind};
 use ratatui::layout::Rect;
 
 use crate::clipboard;
-use crate::input;
+use crate::input::{self, BareModifiers};
 use crate::keys;
 use crate::notice::Notices;
 use crate::selection::Selection;
@@ -101,6 +101,11 @@ pub struct App {
     notices: Notices,
     /// The selection flashes until then (set when it is copied).
     flash_until: Option<Instant>,
+    double_tap: keys::DoubleTap,
+    /// Whether the terminal reports bare modifiers, as last heard from the input seam.
+    bare_modifiers: BareModifiers,
+    /// The notice that double-tap Ctrl is unavailable has been shown (it is shown once).
+    double_tap_notice_shown: bool,
 }
 
 impl App {
@@ -129,6 +134,9 @@ impl App {
             to_terminal: Vec::new(),
             notices: Notices::default(),
             flash_until: None,
+            double_tap: keys::DoubleTap::default(),
+            bare_modifiers: BareModifiers::Unknown,
+            double_tap_notice_shown: false,
         })
     }
 
@@ -178,6 +186,38 @@ impl App {
     /// The status-line notice to show at `now`.
     pub fn notice(&self, now: Instant) -> Option<&str> {
         self.notices.text(now)
+    }
+
+    /// Whether double-tap Ctrl toggles the mode: on unless the terminal is known not to report
+    /// bare modifiers (on Windows that is only known after the first key press).
+    pub fn double_tap_enabled(&self) -> bool {
+        !matches!(self.bare_modifiers, BareModifiers::NotReported(_))
+    }
+
+    /// What the input seam says about bare modifiers, at `now`. The first time it says they
+    /// aren't reported, a notice says double-tap Ctrl is unavailable (SPEC §4.4).
+    pub fn set_bare_modifiers(&mut self, support: BareModifiers, now: Instant) {
+        if let BareModifiers::NotReported(why) = support
+            && !self.double_tap_notice_shown
+        {
+            self.double_tap_notice_shown = true;
+            self.notices.show(
+                format!("Double-tap Ctrl unavailable ({why}): Ctrl-a for COMMAND"),
+                now,
+            );
+        }
+        if support != self.bare_modifiers {
+            self.bare_modifiers = support;
+            // The key hints depend on it.
+            self.view_seq += 1;
+        }
+    }
+
+    fn toggle_mode(&mut self) {
+        self.mode = match self.mode {
+            Mode::Insert => Mode::Command,
+            Mode::Command => Mode::Insert,
+        };
     }
 
     /// Whether the selection is flashing after a copy, at `now`.
@@ -258,8 +298,22 @@ impl App {
 
     /// Handle `event` arriving at `now`.
     pub fn handle_event_at(&mut self, event: Event, now: Instant) {
+        match &event {
+            Event::Key(_) | Event::Resize(..) => {}
+            Event::Mouse(m) if m.kind == MouseEventKind::Moved => {}
+            // A paste, a click or a focus change breaks a tap in progress.
+            _ => self.double_tap.interrupt(),
+        }
         match event {
-            Event::Key(key) if keys::is_press(&key) => self.handle_key(key),
+            Event::Key(key) => {
+                // The detector sees every key event, releases included (SPEC §4.4). A bare Ctrl
+                // encodes to nothing, so the taps themselves never reach the pane.
+                if self.double_tap_enabled() && self.double_tap.key(&key, now) {
+                    self.toggle_mode();
+                } else if keys::is_press(&key) {
+                    self.handle_key(key);
+                }
+            }
             Event::Paste(text) if self.mode == Mode::Insert => {
                 self.typed_into_pane();
                 let bracketed = self.term.parser().screen().bracketed_paste();
@@ -369,6 +423,7 @@ where
 
     while !app.should_quit() {
         app.tick();
+        app.set_bare_modifiers(input::bare_modifiers(), Instant::now());
 
         let key = app.frame_key();
         if needs_draw(&key, last_key.as_ref(), last_draw.elapsed(), forced) {
@@ -560,6 +615,97 @@ mod tests {
         let gone = app.frame_key_at(t0 + crate::notice::LIFETIME);
         assert!(gone.notice.is_none());
         assert_ne!(gone, flash_over, "the notice expiring redraws");
+        finish(app);
+    }
+
+    fn bare_ctrl(kind: ratatui::crossterm::event::KeyEventKind) -> Event {
+        use ratatui::crossterm::event::{KeyModifiers, ModifierKeyCode};
+        let mods = if kind == ratatui::crossterm::event::KeyEventKind::Release {
+            KeyModifiers::NONE
+        } else {
+            KeyModifiers::CONTROL
+        };
+        Event::Key(KeyEvent::new_with_kind(
+            KeyCode::Modifier(ModifierKeyCode::LeftControl),
+            mods,
+            kind,
+        ))
+    }
+
+    /// Two quick taps of Ctrl from `t0`.
+    fn double_tap(app: &mut App, t0: Instant) {
+        use ratatui::crossterm::event::KeyEventKind::{Press, Release};
+        for (ms, kind) in [(0, Press), (50, Release), (100, Press), (150, Release)] {
+            app.handle_event_at(bare_ctrl(kind), t0 + Duration::from_millis(ms));
+        }
+    }
+
+    /// A double tap of Ctrl toggles INSERT and COMMAND (SPEC §4.4); the taps reach neither the
+    /// pane nor its scrollback.
+    #[test]
+    fn a_double_tap_toggles_the_mode_and_sends_nothing() {
+        let mut app = test_app();
+        app.set_bare_modifiers(BareModifiers::Reported, Instant::now());
+        {
+            let mut parser = app.term.parser();
+            for i in 0..100 {
+                parser.process(format!("line {i}\r\n").as_bytes());
+            }
+        }
+        app.term.scroll(10);
+        let t0 = Instant::now();
+        double_tap(&mut app, t0);
+        assert_eq!(app.mode, Mode::Command);
+        assert!(
+            app.term.parser().screen().scrollback() > 0,
+            "still scrolled"
+        );
+        double_tap(&mut app, t0 + Duration::from_secs(1));
+        assert_eq!(app.mode, Mode::Insert, "toggles back");
+        assert!(
+            app.term.parser().screen().scrollback() > 0,
+            "still scrolled"
+        );
+        assert_eq!(app.notice(t0), None);
+
+        // A paste between the taps breaks it.
+        use ratatui::crossterm::event::KeyEventKind::{Press, Release};
+        let t1 = t0 + Duration::from_secs(2);
+        let ms = |n| t1 + Duration::from_millis(n);
+        app.handle_event_at(bare_ctrl(Press), ms(0));
+        app.handle_event_at(bare_ctrl(Release), ms(50));
+        app.handle_event_at(Event::Paste("p".into()), ms(70));
+        app.handle_event_at(bare_ctrl(Press), ms(100));
+        app.handle_event_at(bare_ctrl(Release), ms(150));
+        assert_eq!(app.mode, Mode::Insert);
+        finish(app);
+    }
+
+    /// Where bare modifiers aren't reported, double taps do nothing and a notice says so, once;
+    /// Ctrl-a still works.
+    #[test]
+    fn without_bare_modifiers_a_notice_says_so_once() {
+        use ratatui::crossterm::event::KeyModifiers;
+        let mut app = test_app();
+        let t0 = Instant::now();
+        app.set_bare_modifiers(BareModifiers::Unknown, t0);
+        assert!(app.double_tap_enabled());
+        assert_eq!(app.notice(t0), None);
+        app.set_bare_modifiers(BareModifiers::NotReported("no win32-input-mode"), t0);
+        assert!(!app.double_tap_enabled());
+        let shown = app.notice(t0).unwrap().to_string();
+        assert!(shown.contains("Double-tap Ctrl unavailable") && shown.contains("Ctrl-a"));
+        let later = t0 + crate::notice::LIFETIME;
+        app.set_bare_modifiers(BareModifiers::NotReported("no win32-input-mode"), later);
+        assert_eq!(app.notice(later), None, "shown once");
+
+        double_tap(&mut app, later);
+        assert_eq!(app.mode, Mode::Insert);
+        app.handle_event_at(
+            Event::Key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL)),
+            later,
+        );
+        assert_eq!(app.mode, Mode::Command);
         finish(app);
     }
 

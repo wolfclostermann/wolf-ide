@@ -1,12 +1,18 @@
-//! Encoding crossterm key events into the bytes an xterm-like program expects, and the
-//! COMMAND-mode prefix / double-tap detector (clanker-wrangler §4.4).
+//! Encoding crossterm key events into the bytes an xterm-like program expects, the COMMAND-mode
+//! key and the double-tap Ctrl detector (SPEC §4.4 "Keys").
 //!
 //! The app owns the real terminal's keyboard mode, so every key is re-encoded as legacy xterm
 //! input for the pane: `CSI 1;<mod>X` for modified cursor keys, `SS3` in application cursor mode,
 //! `CSI n;<mod>~` for editing and function keys, an ESC prefix for Alt and control bytes for Ctrl.
-//! The double-tap detector is not built yet; `Ctrl-a` is the command key.
+//!
+//! Modes: `Ctrl-a` enters COMMAND (pressed again there it is sent through), and [`DoubleTap`]
+//! reports a double tap of a bare Ctrl, which toggles INSERT / COMMAND. The detector is a pure
+//! state machine fed key events and the time each arrived, so it needs no clock; it only works
+//! where the terminal reports bare modifier presses and releases (SPEC §2.1).
 
-use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use std::time::{Duration, Instant};
+
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers, ModifierKeyCode};
 
 const ESC: u8 = 0x1b;
 
@@ -21,6 +27,101 @@ pub fn is_command_key(key: &KeyEvent) -> bool {
     key.modifiers.contains(KeyModifiers::CONTROL)
         && !key.modifiers.contains(KeyModifiers::ALT)
         && matches!(key.code, KeyCode::Char('a' | 'A'))
+}
+
+/// Longest a double tap of Ctrl may take, from the first press to the second release.
+pub const DOUBLE_TAP_WINDOW: Duration = Duration::from_millis(350);
+
+/// Detects a double tap of a bare Ctrl key (SPEC §4.4 "Double-tap Ctrl"): two press-release
+/// pairs of the same Ctrl key, from the first press to the second release within
+/// [`DOUBLE_TAP_WINDOW`], with no other key pressed in between and no other modifier held.
+///
+/// Feed it every key event, releases and repeats included, with [`DoubleTap::key`], and call
+/// [`DoubleTap::interrupt`] for other input that breaks a tap (a paste, a click).
+#[derive(Debug, Default)]
+pub struct DoubleTap {
+    state: Tap,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Tap {
+    #[default]
+    Idle,
+    /// The first press of `ctrl`, at `start`, is held.
+    FirstDown {
+        ctrl: ModifierKeyCode,
+        start: Instant,
+    },
+    /// The first tap is done.
+    FirstUp {
+        ctrl: ModifierKeyCode,
+        start: Instant,
+    },
+    /// The second press is held.
+    SecondDown {
+        ctrl: ModifierKeyCode,
+        start: Instant,
+    },
+}
+
+/// Which Ctrl `key` is, if it is a bare Left or Right Ctrl.
+fn bare_ctrl(key: &KeyEvent) -> Option<ModifierKeyCode> {
+    match key.code {
+        KeyCode::Modifier(m @ (ModifierKeyCode::LeftControl | ModifierKeyCode::RightControl)) => {
+            Some(m)
+        }
+        _ => None,
+    }
+}
+
+impl DoubleTap {
+    /// Feed a key event that arrived at `now`. Returns true when it completes a double tap.
+    pub fn key(&mut self, key: &KeyEvent, now: Instant) -> bool {
+        let within = |start: Instant| now.saturating_duration_since(start) <= DOUBLE_TAP_WINDOW;
+        self.state = match (bare_ctrl(key), key.kind, self.state) {
+            // A press with only Ctrl held (Shift held, then Ctrl, doesn't count).
+            (Some(c), KeyEventKind::Press, state) if key.modifiers == KeyModifiers::CONTROL => {
+                match state {
+                    Tap::FirstUp { ctrl, start } if ctrl == c && within(start) => {
+                        Tap::SecondDown { ctrl, start }
+                    }
+                    // A new tap begins (also after a first tap that came too long ago).
+                    Tap::Idle | Tap::FirstUp { .. } => Tap::FirstDown {
+                        ctrl: c,
+                        start: now,
+                    },
+                    // The other Ctrl went down while one was held: not a tap.
+                    Tap::FirstDown { .. } | Tap::SecondDown { .. } => Tap::Idle,
+                }
+            }
+            (Some(c), KeyEventKind::Release, state) => match state {
+                Tap::FirstDown { ctrl, start } if ctrl == c && within(start) => {
+                    Tap::FirstUp { ctrl, start }
+                }
+                Tap::SecondDown { ctrl, start } if ctrl == c && within(start) => {
+                    self.state = Tap::Idle;
+                    return true;
+                }
+                // The release of a Ctrl used in a chord, or pressed before the tap began.
+                Tap::Idle | Tap::FirstUp { .. } => state,
+                // Held too long, or the other Ctrl's release.
+                Tap::FirstDown { .. } | Tap::SecondDown { .. } => Tap::Idle,
+            },
+            // Another key's release: its press came before the tap began (a press in between
+            // resets it), as when typing rolls into the tap.
+            (None, KeyEventKind::Release, state) => state,
+            // Any other key pressed (a chord such as Ctrl+c, AltGr's Right Alt), autorepeat (Ctrl
+            // held down), or Ctrl pressed with another modifier held.
+            _ => Tap::Idle,
+        };
+        false
+    }
+
+    /// Input other than a key arrived (a paste, a mouse click, a focus change): a tap in progress
+    /// is broken.
+    pub fn interrupt(&mut self) {
+        self.state = Tap::Idle;
+    }
 }
 
 /// The xterm modifier parameter: 1 + Shift(1) + Alt(2) + Ctrl(4); `None` without modifiers.
@@ -354,6 +455,365 @@ mod tests {
             panic!("no paste")
         };
         assert_eq!(encode_paste(&text, false), b"a\r\rb");
+    }
+
+    /// Keys as crossterm reports them with the kitty keyboard flags `wi` pushes (all keys as
+    /// escape codes, alternate keys, event types; SPEC §2.1 "Terminal input") encode to the same
+    /// legacy bytes as without them. Shift comes folded into the character by "alternate keys".
+    #[test]
+    fn kitty_shaped_keys_encode_as_legacy() {
+        use ratatui::crossterm::event::KeyEventState;
+        let k = |code, mods, kind| KeyEvent::new_with_kind(code, mods, kind);
+        let p = KeyEventKind::Press;
+        let cases: &[(KeyEvent, &[u8])] = &[
+            // `CSI 13u`, `CSI 27u`, `CSI 127u`, `CSI 9u`, `CSI 9;2u`.
+            (k(KeyCode::Enter, NONE, p), b"\r"),
+            (k(KeyCode::Esc, NONE, p), b"\x1b"),
+            (k(KeyCode::Backspace, NONE, p), b"\x7f"),
+            (k(KeyCode::Tab, NONE, p), b"\t"),
+            (k(KeyCode::BackTab, SHIFT, p), b"\x1b[Z"),
+            (k(KeyCode::Enter, SHIFT, p), b"\x1b\r"),
+            (k(KeyCode::Backspace, CTRL, p), b"\x08"),
+            // `CSI 97;5u`, `CSI 97:65;6u` (Shift folded into 'A'), `CSI 99;5u`.
+            (k(KeyCode::Char('a'), CTRL, p), b"\x01"),
+            (k(KeyCode::Char('A'), CTRL, p), b"\x01"),
+            (k(KeyCode::Char('c'), CTRL, p), b"\x03"),
+            (k(KeyCode::Char('['), CTRL, p), b"\x1b"),
+            (k(KeyCode::Char(' '), CTRL, p), b"\x00"),
+            // `CSI 97:65;2u`, `CSI 49:33;2u`, `CSI 98;3u`, `CSI 97:65;4u`.
+            (k(KeyCode::Char('A'), NONE, p), b"A"),
+            (k(KeyCode::Char('!'), NONE, p), b"!"),
+            (k(KeyCode::Char('b'), ALT, p), b"\x1bb"),
+            (k(KeyCode::Char('A'), ALT, p), b"\x1bA"),
+            (k(KeyCode::Char('x'), CTRL | ALT, p), b"\x1b\x18"),
+            // Autorepeat `CSI 97;1:2u` types again.
+            (k(KeyCode::Char('a'), NONE, KeyEventKind::Repeat), b"a"),
+            // Keys with no legacy encoding send nothing.
+            (k(KeyCode::CapsLock, NONE, p), b""),
+            (
+                k(
+                    KeyCode::Modifier(ModifierKeyCode::LeftControl),
+                    CTRL,
+                    KeyEventKind::Press,
+                ),
+                b"",
+            ),
+        ];
+        for (key, bytes) in cases {
+            assert!(is_press(key));
+            assert_eq!(encode_key(key, false), *bytes, "{key:?}");
+        }
+        // Keypad keys (`CSI 57399u` …) carry the keypad state and type their character.
+        let mut kp = k(KeyCode::Char('5'), NONE, p);
+        kp.state = KeyEventState::KEYPAD;
+        assert_eq!(encode_key(&kp, false), b"5");
+        // Releases (`CSI 97;1:3u`) are never acted on.
+        assert!(!is_press(&k(KeyCode::Enter, NONE, KeyEventKind::Release)));
+    }
+
+    // Double-tap Ctrl (SPEC §4.4): one regression test per rule.
+
+    const LCTRL: KeyCode = KeyCode::Modifier(ModifierKeyCode::LeftControl);
+    const RCTRL: KeyCode = KeyCode::Modifier(ModifierKeyCode::RightControl);
+
+    fn ctrl_down(code: KeyCode) -> KeyEvent {
+        KeyEvent::new_with_kind(code, CTRL, KeyEventKind::Press)
+    }
+
+    /// As Windows reports it: no modifier left. (Crossterm's kitty decoder keeps Ctrl set on a
+    /// Ctrl release; both count.)
+    fn ctrl_up(code: KeyCode) -> KeyEvent {
+        KeyEvent::new_with_kind(code, NONE, KeyEventKind::Release)
+    }
+
+    /// Feed `events`, each `ms` after the start; returns which of them completed a double tap.
+    fn taps(d: &mut DoubleTap, events: &[(u64, KeyEvent)]) -> Vec<bool> {
+        let t0 = Instant::now();
+        events
+            .iter()
+            .map(|(ms, ev)| d.key(ev, t0 + Duration::from_millis(*ms)))
+            .collect()
+    }
+
+    fn tap_tap(code: KeyCode, at: [u64; 4]) -> Vec<(u64, KeyEvent)> {
+        vec![
+            (at[0], ctrl_down(code)),
+            (at[1], ctrl_up(code)),
+            (at[2], ctrl_down(code)),
+            (at[3], ctrl_up(code)),
+        ]
+    }
+
+    #[test]
+    fn a_double_tap_fires_on_the_second_release() {
+        let mut d = DoubleTap::default();
+        assert_eq!(
+            taps(&mut d, &tap_tap(LCTRL, [0, 60, 150, 220])),
+            [false, false, false, true]
+        );
+        // Right Ctrl too, and the kitty decoder's release (Ctrl still set).
+        let mut d = DoubleTap::default();
+        let mut events = tap_tap(RCTRL, [0, 50, 100, 150]);
+        for (_, ev) in &mut events {
+            ev.modifiers = CTRL;
+        }
+        assert_eq!(taps(&mut d, &events), [false, false, false, true]);
+    }
+
+    #[test]
+    fn the_window_runs_from_the_first_press_to_the_second_release() {
+        let mut d = DoubleTap::default();
+        assert_eq!(
+            taps(&mut d, &tap_tap(LCTRL, [0, 100, 200, 350])).last(),
+            Some(&true)
+        );
+        let mut d = DoubleTap::default();
+        assert_eq!(
+            taps(&mut d, &tap_tap(LCTRL, [0, 100, 200, 351])).last(),
+            Some(&false),
+            "too slow"
+        );
+    }
+
+    #[test]
+    fn a_slow_first_tap_is_forgotten_and_the_next_can_start_one() {
+        let mut d = DoubleTap::default();
+        // First tap at 0–50, the next presses come too late to pair with it but pair together.
+        let events = [
+            (0, ctrl_down(LCTRL)),
+            (50, ctrl_up(LCTRL)),
+            (400, ctrl_down(LCTRL)),
+            (450, ctrl_up(LCTRL)),
+            (500, ctrl_down(LCTRL)),
+            (550, ctrl_up(LCTRL)),
+        ];
+        assert_eq!(
+            taps(&mut d, &events),
+            [false, false, false, false, false, true]
+        );
+    }
+
+    #[test]
+    fn another_key_in_between_breaks_it() {
+        let mut d = DoubleTap::default();
+        let x = KeyEvent::new_with_kind(KeyCode::Char('x'), NONE, KeyEventKind::Press);
+        let events = [
+            (0, ctrl_down(LCTRL)),
+            (50, ctrl_up(LCTRL)),
+            (80, x),
+            (100, ctrl_down(LCTRL)),
+            (150, ctrl_up(LCTRL)),
+        ];
+        assert_eq!(taps(&mut d, &events), [false; 5]);
+        // So does another modifier: bare Shift between the taps.
+        let mut d = DoubleTap::default();
+        let shift = KeyEvent::new_with_kind(
+            KeyCode::Modifier(ModifierKeyCode::LeftShift),
+            SHIFT,
+            KeyEventKind::Press,
+        );
+        let events = [
+            (0, ctrl_down(LCTRL)),
+            (50, ctrl_up(LCTRL)),
+            (80, shift),
+            (100, ctrl_down(LCTRL)),
+            (150, ctrl_up(LCTRL)),
+        ];
+        assert_eq!(taps(&mut d, &events).last(), Some(&false));
+    }
+
+    #[test]
+    fn a_release_of_a_key_pressed_before_does_not_break_it() {
+        let mut d = DoubleTap::default();
+        let x_up = KeyEvent::new_with_kind(KeyCode::Char('x'), NONE, KeyEventKind::Release);
+        let events = [
+            (0, ctrl_down(LCTRL)),
+            (30, x_up),
+            (50, ctrl_up(LCTRL)),
+            (100, ctrl_down(LCTRL)),
+            (150, ctrl_up(LCTRL)),
+        ];
+        assert_eq!(taps(&mut d, &events).last(), Some(&true));
+    }
+
+    #[test]
+    fn a_held_ctrl_does_not_count() {
+        // Autorepeat while held.
+        let mut d = DoubleTap::default();
+        let repeat = KeyEvent::new_with_kind(LCTRL, CTRL, KeyEventKind::Repeat);
+        let events = [
+            (0, ctrl_down(LCTRL)),
+            (40, repeat),
+            (50, ctrl_up(LCTRL)),
+            (100, ctrl_down(LCTRL)),
+            (150, ctrl_up(LCTRL)),
+        ];
+        assert_eq!(taps(&mut d, &events).last(), Some(&false));
+        // Held past the window without repeats.
+        let mut d = DoubleTap::default();
+        assert_eq!(
+            taps(&mut d, &tap_tap(LCTRL, [0, 360, 400, 450])),
+            [false; 4]
+        );
+    }
+
+    #[test]
+    fn ctrl_in_a_chord_does_not_count() {
+        let mut d = DoubleTap::default();
+        let chord = |c| KeyEvent::new_with_kind(KeyCode::Char(c), CTRL, KeyEventKind::Press);
+        let up = |c| KeyEvent::new_with_kind(KeyCode::Char(c), CTRL, KeyEventKind::Release);
+        // Ctrl+a then Ctrl+c, quickly.
+        let events = [
+            (0, ctrl_down(LCTRL)),
+            (20, chord('a')),
+            (40, up('a')),
+            (60, ctrl_up(LCTRL)),
+            (100, ctrl_down(LCTRL)),
+            (120, chord('c')),
+            (140, up('c')),
+            (160, ctrl_up(LCTRL)),
+        ];
+        assert_eq!(taps(&mut d, &events), [false; 8]);
+        // A chord, then one tap: one tap only.
+        let mut d = DoubleTap::default();
+        let events = [
+            (0, ctrl_down(LCTRL)),
+            (20, chord('c')),
+            (60, ctrl_up(LCTRL)),
+            (100, ctrl_down(LCTRL)),
+            (150, ctrl_up(LCTRL)),
+        ];
+        assert_eq!(taps(&mut d, &events), [false; 5]);
+        // Shift+Ctrl pressed together isn't a bare Ctrl.
+        let mut d = DoubleTap::default();
+        let mut events = tap_tap(LCTRL, [0, 50, 100, 150]);
+        events[0].1.modifiers = CTRL | SHIFT;
+        assert_eq!(taps(&mut d, &events).last(), Some(&false));
+    }
+
+    /// AltGr arrives on Windows as a Left Ctrl press then a Right Alt press (SPEC §4.4).
+    #[test]
+    fn altgr_does_not_count() {
+        let mut d = DoubleTap::default();
+        let ralt = |kind, mods| {
+            KeyEvent::new_with_kind(KeyCode::Modifier(ModifierKeyCode::RightAlt), mods, kind)
+        };
+        let altgr = |t: u64| {
+            [
+                (t, ctrl_down(LCTRL)),
+                (t + 1, ralt(KeyEventKind::Press, CTRL | ALT)),
+                (t + 40, ralt(KeyEventKind::Release, CTRL)),
+                (t + 41, ctrl_up(LCTRL)),
+            ]
+        };
+        let events = [altgr(0), altgr(100)].concat();
+        assert_eq!(taps(&mut d, &events), [false; 8]);
+        // A tap, then AltGr: still nothing.
+        let mut d = DoubleTap::default();
+        let events = [
+            vec![(0, ctrl_down(LCTRL)), (40, ctrl_up(LCTRL))],
+            altgr(100).to_vec(),
+        ]
+        .concat();
+        assert_eq!(taps(&mut d, &events), [false; 6]);
+    }
+
+    #[test]
+    fn left_and_right_ctrl_do_not_mix() {
+        let mut d = DoubleTap::default();
+        let events = [
+            (0, ctrl_down(LCTRL)),
+            (50, ctrl_up(LCTRL)),
+            (100, ctrl_down(RCTRL)),
+            (150, ctrl_up(RCTRL)),
+        ];
+        assert_eq!(taps(&mut d, &events), [false; 4]);
+        // Both held at once isn't a tap either.
+        let mut d = DoubleTap::default();
+        let events = [
+            (0, ctrl_down(LCTRL)),
+            (20, ctrl_down(RCTRL)),
+            (40, ctrl_up(RCTRL)),
+            (60, ctrl_up(LCTRL)),
+            (100, ctrl_down(LCTRL)),
+            (150, ctrl_up(LCTRL)),
+        ];
+        assert_eq!(taps(&mut d, &events), [false; 6]);
+    }
+
+    #[test]
+    fn it_fires_again_for_the_next_double_tap_and_interrupt_resets() {
+        let mut d = DoubleTap::default();
+        let mut events = tap_tap(LCTRL, [0, 50, 100, 150]);
+        events.extend(tap_tap(LCTRL, [600, 650, 700, 750]));
+        assert_eq!(
+            taps(&mut d, &events),
+            [false, false, false, true, false, false, false, true]
+        );
+        // Three quick taps are one double tap; the third starts a new one.
+        let mut d = DoubleTap::default();
+        let mut events = tap_tap(LCTRL, [0, 40, 80, 120]);
+        events.extend([(160, ctrl_down(LCTRL)), (200, ctrl_up(LCTRL))]);
+        assert_eq!(taps(&mut d, &events).iter().filter(|f| **f).count(), 1);
+
+        let mut d = DoubleTap::default();
+        let t0 = Instant::now();
+        let ms = |n| t0 + Duration::from_millis(n);
+        d.key(&ctrl_down(LCTRL), ms(0));
+        d.key(&ctrl_up(LCTRL), ms(50));
+        d.interrupt();
+        d.key(&ctrl_down(LCTRL), ms(100));
+        assert!(
+            !d.key(&ctrl_up(LCTRL), ms(150)),
+            "a paste or click broke it"
+        );
+    }
+
+    /// End to end on Windows' input: win32-input-mode records (SPEC §2.1) decoded by the parser
+    /// reach the detector as a tap, and AltGr doesn't.
+    #[test]
+    fn win32_records_through_the_parser() {
+        use crate::platform::vt_input::Parser;
+        use ratatui::crossterm::event::Event;
+        // `CSI Vk;Sc;Uc;Kd;Cs;Rc _`; 0x08 Left Ctrl, 0x01 | 0x100 Right Alt (enhanced).
+        let w32 = |vk: u16, sc: u16, down: bool, cs: u32| {
+            format!("\x1b[{vk};{sc};0;{};{cs};1_", u8::from(down))
+        };
+        let lctrl = |down| w32(0x11, 0x1d, down, if down { 0x08 } else { 0 });
+        let feed = |input: &str| {
+            let mut p = Parser::new();
+            p.feed_str(input);
+            let mut d = DoubleTap::default();
+            let t0 = Instant::now();
+            let mut fired = 0;
+            let mut n = 0;
+            while let Some(ev) = p.next() {
+                let Event::Key(key) = ev else { continue };
+                n += 1;
+                fired += u32::from(d.key(&key, t0 + Duration::from_millis(n * 30)));
+            }
+            fired
+        };
+        let tap = [lctrl(true), lctrl(false), lctrl(true), lctrl(false)].concat();
+        assert_eq!(feed(&tap), 1);
+        let altgr = [
+            lctrl(true),
+            w32(0x12, 0x38, true, 0x08 | 0x01 | 0x100),
+            w32(0x12, 0x38, false, 0x08 | 0x100),
+            lctrl(false),
+        ]
+        .concat();
+        assert_eq!(feed(&[altgr.as_str(), altgr.as_str()].concat()), 0);
+        // Held: conhost repeats the press; the parser reports it as a repeat.
+        let held = [
+            lctrl(true),
+            lctrl(true),
+            lctrl(false),
+            lctrl(true),
+            lctrl(false),
+        ]
+        .concat();
+        assert_eq!(feed(&held), 0);
     }
 
     #[test]
