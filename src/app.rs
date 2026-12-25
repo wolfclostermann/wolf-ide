@@ -8,11 +8,12 @@ use std::path::Path;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use ratatui::Terminal;
 use ratatui::backend::Backend;
 use ratatui::crossterm::event::{Event, KeyCode, KeyEvent, MouseEventKind};
 use ratatui::layout::Rect;
+use uuid::Uuid;
 
 use crate::clipboard;
 use crate::input::{self, BareModifiers};
@@ -21,6 +22,7 @@ use crate::notice::Notices;
 use crate::panics;
 use crate::selection::Selection;
 use crate::session::{self, Launch};
+use crate::session_hook::{self, Report, SessionFile};
 use crate::subagent::{Column, Config as ColumnConfig, Status as AgentStatus};
 use crate::subagent_view::{self, Region};
 use crate::term::{Status, Term};
@@ -81,7 +83,11 @@ pub fn poll_due(since_last: Option<Duration>, fast: bool) -> bool {
 }
 
 pub struct App {
+    /// How the orchestrator was started; its session id follows `/clear` and `/resume`.
     launch: Launch,
+    /// Where Claude reports session changes; `None` for another command, or if setting it up
+    /// failed.
+    session_file: Option<SessionFile>,
     term: Term,
     mode: Mode,
     quit: bool,
@@ -113,15 +119,32 @@ pub struct App {
 
 impl App {
     /// Start the orchestrator in `cwd` at the size the main pane will have in a `screen` this big.
-    pub fn new(cwd: &Path, screen: Rect, command_override: Option<&str>) -> Result<App> {
-        let launch = Launch::new_session();
+    pub fn new(
+        cwd: &Path,
+        screen: Rect,
+        launch: Launch,
+        command_override: Option<&str>,
+    ) -> Result<App> {
         let watcher =
             session::subagents_dir(cwd, &launch.session_id.to_string()).map(SessionWatcher::new);
-        let command = session::orchestrator_command(&launch, command_override);
+        let mut notices = Notices::default();
+        let mut session_file = None;
+        let command = session::override_command(command_override).unwrap_or_else(|| {
+            match create_session_file() {
+                Ok(file) => session_file = Some(file),
+                // Claude still works; only /clear and /resume go unnoticed.
+                Err(e) => notices.show(
+                    format!("Can't follow /clear and /resume: {e:#}"),
+                    Instant::now(),
+                ),
+            }
+            session::orchestrator_command(&launch, session_file.as_ref().map(SessionFile::settings))
+        });
         let size = ui::layout(screen).main_term_size();
         let term = Term::spawn(cwd, &command, size, SCROLLBACK)?;
         Ok(App {
             launch,
+            session_file,
             term,
             mode: Mode::Insert,
             quit: false,
@@ -136,7 +159,7 @@ impl App {
             frozen: None,
             view_seq: 0,
             to_terminal: Vec::new(),
-            notices: Notices::default(),
+            notices,
             flash_until: None,
             double_tap: keys::DoubleTap::default(),
             bare_modifiers: BareModifiers::Unknown,
@@ -253,11 +276,35 @@ impl App {
             return;
         }
         self.last_poll = Some(now);
+        if let Some(report) = self.session_file.as_mut().and_then(SessionFile::poll) {
+            self.follow_session(&report);
+        }
         self.locate_session();
         if let Some(watcher) = &mut self.watcher
             && self.column.sync(watcher, SystemTime::now())
         {
             self.column_seq += 1;
+        }
+    }
+
+    /// Claude reported its session: after `/clear` or `/resume` a different one, whose subagents
+    /// replace the column (SPEC §7.3).
+    fn follow_session(&mut self, report: &Report) {
+        let changed = report.session_id != self.launch.session_id;
+        if !changed && self.located {
+            return;
+        }
+        if changed {
+            self.launch.session_id = report.session_id;
+            self.column = Column::new(self.column.config().clone());
+            self.column_seq += 1;
+            self.mouse.clear_subagent_selection();
+            self.watcher = None;
+            self.located = false;
+        }
+        if let Some(dir) = report.subagents_dir() {
+            self.watcher = Some(SessionWatcher::new(dir));
+            self.located = true;
         }
     }
 
@@ -407,6 +454,13 @@ impl App {
     }
 }
 
+/// The session file for a new pane, with this program as the hook.
+fn create_session_file() -> Result<SessionFile> {
+    let dir = session_hook::sessions_dir().context("no data folder")?;
+    let exe = std::env::current_exe().context("finding wi itself")?;
+    SessionFile::create(&dir, Uuid::new_v4(), &exe)
+}
+
 /// Whether to draw this pass (clanker-wrangler §3.3): on a changed frame key, after a resize, or
 /// once a second.
 pub fn needs_draw(
@@ -516,7 +570,7 @@ mod tests {
         let cwd = std::env::current_dir().unwrap();
         let screen = Rect::new(0, 0, 120, 40);
         let program = crate::platform::shell::echoing_program().join(" ");
-        let mut app = App::new(&cwd, screen, Some(&program)).unwrap();
+        let mut app = App::new(&cwd, screen, Launch::new_session(), Some(&program)).unwrap();
         app.layout_frame(&ui::layout(screen), SystemTime::now());
         {
             let mut parser = app.term.parser();
@@ -571,9 +625,52 @@ mod tests {
         let cwd = std::env::current_dir().unwrap();
         let screen = Rect::new(0, 0, 120, 40);
         let program = crate::platform::shell::echoing_program().join(" ");
-        let mut app = App::new(&cwd, screen, Some(&program)).unwrap();
+        let mut app = App::new(&cwd, screen, Launch::new_session(), Some(&program)).unwrap();
         app.layout_frame(&ui::layout(screen), SystemTime::now());
         app
+    }
+
+    /// After `/clear` the column shows the new session's subagents, not the old one's, and the
+    /// status line its id (SPEC §7.3).
+    #[test]
+    fn a_reported_session_change_replaces_the_column() {
+        let root = std::env::temp_dir().join(format!("wi-test-follow-{}", Uuid::new_v4()));
+        let mut app = test_app();
+        let report = |agent: &str| {
+            let session_id = Uuid::new_v4();
+            let dir = root.join(session_id.to_string()).join("subagents");
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join(format!("agent-{agent}.jsonl")), "").unwrap();
+            let meta = r#"{"agentType":"scout","description":"d"}"#;
+            std::fs::write(dir.join(format!("agent-{agent}.meta.json")), meta).unwrap();
+            Report {
+                session_id,
+                transcript: Some(root.join(format!("{session_id}.jsonl"))),
+            }
+        };
+        let ids = |app: &App| -> Vec<String> {
+            let agents = app.column.agents().iter();
+            agents.map(|a| a.id.clone()).collect()
+        };
+        let t0 = Instant::now();
+        let first = report("one");
+        app.follow_session(&first);
+        app.poll_column(t0);
+        assert_eq!(ids(&app), ["one"]);
+
+        // The same session again (a compaction) changes nothing.
+        let seq = app.column_seq;
+        app.follow_session(&first);
+        assert_eq!((app.column_seq, ids(&app).len()), (seq, 1));
+
+        let second = report("two");
+        app.follow_session(&second);
+        assert_eq!(app.launch().session_id, second.session_id);
+        assert!(ids(&app).is_empty() && app.column_seq > seq, "redraws");
+        app.poll_column(t0 + POLL_SLOW);
+        assert_eq!(ids(&app), ["two"]);
+        finish(app);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     fn finish(app: App) {

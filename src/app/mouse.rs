@@ -94,6 +94,13 @@ impl State {
             .map(|d| &d.target)
     }
 
+    /// Drop a selection in a subagent pane, when the panes themselves go away.
+    pub fn clear_subagent_selection(&mut self) {
+        if matches!(&self.drag, Some(d) if matches!(d.target, Target::Subagent(_))) {
+            self.clear_selection();
+        }
+    }
+
     /// Drop the selection; whether there was one.
     pub fn clear_selection(&mut self) -> bool {
         self.selecting = false;
