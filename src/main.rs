@@ -4,6 +4,7 @@
 //! main pane and the subagent column replaying its subagents' transcripts live.
 
 mod app;
+mod cli;
 mod clipboard;
 mod input;
 mod keys;
@@ -13,6 +14,7 @@ mod panics;
 mod platform;
 mod selection;
 mod session;
+mod session_hook;
 mod subagent;
 mod subagent_view;
 mod term;
@@ -41,11 +43,15 @@ const QUIT_REAP_TIMEOUT: Duration = Duration::from_secs(2);
 static ALTERNATE_SCREEN: AtomicBool = AtomicBool::new(false);
 
 fn main() -> anyhow::Result<()> {
-    // Before anything touches the terminal. Other arguments are ignored, as before.
-    if matches!(std::env::args().nth(1).as_deref(), Some("--version" | "-V")) {
-        println!("{}", version::line());
-        return Ok(());
-    }
+    // Before anything touches the terminal.
+    let launch = match cli::parse(std::env::args_os().skip(1))? {
+        cli::Cli::Version => {
+            println!("{}", version::line());
+            return Ok(());
+        }
+        cli::Cli::SessionHook(file) => return session_hook::record(io::stdin().lock(), &file),
+        cli::Cli::Run(launch) => launch,
+    };
 
     if platform::console::is_classic() {
         anyhow::bail!(
@@ -61,6 +67,7 @@ fn main() -> anyhow::Result<()> {
     let mut app = app::App::new(
         &cwd,
         Rect::new(0, 0, cols, rows),
+        launch,
         command_override.as_deref(),
     )?;
 

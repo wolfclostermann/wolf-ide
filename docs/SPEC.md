@@ -150,7 +150,11 @@ means tracked files had uncommitted changes at build time. Without git, or outsi
 prints `wi 0.1.0 (unknown commit)`; the build never fails over git. `build.rs` runs `git` (no
 dependencies), sets `WI_GIT_*` env vars and reruns when HEAD, the branch ref, `packed-refs`, the
 index or the sources change (paths come from `git rev-parse`, as `.git` is a file in worktrees).
-The flag is checked first in `main()`, before the terminal is touched; other arguments are ignored.
+The flag is checked first in `main()`, before the terminal is touched.
+
+**Other arguments** (`cli`): `wi --resume <session id>` starts the orchestrator on an existing
+session of the current folder (§7.3). `wi session-hook <file>` is internal (§7.3). Anything else is
+an error, so that a mistyped `--resume` doesn't start a new session.
 
 ---
 
@@ -605,6 +609,23 @@ Rewritten from clanker-wrangler §6.2 for projects and tasks, same structure:
 As clanker-wrangler §6.3 and §8.7: chosen session ids, the `SessionStart` hook, `--resume` on
 restore, detection of cut-off turns, `panes.json` saved every 5 s and on quit. Subagent panes are
 rebuilt from transcripts on restore, not saved.
+
+**Following the session** (brought forward from milestone 4; `session_hook`):
+
+- Each pane has a key (a UUID) and two files in `<data>/sessions/`: `<pane-key>.settings.json`,
+  passed with `--settings`, and `<pane-key>.json`, written by the hook. The settings go in a file so
+  no JSON has to survive command-line quoting. Until `panes.json` exists both are removed on quit.
+- The hook is `wi` itself (`<current exe> session-hook <file>`), in the hook's `args` form, which
+  starts it without a shell. It stores the hook's JSON by temporary file and rename, and prints
+  nothing (Claude reads a `SessionStart` hook's stdout as context).
+- The file is checked with each transcript poll. A different `session_id` replaces the id in the
+  status line and empties the subagent column, which then follows the `subagents/` folder next to
+  the reported `transcript_path`. Subagents of the previous session are no longer shown, even if
+  one is still running.
+- Checked with Claude Code 2.1.358 on Windows: `--settings` hooks run as well as the project's
+  own, and `--resume` keeps the session id.
+- If the files can't be written `wi` starts without the hook and says so in a notice. With
+  `WI_COMMAND` there is no hook.
 
 ### 7.4 Shipped agent tiers
 

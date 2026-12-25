@@ -4,12 +4,11 @@
 
 - **Agent:** Claude Code (Opus 5.6)
 - **Timestamp:** 2026-12-25
-- **Branch:** `m1/small-fixes`, off `main`, pushed as
-  https://github.com/wolfclostermann/wolf-ide/pull/3 (open).
-- **Status:** milestone 1 (https://github.com/wolfclostermann/wolf-ide/pull/1) and double-tap Ctrl
-  (https://github.com/wolfclostermann/wolf-ide/pull/2) are merged into `main`. PR 3 (bugs 10–13,
-  refusing the classic console) passed CI on Windows and macOS at `686a845`; only this handover
-  changed after that. It is not merged: the user hasn't yet hand-tested it or said to merge.
+- **Branch:** `session/follow-changes`, off `main`.
+- **Status:** milestone 1 (https://github.com/wolfclostermann/wolf-ide/pull/1), double-tap Ctrl
+  (https://github.com/wolfclostermann/wolf-ide/pull/2) and bugs 10–13
+  (https://github.com/wolfclostermann/wolf-ide/pull/3) are merged into `main`. Following session
+  changes (SPEC §7.3) is on this branch, hand-tested by the user, who said to merge it.
 
 ## Objective
 
@@ -136,8 +135,6 @@ background panic in a running `wi`.
   anything from the user's work.
 - vt100 is pinned to 0.16 because tui-term 0.3.4 renders that version.
 - Thinking blocks are recorded with empty text; transcripts are written a step at a time.
-- No `SessionStart` hook yet: `/clear` and `/resume` in the orchestrator lose the subagent folder
-  (next action 2).
 - `wi` refuses to run in a classic console window (SPEC §2.1), so test it in Windows Terminal.
 - There is no Python on this machine; use Perl (Git Bash) or PowerShell for scripts.
 - Nested subagent (spawnDepth > 1) parent linking is unverified against real data.
@@ -157,16 +154,11 @@ so those needn't be ended. `--version` prints `wi` for both; the commit tells th
 other tasks are done: quit `wi`, `cargo install --path . --bin wi`, delete `wi-next.exe`. `cargo
 install` can't replace a running `wi.exe`; `cargo build` is fine.
 
-1. **PR 3:** the user hand-tests in `wi-next`: drag-select while Claude is writing, in the main pane
-   and in a subagent pane. The pane should hold still until the release and the copy match the
-   highlight. Merge when the user says so, then delete the branch locally and on the remote.
-2. **Following session changes: proposed, the user hasn't answered.** `/resume` (like `/clear`)
-   moves Claude to another session, but `wi` only watches the folder of the id it chose at the start
-   (`App::locate_session`), so the subagent column and the id in the status line go stale. From
-   reading the code; `/resume` hasn't been tried in `wi`. The proposal is to bring forward from
-   milestone 4, before milestone 2: the `SessionStart` hook that tells `wi` the new session id, and
-   `wi --resume <id>` (arguments other than `--version` are ignored today).
-3. **Decision open: double-tap Ctrl on macOS.** The kitty flags lose composed text (Option+key, dead
+1. **Following session changes:** done (`/clear`, `/resume`, `wi --resume <id>`).
+2. **Not confirmed by hand:** drag-select in the main pane while Claude is writing (PR 3). Replies
+   arrive in one lump, so the user couldn't test it and assumes it works until shown otherwise. The
+   subagent pane was tested and works.
+3. **Decision open, the user will handle macOS later: double-tap Ctrl on macOS.** The kitty flags lose composed text (Option+key, dead
    keys) because crossterm 0.29 doesn't parse "associated text", so they are opt-in
    (`WI_KITTY_KEYBOARD=1`, SPEC §2.1). Options: keep opt-in (recommended to the user, no answer yet),
    accept the loss, or read Unix input ourselves.

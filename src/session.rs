@@ -13,14 +13,15 @@ pub const CLAUDE: &str = "claude";
 /// can stand in for `claude` when testing.
 pub const COMMAND_ENV: &str = "WI_COMMAND";
 
-/// How to start one orchestrator (SPEC §7.1). Milestone 1 always starts a new session with a
-/// chosen id; the prompt, `--add-dir`, the brief, `--resume` and the `SessionStart` hook settings
-/// join this struct later.
-#[derive(Clone, Debug)]
+/// How to start one orchestrator (SPEC §7.1). The prompt, `--add-dir` and the brief join this
+/// struct later.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Launch {
     /// The Claude Code session id, chosen by us so the session's transcripts can be found at
     /// `~/.claude/projects/<cwd-slug>/<session-id>/` before Claude writes anything.
     pub session_id: Uuid,
+    /// Resume that session instead of starting it.
+    pub resume: bool,
 }
 
 impl Launch {
@@ -28,23 +29,45 @@ impl Launch {
     pub fn new_session() -> Self {
         Launch {
             session_id: Uuid::new_v4(),
+            resume: false,
+        }
+    }
+
+    /// A launch that resumes the session `session_id`.
+    pub fn resume(session_id: Uuid) -> Self {
+        Launch {
+            session_id,
+            resume: true,
         }
     }
 }
 
-/// The orchestrator's argv: `claude --session-id <uuid>`, or the override when one is given.
-pub fn orchestrator_command(launch: &Launch, command_override: Option<&str>) -> Vec<String> {
-    if let Some(cmd) = command_override {
-        let argv: Vec<String> = cmd.split_whitespace().map(str::to_string).collect();
-        if !argv.is_empty() {
-            return argv;
-        }
-    }
-    vec![
+/// The command that replaces the orchestrator's, if `command_override` holds one.
+pub fn override_command(command_override: Option<&str>) -> Option<Vec<String>> {
+    let argv: Vec<String> = command_override?
+        .split_whitespace()
+        .map(str::to_string)
+        .collect();
+    (!argv.is_empty()).then_some(argv)
+}
+
+/// The orchestrator's argv: `claude (--session-id | --resume) <uuid> [--settings <file>]`.
+pub fn orchestrator_command(launch: &Launch, settings: Option<&Path>) -> Vec<String> {
+    let id = if launch.resume {
+        "--resume"
+    } else {
+        "--session-id"
+    };
+    let mut argv = vec![
         CLAUDE.to_string(),
-        "--session-id".to_string(),
+        id.to_string(),
         launch.session_id.to_string(),
-    ]
+    ];
+    if let Some(file) = settings {
+        argv.push("--settings".to_string());
+        argv.push(file.to_string_lossy().into_owned());
+    }
+    argv
 }
 
 // --- Where Claude Code keeps a session's files (SPEC §5.5) -------------------------------------
@@ -116,13 +139,28 @@ mod tests {
     }
 
     #[test]
-    fn override_replaces_the_command() {
-        let launch = Launch::new_session();
+    fn claude_resuming_a_session_with_hook_settings() {
+        let launch = Launch::resume(Uuid::new_v4());
         assert_eq!(
-            orchestrator_command(&launch, Some("pwsh -NoLogo")),
+            orchestrator_command(&launch, Some(Path::new("s.json"))),
+            [
+                "claude",
+                "--resume",
+                &launch.session_id.to_string(),
+                "--settings",
+                "s.json"
+            ]
+        );
+    }
+
+    #[test]
+    fn override_replaces_the_command() {
+        assert_eq!(
+            override_command(Some("pwsh -NoLogo")).unwrap(),
             ["pwsh", "-NoLogo"]
         );
-        assert_eq!(orchestrator_command(&launch, Some("  "))[0], "claude");
+        assert_eq!(override_command(Some("  ")), None);
+        assert_eq!(override_command(None), None);
     }
 
     #[test]
