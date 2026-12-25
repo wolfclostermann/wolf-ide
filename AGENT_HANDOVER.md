@@ -2,13 +2,14 @@
 
 ## Metadata
 
-- **Agent:** Claude Code (Opus 5.5)
-- **Timestamp:** 2026-12-24
-- **Branch:** `keys/double-tap-ctrl`, off `main`. Milestone 1 (PR
-  https://github.com/wolfclostermann/wolf-ide/pull/1) is merged into `main`.
-- **Status:** double-tap Ctrl built on `keys/double-tap-ctrl` (architect), not pushed. Checks
-  pass on Windows and (clippy) on macOS arm64. Awaiting the user's hand test, and a decision on
-  macOS (below).
+- **Agent:** Claude Code (Opus 5.6)
+- **Timestamp:** 2026-12-25
+- **Branch:** `m1/small-fixes` (bugs 10–13, refusing the classic console), on top of
+  `keys/double-tap-ctrl` (https://github.com/wolfclostermann/wolf-ide/pull/2, which the user said
+  to merge once CI passes). Milestone 1 (https://github.com/wolfclostermann/wolf-ide/pull/1) is in
+  `main`.
+- **Status:** checks pass on Windows. `m1/small-fixes` awaits the user's go-ahead to merge. A
+  decision on double-tap Ctrl on macOS is open (below).
 
 ## Objective
 
@@ -60,7 +61,8 @@ FrameKey changed → terminal.draw → ui.rs + subagent_view.rs
 
 All were traced in the code; none has been reproduced by running `wi`. **Bugs 1–9 are fixed**, merged
 into `m1/scaffold` and hand-tested by the user (1–7 by architect on `m1/input-fixes`, 8–9 by builder on `m1/render-fixes`), each with
-a regression test; 10–13 and the unconfirmed ones are open. Unverified assumptions from the bug-6
+a regression test; **10–13 are fixed** on `m1/small-fixes`, also with regression
+tests; the unconfirmed ones are open. Unverified assumptions from the bug-6
 fix, in SPEC §2.1: that conhost sends a pasted ESC as an Esc key press, and that xterm strips ESC
 from bracketed pastes by default.
 
@@ -162,16 +164,16 @@ copy (`cargo install --path . --bin wi`, into `~/.cargo/bin`).
 2. ~~`wi --version`~~: prints the build's commit, e.g. `wi 0.1.0 (755baf2 2026-12-24)` (SPEC
    §2.2, `build.rs`, `src/version.rs`). Use it to check what an installed `wi` was built from.
 3. ~~Merge PR 1 into `main`~~: done.
-4. **Now: double-tap Ctrl**, done on `keys/double-tap-ctrl`, awaiting the user's hand test. A
+4. ~~Double-tap Ctrl~~: done on `keys/double-tap-ctrl`, hand-tested by the user. A
    double tap of bare Ctrl toggles INSERT / COMMAND (`keys::DoubleTap`, SPEC §4.4 "Double-tap
    Ctrl", with the rules decided there); off with a notice where bare modifiers aren't reported
-   (`input::bare_modifiers`). Hand test: Windows Terminal and a classic conhost window (tap
-   toggles both ways; held Ctrl, Ctrl+a / Ctrl+c, AltGr on a German layout and Shift between
-   taps don't; `cargo run --bin keyprobe` prints `>> double tap Ctrl` per tap). **Decision
+   (`input::bare_modifiers`). `cargo run --bin keyprobe` prints `>> double tap Ctrl` per tap. **Decision
    needed on macOS:** the kitty flags lose composed text (Option+key, dead keys) because
    crossterm 0.29 doesn't parse "associated text", so they are opt-in (`WI_KITTY_KEYBOARD=1`,
    SPEC §2.1). Options: keep opt-in, accept the loss, or read Unix input ourselves.
-5. Smaller open bugs 10–13 (panic hook, raw mode on failed start, transcript reset, selection
-   text read on release).
+5. ~~Smaller bugs 10–13~~ and ~~refusing the classic console~~: done on `m1/small-fixes`. While a
+   selection is dragged, the pane it is in holds still (`App::frozen_screen`; the subagent column
+   stops polling). The refusal was checked by starting `wi` in conhost, in Windows Terminal and
+   through the default terminal. Awaiting the user's hand test of dragging during output.
 6. Milestone 2 (SPEC §9): tracker and task worktrees, the sidebar, the new-task form, the brief.
    Plan it and split it between agents first.

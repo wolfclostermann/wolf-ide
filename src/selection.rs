@@ -42,6 +42,15 @@ impl Selection {
     }
 }
 
+/// A copy of what `screen` shows now (scrollback offset included), with no scrollback of its own:
+/// what a drag selects from, so output arriving meanwhile can't move the text under it.
+pub fn freeze(screen: &vt100::Screen) -> vt100::Parser {
+    let (rows, cols) = screen.size();
+    let mut frozen = vt100::Parser::new(rows, cols, 0);
+    frozen.process(&screen.contents_formatted());
+    frozen
+}
+
 /// The selected text on `screen` as it is shown (scrollback offset included). Rows that wrapped
 /// in the program's output are joined; trailing blanks are dropped.
 pub fn screen_text(screen: &vt100::Screen, sel: &Selection) -> String {
@@ -133,6 +142,27 @@ mod tests {
         }
         p.screen_mut().set_scrollback(4);
         assert_eq!(screen_text(p.screen(), &sel(0, 0, 1, 9)), "line 4\nline 5");
+    }
+
+    #[test]
+    fn a_frozen_screen_keeps_what_was_shown_and_its_wrapping() {
+        let mut p = vt100::Parser::new(3, 10, 100);
+        p.process(b"one\r\ntwo\r\n\x1b[31mwrapped-line\x1b[m\r\nfour\r\nfive");
+        p.screen_mut().set_scrollback(2);
+        let frozen = freeze(p.screen());
+        let all = sel(0, 0, 2, 9);
+        assert_eq!(screen_text(frozen.screen(), &all), "two\nwrapped-line");
+        p.screen_mut().set_scrollback(1);
+        let frozen = freeze(p.screen());
+        assert_eq!(
+            screen_text(frozen.screen(), &all),
+            "wrapped-line\nfour",
+            "a wrapped row stays joined"
+        );
+        assert_eq!(
+            frozen.screen().cell(0, 0).unwrap().fgcolor(),
+            vt100::Color::Idx(1)
+        );
     }
 
     #[test]

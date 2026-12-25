@@ -90,7 +90,7 @@ crossterm `Event`s, so `keys` and `App::handle_event` don't know the platform.
     then encodes every key event, press and release, bare modifiers included, as
     `CSI Vk;Sc;Uc;Kd;Cs;Rc _`, so keys keep their exact modifiers (Shift+Enter, Ctrl+Backspace,
     AltGr as Left Ctrl + Right Alt) and the Esc key needs no timeout. The mode is conhost's, so it
-    works the same in Windows Terminal (through ConPTY) and in a classic console window; ConPTY
+    works the same in every terminal built on ConPTY; ConPTY
     does not pass `CSI ? 9001 h/l` on to the terminal.
   - Records are read with `ReadConsoleInputW`: key-down characters are the VT input; records the
     console did not translate (window size, focus, and in the fallback below releases and bare
@@ -129,6 +129,18 @@ crossterm `Event`s, so `keys` and `App::handle_event` don't know the platform.
     calls.
 - `keyprobe` reads through the same seam (`--crossterm` for crossterm's reader, `--mouse` for
   mouse reports).
+
+**Classic console.** `wi` refuses to start in a classic Windows console window (conhost's own
+window), with a message pointing to Windows Terminal and exit code 1; `wi --version` still works.
+The check (`platform::console`) is that `GetConsoleWindow` gives a visible window of class
+`ConsoleWindowClass`. Terminals built on ConPTY give a hidden pseudo-console window instead, so
+Windows Terminal (also as the default terminal), WezTerm, VS Code and the like are accepted.
+`keyprobe` is a diagnostic and doesn't refuse.
+
+**Panics** (`panics`). A panic on the main thread puts the terminal back, then prints. A panic on
+any other thread leaves the UI running, so the terminal stays as it is: a notice names the thread
+(`Internal error in pty-reader: a pane may be stuck, details on quit`) and the message is printed
+once the terminal is back. A start that fails partway also puts the terminal back.
 
 ### 2.2 Version
 
@@ -332,9 +344,8 @@ feeds it before the usual key handling. Settled when building it:
   a timestamp), so events queued during a stall longer than the gesture look closer together than
   they were. Frames take far less than 350 ms, so this is accepted.
 - `keyprobe` runs the same detector and prints a line for each double tap it sees.
-- **Unverified:** a real AltGr keyboard (tested with the event order SPEC §2.1 describes), a
-  classic conhost window (win32-input-mode is expected there too), the Windows fallback, and every
-  macOS terminal.
+- **Unverified:** a real AltGr keyboard (tested with the event order SPEC §2.1 describes), the
+  Windows fallback, and every macOS terminal.
 
 #### Mouse
 
@@ -381,7 +392,10 @@ scrolled Claude Code's prompt history instead of the pane.
   terminal: from the vt100 screen as shown (scrollback included, wrapped rows joined, trailing
   blanks dropped), or from the subagent pane's drawn lines. A click without movement selects
   nothing. The highlight stays until the next click or input to the pane. A missed release (button
-  let go outside the window) ends the selection at the next plain move or press.
+  let go outside the window) ends the selection at the next plain move or press. **While the button
+  is down the pane holds still**, so output can't change what is being selected: the main pane shows
+  its screen as it was at the press (`App::frozen_screen`), and for a drag in a subagent pane the
+  column isn't polled. Both catch up at the release.
 - **Feedback.** A **notice** is a message in the bottom status line for 5 s; a newer one replaces
   it. It and its expiry are part of the frame key, so showing and clearing each redraw. Copying a
   non-empty selection shows `Copied N characters` (`Copied 1 character`; N counts characters, not
@@ -395,9 +409,6 @@ scrolled Claude Code's prompt history instead of the pane.
 - Code: `mouse` (coordinates, encoding, alternate-scroll arrows, scroll clamping), `selection`
   (range, text extraction), `clipboard` (base64, OSC 52), `app::mouse` (the routing decision,
   pure and tested, and carrying it out).
-- **Windows console host (unverified):** `wi` keeps QuickEdit as the user has it (§2.1), and with
-  QuickEdit on a classic console window may keep the mouse for its own selection. Windows
-  Terminal is unaffected; checked there through a pseudoconsole with injected SGR input.
 
 ---
 

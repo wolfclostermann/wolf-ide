@@ -9,6 +9,7 @@ mod input;
 mod keys;
 mod mouse;
 mod notice;
+mod panics;
 mod platform;
 mod selection;
 mod session;
@@ -20,6 +21,7 @@ mod ui;
 mod version;
 
 use std::io::{self, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
@@ -35,11 +37,20 @@ use ratatui::layout::Rect;
 /// How long to wait on quit for the orchestrator to be killed and reaped.
 const QUIT_REAP_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// Whether the alternate screen was entered and still has to be left.
+static ALTERNATE_SCREEN: AtomicBool = AtomicBool::new(false);
+
 fn main() -> anyhow::Result<()> {
     // Before anything touches the terminal. Other arguments are ignored, as before.
     if matches!(std::env::args().nth(1).as_deref(), Some("--version" | "-V")) {
         println!("{}", version::line());
         return Ok(());
+    }
+
+    if platform::console::is_classic() {
+        anyhow::bail!(
+            "wi doesn't run in a classic console window. Start it in Windows Terminal (wt.exe)."
+        );
     }
 
     let cwd = std::env::current_dir().context("reading the current directory")?;
@@ -53,14 +64,17 @@ fn main() -> anyhow::Result<()> {
         command_override.as_deref(),
     )?;
 
-    install_panic_hook();
-    enter_terminal()?;
-    let result = (|| {
-        let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
-        terminal.clear()?;
-        app::run(&mut terminal, &mut app, set_modes)
-    })();
-    restore_terminal();
+    panics::install(restore_terminal);
+    let result = in_terminal(
+        enter_terminal,
+        || {
+            let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
+            terminal.clear()?;
+            app::run(&mut terminal, &mut app, set_modes)
+        },
+        restore_terminal,
+    );
+    panics::print_background();
 
     // The terminal is back; now make sure the orchestrator is gone, without hanging on it.
     if let Some(reaper) = app.close() {
@@ -69,6 +83,18 @@ fn main() -> anyhow::Result<()> {
             std::thread::sleep(Duration::from_millis(10));
         }
     }
+    result
+}
+
+/// Run `body` between `enter` and `restore`. `restore` also runs when `enter` fails, which may be
+/// partway, with raw mode already on.
+fn in_terminal(
+    enter: impl FnOnce() -> anyhow::Result<()>,
+    body: impl FnOnce() -> anyhow::Result<()>,
+    restore: impl FnOnce(),
+) -> anyhow::Result<()> {
+    let result = enter().and_then(|()| body());
+    restore();
     result
 }
 
@@ -84,6 +110,7 @@ fn set_modes() -> io::Result<()> {
 fn enter_terminal() -> anyhow::Result<()> {
     enable_raw_mode().context("enabling raw mode")?;
     input::enable().context("switching the terminal to VT input")?;
+    ALTERNATE_SCREEN.store(true, Ordering::SeqCst);
     execute!(io::stdout(), EnterAlternateScreen).context("entering the alternate screen")?;
     // Best effort: without it double-tap Ctrl is off and the app says so (SPEC §4.4).
     let _ = input::enable_keyboard();
@@ -91,24 +118,35 @@ fn enter_terminal() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Put the terminal back as we found it. Safe to call more than once and from a panic.
+/// Put the terminal back as we found it, however far [`enter_terminal`] got. Safe to call more
+/// than once and from a panic.
 fn restore_terminal() {
     input::restore();
     let mut out = io::stdout();
-    let _ = execute!(
-        out,
-        DisableBracketedPaste,
-        LeaveAlternateScreen,
-        cursor::Show
-    );
+    let _ = execute!(out, DisableBracketedPaste);
+    // Leaving a screen never entered would move the cursor.
+    if ALTERNATE_SCREEN.swap(false, Ordering::SeqCst) {
+        let _ = execute!(out, LeaveAlternateScreen);
+    }
+    let _ = execute!(out, cursor::Show);
     let _ = disable_raw_mode();
     let _ = out.flush();
 }
 
-fn install_panic_hook() {
-    let previous = std::panic::take_hook();
-    std::panic::set_hook(Box::new(move |info| {
-        restore_terminal();
-        previous(info);
-    }));
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    #[test]
+    fn a_failed_start_still_restores_the_terminal() {
+        let restored = Cell::new(0);
+        let result = in_terminal(
+            || anyhow::bail!("no VT input"),
+            || panic!("must not run"),
+            || restored.set(restored.get() + 1),
+        );
+        assert_eq!(result.unwrap_err().to_string(), "no VT input");
+        assert_eq!(restored.get(), 1);
+    }
 }

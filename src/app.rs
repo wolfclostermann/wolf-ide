@@ -18,6 +18,7 @@ use crate::clipboard;
 use crate::input::{self, BareModifiers};
 use crate::keys;
 use crate::notice::Notices;
+use crate::panics;
 use crate::selection::Selection;
 use crate::session::{self, Launch};
 use crate::subagent::{Column, Config as ColumnConfig, Status as AgentStatus};
@@ -95,6 +96,8 @@ pub struct App {
     areas: Option<ui::Areas>,
     regions: Vec<Region>,
     mouse: mouse::State,
+    /// The orchestrator's screen as it was when the drag selecting in it began.
+    frozen: Option<vt100::Parser>,
     view_seq: u64,
     /// Bytes for the real terminal (OSC 52 clipboard writes), written by the event loop.
     to_terminal: Vec<u8>,
@@ -130,6 +133,7 @@ impl App {
             areas: None,
             regions: Vec::new(),
             mouse: mouse::State::default(),
+            frozen: None,
             view_seq: 0,
             to_terminal: Vec::new(),
             notices: Notices::default(),
@@ -163,8 +167,15 @@ impl App {
     /// Per-loop housekeeping: notice the orchestrator exiting, poll the subagent transcripts when
     /// due.
     pub fn tick(&mut self) {
+        let now = Instant::now();
         self.term.poll_exit();
-        self.poll_column(Instant::now());
+        self.poll_column(now);
+        if let Some(thread) = panics::take_new() {
+            self.notices.show(
+                format!("Internal error in {thread}: a pane may be stuck, details on quit"),
+                now,
+            );
+        }
         // Forward the pane's clipboard writes (clanker-wrangler §3.3).
         for (selector, data) in self.term.take_clipboard() {
             if let Some(seq) = clipboard::forward(&selector, &data) {
@@ -181,6 +192,12 @@ impl App {
     /// The selection to highlight: the content area it lies in and the cells.
     pub fn selection(&self) -> Option<(Rect, Selection)> {
         self.mouse.selection()
+    }
+
+    /// The screen to show instead of the orchestrator's live one, while a selection is dragged
+    /// in it (SPEC §4.4 "Selection").
+    pub fn frozen_screen(&self) -> Option<&vt100::Screen> {
+        self.frozen.as_ref().map(vt100::Parser::screen)
     }
 
     /// The status-line notice to show at `now`.
@@ -226,6 +243,10 @@ impl App {
     }
 
     fn poll_column(&mut self, now: Instant) {
+        // New lines would move the text under a drag; they are picked up after the release.
+        if matches!(self.mouse.selecting(), Some(mouse::Target::Subagent(_))) {
+            return;
+        }
         let fast = self.column.any_running() || self.term.status() == Status::Working;
         let since = self.last_poll.map(|t| now.saturating_duration_since(t));
         if !poll_due(since, fast) {
@@ -330,6 +351,7 @@ impl App {
     fn typed_into_pane(&mut self) {
         let scrolled = self.term.scroll_to_live();
         let selected = self.mouse.clear_selection();
+        self.frozen = None;
         if scrolled || selected {
             self.view_seq += 1;
         }
@@ -615,6 +637,33 @@ mod tests {
         let gone = app.frame_key_at(t0 + crate::notice::LIFETIME);
         assert!(gone.notice.is_none());
         assert_ne!(gone, flash_over, "the notice expiring redraws");
+        finish(app);
+    }
+
+    /// Output that scrolls the pane during a drag changes neither what is shown nor what is
+    /// copied; after the release the pane is live again.
+    #[test]
+    fn output_during_a_drag_does_not_change_what_is_copied() {
+        use ratatui::crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+        let mut app = test_app();
+        app.term.parser().process(b"\x1b[2J\x1b[Habcdefghij\r\n");
+        let t0 = Instant::now();
+        let mouse = |kind, column| {
+            Event::Mouse(MouseEvent {
+                kind,
+                column,
+                row: 1,
+                modifiers: KeyModifiers::NONE,
+            })
+        };
+        app.handle_event_at(mouse(MouseEventKind::Down(MouseButton::Left), 1), t0);
+        app.term.parser().process(b"\x1b[2J\x1b[HXXXXXXXXXX\r\n");
+        app.handle_event_at(mouse(MouseEventKind::Drag(MouseButton::Left), 4), t0);
+        let frozen = app.frozen_screen().expect("frozen while dragging");
+        assert!(frozen.contents().contains("abcdefghij"));
+        app.handle_event_at(mouse(MouseEventKind::Up(MouseButton::Left), 4), t0);
+        assert_eq!(app.take_terminal_output(), clipboard::osc52("abcd"));
+        assert!(app.frozen_screen().is_none(), "live again");
         finish(app);
     }
 
