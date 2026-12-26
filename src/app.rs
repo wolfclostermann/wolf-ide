@@ -1,33 +1,32 @@
-//! The `App` state machine and the event loop (clanker-wrangler §3.1, §3.3): panes, focus, mode,
-//! every user action. Owns all UI state on the main thread.
+//! The `App` state machine and the event loop (clanker-wrangler §3.1, §3.3): the open workspaces,
+//! which one is shown, mode, every user action. Owns all UI state on the main thread. What belongs
+//! to one orchestrator is in [`workspace`].
 
 mod mouse;
+mod workspace;
 
 use std::io::Write;
 use std::path::Path;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime};
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use ratatui::Terminal;
 use ratatui::backend::Backend;
-use ratatui::crossterm::event::{Event, KeyCode, KeyEvent, MouseEventKind};
+use ratatui::crossterm::event::{Event, KeyCode, KeyEvent, MouseEvent, MouseEventKind};
 use ratatui::layout::Rect;
-use uuid::Uuid;
 
 use crate::clipboard;
 use crate::input::{self, BareModifiers};
 use crate::keys;
-use crate::notice::Notices;
+use crate::notice::{self, Notices};
 use crate::panics;
-use crate::selection::Selection;
-use crate::session::{self, Launch};
-use crate::session_hook::{self, Report, SessionFile};
-use crate::subagent::{Column, Config as ColumnConfig, Status as AgentStatus};
-use crate::subagent_view::{self, Region};
-use crate::term::{Status, Term};
-use crate::transcript::SessionWatcher;
+use crate::session::Launch;
+use crate::term::Status;
 use crate::ui;
+
+use workspace::Effect;
+pub use workspace::{Workspace, WorkspaceId};
 
 /// Lines of scrollback kept per pane (the config's `scrollback` default, SPEC §3.3).
 pub const SCROLLBACK: usize = 10_000;
@@ -54,21 +53,26 @@ pub enum Mode {
 /// changes (or once a second).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct FrameKey {
+    /// The workspace shown. The fields up to `flash` are its own: one in the background must not
+    /// cause redraws.
+    pub workspace: WorkspaceId,
     pub output_seq: u64,
     pub status: Status,
     pub exit_code: Option<u32>,
-    pub mode: Mode,
     /// Bumped when the subagent column changes (new transcript lines, focus, mode).
     pub column_seq: u64,
     /// Whole seconds the running subagents have run, so their clocks tick once a second.
     pub clocks: u64,
     /// Bumped when the mouse changes what is shown (scrolling, selection).
     pub view_seq: u64,
+    /// The copied selection is flashing.
+    pub flash: bool,
+    pub mode: Mode,
+    /// Double-tap Ctrl is available, which the key hints depend on.
+    pub double_tap: bool,
     /// Which status-line notice is showing (`None`: none), so one appearing, being replaced and
     /// expiring each redraw.
     pub notice: Option<u64>,
-    /// The copied selection is flashing.
-    pub flash: bool,
 }
 
 /// How often to poll the subagent transcripts: fast while a subagent or the orchestrator is
@@ -83,33 +87,24 @@ pub fn poll_due(since_last: Option<Duration>, fast: bool) -> bool {
 }
 
 pub struct App {
-    /// How the orchestrator was started; its session id follows `/clear` and `/resume`.
-    launch: Launch,
-    /// Where Claude reports session changes; `None` for another command, or if setting it up
-    /// failed.
-    session_file: Option<SessionFile>,
-    term: Term,
+    /// The open workspaces; `1`–`9` go by position. Never empty once [`App::new`] returns.
+    workspaces: Vec<Workspace>,
+    /// Index of the workspace shown.
+    shown: usize,
+    /// The number the next workspace's id gets.
+    next_id: u64,
+    /// Killing the orchestrators of closed workspaces, until they are gone.
+    closing: Vec<JoinHandle<()>>,
     mode: Mode,
     quit: bool,
-    /// Watches the session's `subagents/` folder; `None` if the projects root is unknown.
-    watcher: Option<SessionWatcher>,
-    /// The watched folder is the right one (it exists, or a scan found the session).
-    located: bool,
-    column: Column,
-    column_seq: u64,
-    last_poll: Option<Instant>,
-    /// Where things were drawn last, for the mouse.
-    areas: Option<ui::Areas>,
-    regions: Vec<Region>,
-    mouse: mouse::State,
-    /// The orchestrator's screen as it was when the drag selecting in it began.
-    frozen: Option<vt100::Parser>,
-    view_seq: u64,
+    /// Where things were drawn last, for the mouse and the size of a new terminal.
+    areas: ui::Areas,
+    /// The workspace shown changed with a mouse button down: the rest of that drag belongs to
+    /// nobody, up to the next press or plain move.
+    ignore_drag: bool,
     /// Bytes for the real terminal (OSC 52 clipboard writes), written by the event loop.
     to_terminal: Vec<u8>,
     notices: Notices,
-    /// The selection flashes until then (set when it is copied).
-    flash_until: Option<Instant>,
     double_tap: keys::DoubleTap,
     /// Whether the terminal reports bare modifiers, as last heard from the input seam.
     bare_modifiers: BareModifiers,
@@ -118,65 +113,105 @@ pub struct App {
 }
 
 impl App {
-    /// Start the orchestrator in `cwd` at the size the main pane will have in a `screen` this big.
+    /// Start the first orchestrator in `cwd`, at the size the main pane will have in a `screen`
+    /// this big.
     pub fn new(
         cwd: &Path,
         screen: Rect,
         launch: Launch,
         command_override: Option<&str>,
     ) -> Result<App> {
-        let watcher =
-            session::subagents_dir(cwd, &launch.session_id.to_string()).map(SessionWatcher::new);
-        let mut notices = Notices::default();
-        let mut session_file = None;
-        let command = session::override_command(command_override).unwrap_or_else(|| {
-            match create_session_file() {
-                Ok(file) => session_file = Some(file),
-                // Claude still works; only /clear and /resume go unnoticed.
-                Err(e) => notices.show(
-                    format!("Can't follow /clear and /resume: {e:#}"),
-                    Instant::now(),
-                ),
-            }
-            session::orchestrator_command(&launch, session_file.as_ref().map(SessionFile::settings))
-        });
-        let size = ui::layout(screen).main_term_size();
-        let term = Term::spawn(cwd, &command, size, SCROLLBACK)?;
-        Ok(App {
-            launch,
-            session_file,
-            term,
+        let mut app = App {
+            workspaces: Vec::new(),
+            shown: 0,
+            next_id: 0,
+            closing: Vec::new(),
             mode: Mode::Insert,
             quit: false,
-            watcher,
-            located: false,
-            column: Column::new(ColumnConfig::default()),
-            column_seq: 0,
-            last_poll: None,
-            areas: None,
-            regions: Vec::new(),
-            mouse: mouse::State::default(),
-            frozen: None,
-            view_seq: 0,
+            areas: ui::layout(screen),
+            ignore_drag: false,
             to_terminal: Vec::new(),
-            notices,
-            flash_until: None,
+            notices: Notices::default(),
             double_tap: keys::DoubleTap::default(),
             bare_modifiers: BareModifiers::Unknown,
             double_tap_notice_shown: false,
-        })
+        };
+        app.open(cwd, launch, command_override)?;
+        Ok(app)
     }
 
-    pub fn launch(&self) -> &Launch {
-        &self.launch
+    /// Start an orchestrator in `cwd` in a workspace of its own, after the others, and show it.
+    /// If it can't be started nothing changes.
+    pub fn open(
+        &mut self,
+        cwd: &Path,
+        launch: Launch,
+        command_override: Option<&str>,
+    ) -> Result<WorkspaceId> {
+        let id = WorkspaceId(self.next_id);
+        let size = self.areas.main_term_size();
+        let (workspace, warning) = Workspace::open(id, cwd, size, launch, command_override)?;
+        self.next_id += 1;
+        if !self.workspaces.is_empty() {
+            self.leave_shown();
+        }
+        self.workspaces.push(workspace);
+        self.shown = self.workspaces.len() - 1;
+        if let Some(warning) = warning {
+            self.notices.show(warning, Instant::now());
+        }
+        Ok(id)
     }
 
-    pub fn term(&self) -> &Term {
-        &self.term
+    /// Show the workspace at `index`; nothing happens if there is none or it is shown already.
+    fn show(&mut self, index: usize) {
+        if index == self.shown || index >= self.workspaces.len() {
+            return;
+        }
+        self.leave_shown();
+        self.shown = index;
+        self.shown_mut().on_shown();
     }
 
-    pub fn column(&self) -> &Column {
-        &self.column
+    /// The workspace shown is about to go into the background, or away.
+    fn leave_shown(&mut self) {
+        // It wrote these while it was shown.
+        self.forward_clipboard();
+        self.ignore_drag |= self.shown_mut().on_hidden();
+    }
+
+    /// Close a workspace, killing its orchestrator in the background, and return whether it did.
+    /// If it was shown, the one after it is shown, else the one before. The last workspace stays:
+    /// what `wi` shows without one is not settled yet.
+    #[allow(dead_code)] // Only the tests close one until closing a pane has a key.
+    pub fn close_workspace(&mut self, id: WorkspaceId) -> bool {
+        let Some(index) = self.workspaces.iter().position(|w| w.id() == id) else {
+            return false;
+        };
+        if self.workspaces.len() == 1 {
+            return false;
+        }
+        let was_shown = index == self.shown;
+        if was_shown {
+            self.leave_shown();
+        }
+        self.closing.extend(self.workspaces.remove(index).close());
+        if index < self.shown || self.shown == self.workspaces.len() {
+            self.shown -= 1;
+        }
+        if was_shown {
+            self.shown_mut().on_shown();
+        }
+        true
+    }
+
+    /// The workspace on the screen, which keys and the mouse go to.
+    pub fn shown(&self) -> &Workspace {
+        &self.workspaces[self.shown]
+    }
+
+    fn shown_mut(&mut self) -> &mut Workspace {
+        &mut self.workspaces[self.shown]
     }
 
     pub fn mode(&self) -> Mode {
@@ -187,20 +222,35 @@ impl App {
         self.quit
     }
 
-    /// Per-loop housekeeping: notice the orchestrator exiting, poll the subagent transcripts when
-    /// due.
+    /// Per-loop housekeeping, for every workspace: notice orchestrators exiting, follow their
+    /// sessions and subagents, and take their clipboard writes.
     pub fn tick(&mut self) {
-        let now = Instant::now();
-        self.term.poll_exit();
-        self.poll_column(now);
+        self.tick_at(Instant::now());
+    }
+
+    fn tick_at(&mut self, now: Instant) {
+        for (i, workspace) in self.workspaces.iter_mut().enumerate() {
+            let shown = i == self.shown;
+            workspace.tick(shown, now);
+            if !shown {
+                // Dropped: the user would find their clipboard replaced by something they can't
+                // see (SPEC §4.4).
+                workspace.term().take_clipboard();
+            }
+        }
+        self.forward_clipboard();
+        self.closing.retain(|reaper| !reaper.is_finished());
         if let Some(thread) = panics::take_new() {
             self.notices.show(
                 format!("Internal error in {thread}: a pane may be stuck, details on quit"),
                 now,
             );
         }
-        // Forward the pane's clipboard writes (clanker-wrangler §3.3).
-        for (selector, data) in self.term.take_clipboard() {
+    }
+
+    /// Forward the shown pane's clipboard writes to the real terminal (clanker-wrangler §3.3).
+    fn forward_clipboard(&mut self) {
+        for (selector, data) in self.shown().term().take_clipboard() {
             if let Some(seq) = clipboard::forward(&selector, &data) {
                 self.to_terminal.extend(seq);
             }
@@ -210,17 +260,6 @@ impl App {
     /// Bytes to write to the real terminal, outside the drawn frame.
     pub fn take_terminal_output(&mut self) -> Vec<u8> {
         std::mem::take(&mut self.to_terminal)
-    }
-
-    /// The selection to highlight: the content area it lies in and the cells.
-    pub fn selection(&self) -> Option<(Rect, Selection)> {
-        self.mouse.selection()
-    }
-
-    /// The screen to show instead of the orchestrator's live one, while a selection is dragged
-    /// in it (SPEC §4.4 "Selection").
-    pub fn frozen_screen(&self) -> Option<&vt100::Screen> {
-        self.frozen.as_ref().map(vt100::Parser::screen)
     }
 
     /// The status-line notice to show at `now`.
@@ -246,11 +285,7 @@ impl App {
                 now,
             );
         }
-        if support != self.bare_modifiers {
-            self.bare_modifiers = support;
-            // The key hints depend on it.
-            self.view_seq += 1;
-        }
+        self.bare_modifiers = support;
     }
 
     fn toggle_mode(&mut self) {
@@ -260,104 +295,34 @@ impl App {
         };
     }
 
-    /// Whether the selection is flashing after a copy, at `now`.
-    pub fn flashing(&self, now: Instant) -> bool {
-        self.flash_until.is_some_and(|t| now < t)
-    }
-
-    fn poll_column(&mut self, now: Instant) {
-        // New lines would move the text under a drag; they are picked up after the release.
-        if matches!(self.mouse.selecting(), Some(mouse::Target::Subagent(_))) {
-            return;
-        }
-        let fast = self.column.any_running() || self.term.status() == Status::Working;
-        let since = self.last_poll.map(|t| now.saturating_duration_since(t));
-        if !poll_due(since, fast) {
-            return;
-        }
-        self.last_poll = Some(now);
-        if let Some(report) = self.session_file.as_mut().and_then(SessionFile::poll) {
-            self.follow_session(&report);
-        }
-        self.locate_session();
-        if let Some(watcher) = &mut self.watcher
-            && self.column.sync(watcher, SystemTime::now())
-        {
-            self.column_seq += 1;
-        }
-    }
-
-    /// Claude reported its session: after `/clear` or `/resume` a different one, whose subagents
-    /// replace the column (SPEC §7.3).
-    fn follow_session(&mut self, report: &Report) {
-        let changed = report.session_id != self.launch.session_id;
-        if !changed && self.located {
-            return;
-        }
-        if changed {
-            self.launch.session_id = report.session_id;
-            self.column = Column::new(self.column.config().clone());
-            self.column_seq += 1;
-            self.mouse.clear_subagent_selection();
-            self.watcher = None;
-            self.located = false;
-        }
-        if let Some(dir) = report.subagents_dir() {
-            self.watcher = Some(SessionWatcher::new(dir));
-            self.located = true;
-        }
-    }
-
-    /// Settles which folder to watch: the expected one once it exists, else the session's folder
-    /// found by scanning the projects root (for slugs we couldn't predict). Retried on each poll
-    /// until one of them works.
-    fn locate_session(&mut self) {
-        if self.located {
-            return;
-        }
-        if self.watcher.as_ref().is_some_and(|w| w.dir().is_dir()) {
-            self.located = true;
-        } else if let Some(dir) = session::find_session_dir(&self.launch.session_id.to_string()) {
-            self.watcher = Some(SessionWatcher::new(dir.join("subagents")));
-            self.located = true;
-        }
-    }
-
     pub fn frame_key(&self) -> FrameKey {
         self.frame_key_at(Instant::now())
     }
 
     /// The frame key for a frame drawn at `now`.
     pub fn frame_key_at(&self, now: Instant) -> FrameKey {
+        let workspace = self.shown();
+        let term = workspace.term();
         FrameKey {
-            output_seq: self.term.output_seq(),
-            status: self.term.status(),
-            exit_code: self.term.exit_code(),
+            workspace: workspace.id(),
+            output_seq: term.output_seq(),
+            status: term.status(),
+            exit_code: term.exit_code(),
+            column_seq: workspace.column_seq(),
+            clocks: workspace.running_seconds(),
+            view_seq: workspace.view_seq(),
+            flash: workspace.flashing(now),
             mode: self.mode,
-            column_seq: self.column_seq,
-            clocks: self.running_seconds(),
-            view_seq: self.view_seq,
+            double_tap: self.double_tap_enabled(),
             notice: self.notices.key(now),
-            flash: self.flashing(now),
         }
     }
 
-    fn running_seconds(&self) -> u64 {
-        let now = SystemTime::now();
-        self.column
-            .agents()
-            .iter()
-            .filter(|a| a.status() == AgentStatus::Running)
-            .map(|a| a.elapsed(now).as_secs())
-            .sum()
-    }
-
-    /// Fit the orchestrator's PTY to its pane, and remember where the frame drawn at `now` puts
+    /// Fit the shown workspace to `areas`, and remember where the frame drawn at `now` puts
     /// everything, for the mouse.
     pub fn layout_frame(&mut self, areas: &ui::Areas, now: SystemTime) {
-        self.term.resize(areas.main_term_size());
-        self.areas = Some(*areas);
-        self.regions = subagent_view::regions(&self.column, areas.subagents, now);
+        self.areas = *areas;
+        self.shown_mut().layout_frame(areas, now);
     }
 
     pub fn handle_event(&mut self, event: Event) {
@@ -383,9 +348,9 @@ impl App {
                 }
             }
             Event::Paste(text) if self.mode == Mode::Insert => {
-                self.typed_into_pane();
-                let bracketed = self.term.parser().screen().bracketed_paste();
-                self.term.write(keys::encode_paste(&text, bracketed));
+                let bracketed = self.shown().term().parser().screen().bracketed_paste();
+                self.shown_mut()
+                    .type_into_pane(keys::encode_paste(&text, bracketed));
             }
             // COMMAND-mode keys drive the UI, so a paste goes nowhere; say so (SPEC §4.4).
             Event::Paste(_) => self.notices.show("Paste ignored in COMMAND mode", now),
@@ -394,13 +359,23 @@ impl App {
         }
     }
 
-    /// Input for the pane: back to the live screen, and the selection goes.
-    fn typed_into_pane(&mut self) {
-        let scrolled = self.term.scroll_to_live();
-        let selected = self.mouse.clear_selection();
-        self.frozen = None;
-        if scrolled || selected {
-            self.view_seq += 1;
+    fn handle_mouse(&mut self, ev: MouseEvent, now: Instant) {
+        match ev.kind {
+            MouseEventKind::Drag(_) | MouseEventKind::Up(_) if self.ignore_drag => return,
+            MouseEventKind::Down(_) | MouseEventKind::Moved => self.ignore_drag = false,
+            _ => {}
+        }
+        let areas = self.areas;
+        for effect in self.shown_mut().handle_mouse(&ev, &areas, now) {
+            match effect {
+                Effect::Insert => self.mode = Mode::Insert,
+                Effect::Copy(text) => {
+                    self.to_terminal.extend(clipboard::osc52(&text));
+                    if let Some(message) = notice::copied(&text) {
+                        self.notices.show(message, now);
+                    }
+                }
+            }
         }
     }
 
@@ -410,55 +385,44 @@ impl App {
                 if keys::is_command_key(&key) {
                     self.mode = Mode::Command;
                 } else {
-                    let app_cursor = self.term.parser().screen().application_cursor();
+                    let app_cursor = self.shown().term().parser().screen().application_cursor();
                     let bytes = keys::encode_key(&key, app_cursor);
                     // Only a key that reaches the pane ends scrollback and the selection (SPEC
                     // §4.4): a bare Shift / Ctrl / Alt encodes to nothing.
                     if !bytes.is_empty() {
-                        self.typed_into_pane();
-                        self.term.write(bytes);
+                        self.shown_mut().type_into_pane(bytes);
                     }
                 }
             }
             Mode::Command => {
                 if keys::is_command_key(&key) {
                     // Pressed twice: send it through.
-                    self.term.write(vec![0x01]);
+                    self.shown().term().write(vec![0x01]);
                     self.mode = Mode::Insert;
                     return;
                 }
                 match key.code {
                     KeyCode::Char('q') => self.quit = true,
                     KeyCode::Char('i') | KeyCode::Esc => self.mode = Mode::Insert,
-                    KeyCode::Char('s') => {
-                        self.column.focus_next();
-                        self.column_seq += 1;
-                    }
-                    KeyCode::Char('S') => {
-                        self.column.focus_prev();
-                        self.column_seq += 1;
-                    }
+                    KeyCode::Char('s') => self.shown_mut().change_column(|c| c.focus_next()),
+                    KeyCode::Char('S') => self.shown_mut().change_column(|c| c.focus_prev()),
                     KeyCode::Char('f') => {
-                        self.column.toggle_focused_mode();
-                        self.column_seq += 1;
+                        self.shown_mut().change_column(|c| c.toggle_focused_mode());
                     }
+                    KeyCode::Char(n @ '1'..='9') => self.show(n as usize - '1' as usize),
                     _ => {}
                 }
             }
         }
     }
 
-    /// Kill the orchestrator; the returned handle finishes once it is gone.
-    pub fn close(self) -> Option<JoinHandle<()>> {
-        self.term.close()
+    /// Kill every orchestrator, all at once. The returned handles, including those of workspaces
+    /// closed just before, finish once their process is gone.
+    pub fn close(self) -> Vec<JoinHandle<()>> {
+        let mut closing = self.closing;
+        closing.extend(self.workspaces.into_iter().filter_map(Workspace::close));
+        closing
     }
-}
-
-/// The session file for a new pane, with this program as the hook.
-fn create_session_file() -> Result<SessionFile> {
-    let dir = session_hook::sessions_dir().context("no data folder")?;
-    let exe = std::env::current_exe().context("finding wi itself")?;
-    SessionFile::create(&dir, Uuid::new_v4(), &exe)
 }
 
 /// Whether to draw this pass (clanker-wrangler §3.3): on a changed frame key, after a resize, or
@@ -548,6 +512,7 @@ mod tests {
 
     fn key(seq: u64, status: Status) -> FrameKey {
         FrameKey {
+            workspace: WorkspaceId(0),
             output_seq: seq,
             status,
             exit_code: None,
@@ -557,6 +522,7 @@ mod tests {
             view_seq: 0,
             notice: None,
             flash: false,
+            double_tap: true,
         }
     }
 
@@ -573,12 +539,12 @@ mod tests {
         let mut app = App::new(&cwd, screen, Launch::new_session(), Some(&program)).unwrap();
         app.layout_frame(&ui::layout(screen), SystemTime::now());
         {
-            let mut parser = app.term.parser();
+            let mut parser = app.shown().term().parser();
             for i in 0..100 {
                 parser.process(format!("line {i}\r\n").as_bytes());
             }
         }
-        app.term.scroll(10);
+        app.shown().term().scroll(10);
         let mouse = |kind, column, row| {
             Event::Mouse(MouseEvent {
                 kind,
@@ -589,8 +555,8 @@ mod tests {
         };
         app.handle_event(mouse(MouseEventKind::Down(MouseButton::Left), 3, 3));
         app.handle_event(mouse(MouseEventKind::Drag(MouseButton::Left), 9, 4));
-        assert!(app.selection().is_some());
-        assert!(app.term.parser().screen().scrollback() > 0);
+        assert!(app.shown().selection().is_some());
+        assert!(app.shown().term().parser().screen().scrollback() > 0);
 
         for m in [
             ModifierKeyCode::LeftShift,
@@ -602,11 +568,11 @@ mod tests {
             app.handle_event(Event::Key(key));
         }
         assert!(
-            app.selection().is_some(),
+            app.shown().selection().is_some(),
             "a bare modifier kept the selection"
         );
         assert!(
-            app.term.parser().screen().scrollback() > 0,
+            app.shown().term().parser().screen().scrollback() > 0,
             "a bare modifier kept the view scrolled"
         );
 
@@ -614,11 +580,9 @@ mod tests {
             KeyCode::Char('x'),
             KeyModifiers::NONE,
         )));
-        assert!(app.selection().is_none());
-        assert_eq!(app.term.parser().screen().scrollback(), 0);
-        if let Some(h) = app.close() {
-            h.join().unwrap();
-        }
+        assert!(app.shown().selection().is_none());
+        assert_eq!(app.shown().term().parser().screen().scrollback(), 0);
+        finish(app);
     }
 
     fn test_app() -> App {
@@ -630,51 +594,8 @@ mod tests {
         app
     }
 
-    /// After `/clear` the column shows the new session's subagents, not the old one's, and the
-    /// status line its id (SPEC §7.3).
-    #[test]
-    fn a_reported_session_change_replaces_the_column() {
-        let root = std::env::temp_dir().join(format!("wi-test-follow-{}", Uuid::new_v4()));
-        let mut app = test_app();
-        let report = |agent: &str| {
-            let session_id = Uuid::new_v4();
-            let dir = root.join(session_id.to_string()).join("subagents");
-            std::fs::create_dir_all(&dir).unwrap();
-            std::fs::write(dir.join(format!("agent-{agent}.jsonl")), "").unwrap();
-            let meta = r#"{"agentType":"scout","description":"d"}"#;
-            std::fs::write(dir.join(format!("agent-{agent}.meta.json")), meta).unwrap();
-            Report {
-                session_id,
-                transcript: Some(root.join(format!("{session_id}.jsonl"))),
-            }
-        };
-        let ids = |app: &App| -> Vec<String> {
-            let agents = app.column.agents().iter();
-            agents.map(|a| a.id.clone()).collect()
-        };
-        let t0 = Instant::now();
-        let first = report("one");
-        app.follow_session(&first);
-        app.poll_column(t0);
-        assert_eq!(ids(&app), ["one"]);
-
-        // The same session again (a compaction) changes nothing.
-        let seq = app.column_seq;
-        app.follow_session(&first);
-        assert_eq!((app.column_seq, ids(&app).len()), (seq, 1));
-
-        let second = report("two");
-        app.follow_session(&second);
-        assert_eq!(app.launch().session_id, second.session_id);
-        assert!(ids(&app).is_empty() && app.column_seq > seq, "redraws");
-        app.poll_column(t0 + POLL_SLOW);
-        assert_eq!(ids(&app), ["two"]);
-        finish(app);
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
     fn finish(app: App) {
-        if let Some(h) = app.close() {
+        for h in app.close() {
             h.join().unwrap();
         }
     }
@@ -696,7 +617,7 @@ mod tests {
         );
         // An echoing program would show anything written to it.
         std::thread::sleep(Duration::from_millis(300));
-        let screen = app.term.parser().screen().contents();
+        let screen = app.shown().term().parser().screen().contents();
         assert!(!screen.contains("pasted-marker"), "nothing was written");
         finish(app);
     }
@@ -706,7 +627,7 @@ mod tests {
     fn copying_a_selection_shows_a_notice_and_flashes() {
         use ratatui::crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
         let mut app = test_app();
-        app.term.parser().process(b"abcdefghij\r\n");
+        app.shown().term().parser().process(b"abcdefghij\r\n");
         let t0 = Instant::now();
         let mouse = |kind, column| {
             Event::Mouse(MouseEvent {
@@ -723,7 +644,7 @@ mod tests {
         app.handle_event_at(mouse(MouseEventKind::Up(MouseButton::Left), 4), t0);
         assert_eq!(app.notice(t0), Some("Copied 4 characters"));
         assert!(!app.take_terminal_output().is_empty(), "OSC 52 written");
-        assert!(app.flashing(t0));
+        assert!(app.shown().flashing(t0));
         let shown = app.frame_key_at(t0);
         assert!(shown.flash && shown.notice.is_some());
         assert_ne!(shown, before);
@@ -743,7 +664,10 @@ mod tests {
     fn output_during_a_drag_does_not_change_what_is_copied() {
         use ratatui::crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
         let mut app = test_app();
-        app.term.parser().process(b"\x1b[2J\x1b[Habcdefghij\r\n");
+        app.shown()
+            .term()
+            .parser()
+            .process(b"\x1b[2J\x1b[Habcdefghij\r\n");
         let t0 = Instant::now();
         let mouse = |kind, column| {
             Event::Mouse(MouseEvent {
@@ -754,13 +678,16 @@ mod tests {
             })
         };
         app.handle_event_at(mouse(MouseEventKind::Down(MouseButton::Left), 1), t0);
-        app.term.parser().process(b"\x1b[2J\x1b[HXXXXXXXXXX\r\n");
+        app.shown()
+            .term()
+            .parser()
+            .process(b"\x1b[2J\x1b[HXXXXXXXXXX\r\n");
         app.handle_event_at(mouse(MouseEventKind::Drag(MouseButton::Left), 4), t0);
-        let frozen = app.frozen_screen().expect("frozen while dragging");
+        let frozen = app.shown().frozen_screen().expect("frozen while dragging");
         assert!(frozen.contents().contains("abcdefghij"));
         app.handle_event_at(mouse(MouseEventKind::Up(MouseButton::Left), 4), t0);
         assert_eq!(app.take_terminal_output(), clipboard::osc52("abcd"));
-        assert!(app.frozen_screen().is_none(), "live again");
+        assert!(app.shown().frozen_screen().is_none(), "live again");
         finish(app);
     }
 
@@ -793,23 +720,23 @@ mod tests {
         let mut app = test_app();
         app.set_bare_modifiers(BareModifiers::Reported, Instant::now());
         {
-            let mut parser = app.term.parser();
+            let mut parser = app.shown().term().parser();
             for i in 0..100 {
                 parser.process(format!("line {i}\r\n").as_bytes());
             }
         }
-        app.term.scroll(10);
+        app.shown().term().scroll(10);
         let t0 = Instant::now();
         double_tap(&mut app, t0);
         assert_eq!(app.mode, Mode::Command);
         assert!(
-            app.term.parser().screen().scrollback() > 0,
+            app.shown().term().parser().screen().scrollback() > 0,
             "still scrolled"
         );
         double_tap(&mut app, t0 + Duration::from_secs(1));
         assert_eq!(app.mode, Mode::Insert, "toggles back");
         assert!(
-            app.term.parser().screen().scrollback() > 0,
+            app.shown().term().parser().screen().scrollback() > 0,
             "still scrolled"
         );
         assert_eq!(app.notice(t0), None);
@@ -876,7 +803,7 @@ mod tests {
             );
         }
         assert_eq!(app.notice(t0), None);
-        assert!(!app.flashing(t0));
+        assert!(!app.shown().flashing(t0));
         finish(app);
     }
     #[test]
@@ -929,5 +856,399 @@ mod tests {
         let mut cmd = k.clone();
         cmd.mode = Mode::Command;
         assert!(needs_draw(&cmd, Some(&k), short, false));
+    }
+
+    // --- Several workspaces --------------------------------------------------------------------
+
+    use crate::platform::shell;
+    use crate::term::Term;
+    use ratatui::crossterm::event::{KeyModifiers, MouseButton};
+
+    const LEFT: MouseButton = MouseButton::Left;
+
+    /// An app with two workspaces, the second shown.
+    fn two_workspaces() -> (App, WorkspaceId, WorkspaceId) {
+        let mut app = test_app();
+        let first = app.shown().id();
+        let second = open(&mut app);
+        assert_eq!(app.shown().id(), second, "a new one is shown");
+        app.layout_frame(&ui::layout(Rect::new(0, 0, 120, 40)), SystemTime::now());
+        (app, first, second)
+    }
+
+    fn open(app: &mut App) -> WorkspaceId {
+        let cwd = std::env::current_dir().unwrap();
+        let program = shell::echoing_program().join(" ");
+        app.open(&cwd, Launch::new_session(), Some(&program))
+            .unwrap()
+    }
+
+    fn press(app: &mut App, c: char, modifiers: KeyModifiers) {
+        app.handle_event(Event::Key(KeyEvent::new(KeyCode::Char(c), modifiers)));
+    }
+
+    /// Press the number `n` in COMMAND mode, as the user does to switch.
+    fn switch(app: &mut App, n: char) {
+        if app.mode == Mode::Insert {
+            press(app, 'a', KeyModifiers::CONTROL);
+        }
+        press(app, n, KeyModifiers::NONE);
+    }
+
+    fn mouse_event(kind: MouseEventKind, column: u16, row: u16) -> Event {
+        Event::Mouse(MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        })
+    }
+
+    fn wait_until(app: &mut App, what: &str, mut done: impl FnMut(&mut App) -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !done(app) {
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn shows(term: &Term, text: &str) -> bool {
+        term.parser().screen().contents().contains(text)
+    }
+
+    fn feed_lines(term: &Term) {
+        let mut parser = term.parser();
+        for i in 0..100 {
+            parser.process(format!("line {i}\r\n").as_bytes());
+        }
+    }
+
+    fn scrollback(app: &App) -> usize {
+        app.shown().term().parser().screen().scrollback()
+    }
+
+    #[test]
+    fn a_background_workspace_keeps_reading_output_and_notices_its_exit() {
+        let (mut app, _, second) = two_workspaces();
+        app.workspaces[0].term().write(b"ping-123\r".to_vec());
+        wait_until(&mut app, "output in the background", |app| {
+            shows(app.workspaces[0].term(), "ping-123")
+        });
+        let end = shell::end_echoing_program();
+        app.workspaces[0].term().write(end);
+        wait_until(&mut app, "its exit", |app| {
+            app.tick();
+            app.workspaces[0].term().exit_code().is_some()
+        });
+        assert_eq!(app.shown().id(), second);
+        assert_ne!(app.shown().term().status(), Status::Exited);
+
+        // The pane stays, and says so when shown.
+        switch(&mut app, '1');
+        assert_eq!(app.frame_key().status, Status::Exited);
+        assert!(shows(app.shown().term(), "ping-123"));
+        finish(app);
+    }
+
+    /// In the background `/clear` is followed and the new session's subagents are found, in that
+    /// workspace only (SPEC §5.1, §7.3).
+    #[test]
+    fn a_background_workspace_follows_its_own_session_and_subagents() {
+        use crate::session_hook::{SessionFile, record};
+        use uuid::Uuid;
+
+        let root = std::env::temp_dir().join(format!("wi-test-bg-{}", Uuid::new_v4()));
+        let (mut app, _, _) = two_workspaces();
+        let pane = Uuid::new_v4();
+        let file = SessionFile::create(&root, pane, Path::new("wi")).unwrap();
+        app.workspaces[0].set_session_file(file);
+        let t0 = Instant::now();
+        app.tick_at(t0);
+        let shown_session = app.shown().launch().session_id;
+
+        let session = Uuid::new_v4();
+        let dir = root.join(session.to_string()).join("subagents");
+        std::fs::create_dir_all(&dir).unwrap();
+        let line = "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"go\"}}\n";
+        std::fs::write(dir.join("agent-one.jsonl"), line).unwrap();
+        let report = serde_json::json!({
+            "session_id": session.to_string(),
+            "transcript_path": root.join(format!("{session}.jsonl")),
+        });
+        record(
+            report.to_string().as_bytes(),
+            &root.join(format!("{pane}.json")),
+        )
+        .unwrap();
+
+        app.tick_at(t0 + POLL_SLOW);
+        assert_eq!(app.workspaces[0].launch().session_id, session);
+        let ids: Vec<_> = app.workspaces[0].column().agents().iter().collect();
+        assert_eq!(ids.len(), 1);
+        assert_eq!(ids[0].id, "one");
+        assert_eq!(app.shown().launch().session_id, shown_session);
+        assert!(app.shown().column().agents().is_empty());
+        finish(app);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn numbers_switch_and_each_workspace_keeps_its_own_view() {
+        let (mut app, first, second) = two_workspaces();
+        for workspace in &mut app.workspaces {
+            feed_lines(workspace.term());
+            let line = r#"{"type":"user","message":{"role":"user","content":"go"}}"#;
+            workspace.change_column(|c| {
+                for id in ["a", "b"] {
+                    c.apply(
+                        vec![crate::transcript::Update::Records {
+                            agent_id: id.into(),
+                            records: crate::transcript::parse_line(line),
+                        }],
+                        SystemTime::now(),
+                    );
+                }
+            });
+        }
+        // In the first: scrolled back, a finished selection and a focused subagent.
+        switch(&mut app, '1');
+        assert_eq!(app.shown().id(), first);
+        assert_eq!(app.mode, Mode::Command, "as the other COMMAND keys");
+        app.handle_event(mouse_event(MouseEventKind::ScrollUp, 3, 3));
+        for (kind, column) in [
+            (MouseEventKind::Down(LEFT), 1),
+            (MouseEventKind::Drag(LEFT), 4),
+            (MouseEventKind::Up(LEFT), 4),
+        ] {
+            app.handle_event(mouse_event(kind, column, 3));
+        }
+        assert_eq!(app.mode, Mode::Insert, "the click did that");
+        press(&mut app, 'a', KeyModifiers::CONTROL);
+        press(&mut app, 's', KeyModifiers::NONE);
+        press(&mut app, 'f', KeyModifiers::NONE);
+        let focus = app.shown().column().focused().map(str::to_owned);
+        assert!(focus.is_some());
+        let selection = app.shown().selection();
+        assert!(selection.is_some());
+        let scrolled = scrollback(&app);
+        assert!(scrolled > 0);
+
+        // None of it shows in the second, and typing there leaves the first alone.
+        switch(&mut app, '2');
+        assert_eq!(app.shown().id(), second);
+        assert_eq!(scrollback(&app), 0);
+        assert_eq!(app.shown().selection(), None);
+        assert!(!app.shown().flashing(Instant::now()));
+        assert_eq!(app.shown().column().focused(), None);
+        press(&mut app, 'i', KeyModifiers::NONE);
+        press(&mut app, 'x', KeyModifiers::NONE);
+        app.workspaces[0].term().parser().process(b"more\r\n");
+
+        // Numbers are input in INSERT, and one without a workspace does nothing.
+        press(&mut app, '1', KeyModifiers::NONE);
+        assert_eq!(app.shown().id(), second);
+        for n in ['3', '9', '0'] {
+            switch(&mut app, n);
+            assert_eq!((app.shown().id(), app.mode), (second, Mode::Command));
+        }
+
+        switch(&mut app, '1');
+        assert!(scrollback(&app) >= scrolled, "still scrolled back");
+        assert_eq!(app.shown().selection(), selection);
+        let column = app.shown().column();
+        assert_eq!(column.focused(), focus.as_deref());
+        let agent = column.get(focus.as_deref().unwrap()).unwrap();
+        assert_eq!(agent.mode, crate::subagent::PaneMode::MessagesOnly);
+        finish(app);
+    }
+
+    #[test]
+    fn background_output_does_not_redraw_but_a_switch_does() {
+        let (mut app, _, _) = two_workspaces();
+        // The shown program's own start-up output, or its status settling, may come in between:
+        // then try again.
+        wait_until(
+            &mut app,
+            "a pass with output only in the background",
+            |app| {
+                let now = Instant::now();
+                let own = |app: &App| {
+                    let term = app.shown().term();
+                    (term.output_seq(), term.status())
+                };
+                let before = (own(app), app.frame_key_at(now));
+                let seq = app.workspaces[0].term().output_seq();
+                app.workspaces[0].term().write(b"x\r".to_vec());
+                wait_until(app, "background output", |app| {
+                    app.workspaces[0].term().output_seq() > seq
+                });
+                app.workspaces[0].change_column(|_| {});
+                app.tick();
+                let after = app.frame_key_at(now);
+                if own(app) != before.0 || (after.output_seq, after.status) != before.0 {
+                    return false;
+                }
+                assert_eq!(after, before.1);
+                true
+            },
+        );
+
+        let before = app.frame_key();
+        app.show(0);
+        let after = app.frame_key();
+        assert_ne!(before.workspace, after.workspace);
+        assert!(needs_draw(&after, Some(&before), Duration::ZERO, false));
+        finish(app);
+    }
+
+    /// A PTY in the background keeps its size until it is shown, and then has the right one before
+    /// the first frame is drawn (SPEC §4.2).
+    #[test]
+    fn a_workspace_resized_in_the_background_fits_when_shown() {
+        let (mut app, _, _) = two_workspaces();
+        let size = |w: &Workspace| w.term().parser().screen().size();
+        let old = size(&app.workspaces[0]);
+        assert_eq!(size(&app.workspaces[1]), old);
+        let areas = ui::layout(Rect::new(0, 0, 90, 25));
+        let new = areas.main_term_size();
+        app.layout_frame(&areas, SystemTime::now());
+        assert_eq!(size(&app.workspaces[1]), (new.rows, new.cols));
+        assert_eq!(size(&app.workspaces[0]), old);
+
+        switch(&mut app, '1');
+        app.layout_frame(&areas, SystemTime::now());
+        assert_eq!(size(&app.workspaces[0]), (new.rows, new.cols));
+
+        // One opened now starts at the size of the window as it is.
+        open(&mut app);
+        assert_eq!(size(app.shown()), (new.rows, new.cols));
+        finish(app);
+    }
+
+    #[test]
+    fn closing_a_workspace_leaves_the_others_running() {
+        let (mut app, first, second) = two_workspaces();
+        let third = open(&mut app);
+        assert!(app.close_workspace(first), "one in the background");
+        assert_eq!(app.shown().id(), third, "still the one shown");
+        assert!(!app.close_workspace(first), "gone already");
+        assert!(app.close_workspace(third), "the last in the list, shown");
+        assert_eq!(app.shown().id(), second);
+
+        app.shown().term().write(b"ping-456\r".to_vec());
+        wait_until(&mut app, "output and the reapers", |app| {
+            app.tick();
+            shows(app.shown().term(), "ping-456") && app.closing.is_empty()
+        });
+        assert_ne!(app.shown().term().status(), Status::Exited);
+        assert!(!app.close_workspace(second), "the only one stays");
+
+        // The number belongs to the position, the id to the workspace.
+        let fourth = open(&mut app);
+        assert!(![first, second, third].contains(&fourth));
+        switch(&mut app, '1');
+        assert!(app.close_workspace(second), "shown, with one after it");
+        assert_eq!(app.shown().id(), fourth);
+        finish(app);
+    }
+
+    #[test]
+    fn quitting_closes_every_workspace() {
+        let (mut app, first, _) = two_workspaces();
+        open(&mut app);
+        app.close_workspace(first);
+        // The reaper of the closed one is waited for too.
+        assert_eq!(
+            app.close().into_iter().map(|h| h.join().unwrap()).count(),
+            3
+        );
+    }
+
+    #[test]
+    fn switching_ends_a_drag_and_ignores_the_rest_of_it() {
+        let (mut app, _, _) = two_workspaces();
+        for workspace in &app.workspaces {
+            workspace
+                .term()
+                .parser()
+                .process(b"\x1b[2J\x1b[Habcdefghij\r\n");
+        }
+        app.handle_event(mouse_event(MouseEventKind::Down(LEFT), 1, 1));
+        app.handle_event(mouse_event(MouseEventKind::Drag(LEFT), 4, 1));
+        assert!(app.shown().frozen_screen().is_some());
+        switch(&mut app, '1');
+        assert_eq!(app.shown().selection(), None);
+        // The button is still down, and is let go here.
+        app.handle_event(mouse_event(MouseEventKind::Drag(LEFT), 6, 1));
+        app.handle_event(mouse_event(MouseEventKind::Up(LEFT), 6, 1));
+        assert_eq!(app.shown().selection(), None);
+
+        switch(&mut app, '2');
+        assert_eq!(app.shown().selection(), None, "dropped, not kept");
+        assert!(app.shown().frozen_screen().is_none(), "live again");
+        assert!(app.take_terminal_output().is_empty(), "nothing was copied");
+        assert_eq!(app.notice(Instant::now()), None);
+
+        // The next drag works.
+        app.shown()
+            .term()
+            .parser()
+            .process(b"\x1b[2J\x1b[Habcdefghij\r\n");
+        app.handle_event(mouse_event(MouseEventKind::Down(LEFT), 1, 1));
+        app.handle_event(mouse_event(MouseEventKind::Drag(LEFT), 4, 1));
+        app.handle_event(mouse_event(MouseEventKind::Up(LEFT), 4, 1));
+        assert_eq!(app.take_terminal_output(), clipboard::osc52("abcd"));
+        finish(app);
+    }
+
+    #[test]
+    fn a_failed_open_changes_nothing() {
+        let mut app = test_app();
+        app.handle_event(mouse_event(MouseEventKind::Down(LEFT), 1, 1));
+        app.handle_event(mouse_event(MouseEventKind::Drag(LEFT), 4, 1));
+        let shown = app.shown().id();
+        let selection = app.shown().selection();
+        let cwd = std::env::current_dir().unwrap();
+        let program = shell::echoing_program().join(" ");
+        for (cwd, command) in [
+            (cwd.as_path(), "wi-test-no-such-program"),
+            // portable-pty alone would start it in the home folder.
+            (&cwd.join("no-such-folder"), &program),
+        ] {
+            let result = app.open(cwd, Launch::new_session(), Some(command));
+            assert!(result.is_err(), "{command}");
+            assert_eq!((app.workspaces.len(), app.shown().id()), (1, shown));
+            assert_eq!(app.shown().selection(), selection, "the drag goes on");
+            assert!(app.shown().frozen_screen().is_some());
+            assert_eq!(app.notice(Instant::now()), None);
+        }
+        finish(app);
+    }
+
+    /// Only the workspace shown may write to the clipboard; what another wrote doesn't turn up
+    /// later either (SPEC §4.4).
+    #[test]
+    fn only_the_shown_workspace_writes_to_the_clipboard() {
+        let (mut app, _, _) = two_workspaces();
+        let copy = |app: &App, i: usize| {
+            let mut parser = app.workspaces[i].term().parser();
+            parser.process(b"\x1b]52;c;aGk=\x07");
+        };
+        copy(&app, 0);
+        app.tick();
+        copy(&app, 0); // Not taken by a tick before the switch.
+        switch(&mut app, '1');
+        app.tick();
+        assert!(app.take_terminal_output().is_empty());
+
+        copy(&app, 0);
+        app.tick();
+        assert_eq!(app.take_terminal_output(), clipboard::osc52("hi"));
+        // Written while shown, just before the switch.
+        copy(&app, 0);
+        switch(&mut app, '2');
+        app.tick();
+        assert_eq!(app.take_terminal_output(), clipboard::osc52("hi"));
+        finish(app);
     }
 }

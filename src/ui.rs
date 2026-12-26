@@ -1,5 +1,6 @@
-//! Drawing everything: the task layout (SPEC §4.2) with the orchestrator in the main area and the
-//! subagent column on the right, and the bottom status line.
+//! Drawing everything: the task layout (SPEC §4.2) of the
+//! workspace shown, with its orchestrator in the main area and its subagent column on the right, and
+//! the bottom status line.
 
 use std::time::{Instant, SystemTime};
 
@@ -61,11 +62,11 @@ fn pane_block() -> Block<'static> {
 
 pub fn draw(frame: &mut Frame, app: &App, areas: &Areas, now: SystemTime) {
     draw_orchestrator(frame, app, areas.main);
-    subagent_view::draw(frame, app.column(), areas.subagents, now);
+    subagent_view::draw(frame, app.shown().column(), areas.subagents, now);
     let at = Instant::now();
     draw_status_line(frame, app, areas.status, at);
-    if let Some((area, selection)) = app.selection() {
-        if app.flashing(at) {
+    if let Some((area, selection)) = app.shown().selection() {
+        if app.shown().flashing(at) {
             flash(frame.buffer_mut(), area, &selection);
         } else {
             highlight(frame.buffer_mut(), area, &selection);
@@ -109,7 +110,7 @@ pub fn flash(buf: &mut Buffer, area: Rect, selection: &Selection) {
 }
 
 fn status_span(app: &App) -> Span<'static> {
-    let term = app.term();
+    let term = app.shown().term();
     match term.status() {
         Status::Working => "working".green(),
         Status::Idle => "idle".dark_gray(),
@@ -121,7 +122,7 @@ fn status_span(app: &App) -> Span<'static> {
 }
 
 fn draw_orchestrator(frame: &mut Frame, app: &App, area: Rect) {
-    let term = app.term();
+    let term = app.shown().term();
     let mut title = vec![Span::raw(" orchestrator ")];
     if let Some(t) = term.title() {
         title.push(Span::raw("· "));
@@ -146,7 +147,7 @@ fn draw_orchestrator(frame: &mut Frame, app: &App, area: Rect) {
     };
     let block = pane_block().title(Line::from(title)).border_style(border);
     // While a selection is dragged the pane holds still; only the title stays live.
-    let screen = app.frozen_screen().unwrap_or(parser.screen());
+    let screen = app.shown().frozen_screen().unwrap_or(parser.screen());
     let mut widget = PseudoTerminal::new(screen).block(block);
     if scrolled > 0 {
         // The cursor belongs to the live screen, not the scrollback being shown.
@@ -186,7 +187,7 @@ fn draw_status_line(frame: &mut Frame, app: &App, area: Rect, now: Instant) {
         ));
     }
     let left = Line::from(left);
-    let session = app.launch().session_id.to_string();
+    let session = app.shown().launch().session_id.to_string();
     let right = Line::from(format!("session {} ", &session[..8]))
         .dark_gray()
         .right_aligned();
