@@ -1,19 +1,15 @@
 //! What the mouse does (SPEC §4.4 "Mouse"). [`State::route`] decides, from where an event lands
-//! and what the orchestrator's program asked for, a list of [`Action`]s; [`App::handle_mouse`]
-//! carries them out. The decision is kept apart so it can be tested without a PTY.
+//! and what the orchestrator's program asked for, a list of [`Action`]s;
+//! [`Workspace::handle_mouse`](super::Workspace::handle_mouse) carries them out. The decision is
+//! kept apart so it can be tested without a PTY.
 
 use ratatui::crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::{Position, Rect};
 use vt100::MouseProtocolMode;
 
-use std::time::Instant;
-
-use super::{App, FLASH, Mode};
-use crate::clipboard;
 use crate::mouse::{self, Cell, WHEEL_LINES};
-use crate::notice;
-use crate::selection::{self, Selection};
-use crate::subagent_view::{self, Region};
+use crate::selection::Selection;
+use crate::subagent_view::Region;
 
 /// Which pane a selection is in.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -71,6 +67,17 @@ pub struct State {
     /// Buttons pressed on the program (bits by [`button_bit`]): while any is down, drags,
     /// presses and releases follow them there even outside the pane.
     forwarding: u8,
+    /// The cell last forwarded while a button was down on the program.
+    forwarded_at: Cell,
+}
+
+/// What [`State::interrupt`] cut short.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Interrupted {
+    /// A button was down, on a selection or on the program.
+    pub held: bool,
+    /// Releases the program is owed: the buttons pressed on it, at the cell it last heard of.
+    pub releases: Vec<(MouseButton, Cell)>,
 }
 
 fn button_bit(button: MouseButton) -> u8 {
@@ -105,6 +112,22 @@ impl State {
     pub fn clear_selection(&mut self) -> bool {
         self.selecting = false;
         self.drag.take().is_some()
+    }
+
+    /// End a drag in progress, because its pane is no longer shown. A selection being dragged is
+    /// dropped; a finished one stays.
+    pub fn interrupt(&mut self) -> Interrupted {
+        let held = self.selecting || self.forwarding != 0;
+        if self.selecting {
+            self.clear_selection();
+        }
+        let releases = [MouseButton::Left, MouseButton::Right, MouseButton::Middle]
+            .into_iter()
+            .filter(|&b| self.forwarding & button_bit(b) != 0)
+            .map(|b| (b, self.forwarded_at))
+            .collect();
+        self.forwarding = 0;
+        Interrupted { held, releases }
     }
 
     /// Decide what `ev` does. `main` is the orchestrator pane with its border, `main_inner` its
@@ -157,21 +180,22 @@ impl State {
         }
 
         if self.forwarding != 0 {
-            let clamped = || {
-                vec![Action::Forward(mouse::clamped(
-                    main_inner, ev.column, ev.row,
-                ))]
-            };
+            let cell = mouse::clamped(main_inner, ev.column, ev.row);
+            let forward = vec![Action::Forward(cell)];
             match ev.kind {
-                Drag(_) => return clamped(),
+                Drag(_) => {
+                    self.forwarded_at = cell;
+                    return forward;
+                }
                 // Another button joins the drag; forwarding lasts until the last is released.
                 Down(button) => {
                     self.forwarding |= button_bit(button);
-                    return clamped();
+                    self.forwarded_at = cell;
+                    return forward;
                 }
                 Up(button) => {
                     self.forwarding &= !button_bit(button);
-                    return clamped();
+                    return forward;
                 }
                 // The wheel is routed as usual, and the drag goes on.
                 ScrollUp | ScrollDown | ScrollLeft | ScrollRight => {}
@@ -197,6 +221,7 @@ impl State {
                 if let Some(cell) = cell {
                     if let Down(button) = ev.kind {
                         self.forwarding |= button_bit(button);
+                        self.forwarded_at = cell;
                     }
                     actions.push(Action::Forward(cell));
                 }
@@ -252,110 +277,6 @@ impl State {
             area,
             selection: Selection::at(cell),
         });
-    }
-}
-
-impl App {
-    pub(super) fn handle_mouse(&mut self, ev: MouseEvent, now: Instant) {
-        let Some(areas) = self.areas else { return };
-        let pane = {
-            let parser = self.term.parser();
-            let screen = parser.screen();
-            PaneMouse {
-                mode: screen.mouse_protocol_mode(),
-                alternate_screen: screen.alternate_screen(),
-            }
-        };
-        let actions = self
-            .mouse
-            .route(&ev, areas.main, areas.main_inner(), &self.regions, pane);
-        for action in actions {
-            self.apply(&ev, action, now);
-        }
-        // After the actions: a copy reads the screen its drag froze, and the press that ends
-        // one drag may start another.
-        if self.mouse.selecting() != Some(&Target::Main) {
-            self.frozen = None;
-        } else if self.frozen.is_none() || matches!(ev.kind, MouseEventKind::Down(_)) {
-            self.frozen = Some(selection::freeze(self.term.parser().screen()));
-        }
-    }
-
-    fn apply(&mut self, ev: &MouseEvent, action: Action, now: Instant) {
-        match action {
-            Action::Forward(cell) => {
-                let bytes = {
-                    let parser = self.term.parser();
-                    let screen = parser.screen();
-                    mouse::encode(
-                        ev,
-                        cell,
-                        screen.mouse_protocol_mode(),
-                        screen.mouse_protocol_encoding(),
-                    )
-                };
-                if let Some(bytes) = bytes {
-                    if self.term.scroll_to_live() {
-                        self.view_seq += 1;
-                    }
-                    self.term.write(bytes);
-                }
-            }
-            Action::ScrollMain(delta) => {
-                self.term.scroll(delta);
-                self.view_seq += 1;
-            }
-            Action::WheelArrows { up } => {
-                let app_cursor = self.term.parser().screen().application_cursor();
-                self.term.write(mouse::wheel_arrows(up, app_cursor));
-            }
-            Action::ScrollSubagent { id, delta } => {
-                let Some(region) = self.regions.iter().find(|r| r.id == id) else {
-                    return;
-                };
-                let inner = region.inner();
-                let Some(agent) = self.column.get(&id) else {
-                    return;
-                };
-                let total = subagent_view::content_len(agent, inner.width);
-                let top = mouse::scroll_top(agent.scroll, delta, total, inner.height as usize);
-                if top != agent.scroll {
-                    self.column.set_scroll(&id, top);
-                    self.column_seq += 1;
-                }
-            }
-            Action::Insert => self.mode = Mode::Insert,
-            Action::Focus(id) => {
-                self.column.set_focus(Some(&id));
-                self.column_seq += 1;
-            }
-            Action::Redraw => self.view_seq += 1,
-            Action::Copy {
-                target,
-                area,
-                selection,
-            } => {
-                let text = match target {
-                    Target::Main => match &self.frozen {
-                        Some(frozen) => selection::screen_text(frozen.screen(), &selection),
-                        None => selection::screen_text(self.term.parser().screen(), &selection),
-                    },
-                    Target::Subagent(id) => match self.column.get(&id) {
-                        Some(agent) => selection::lines_text(
-                            &subagent_view::shown_text(agent, area),
-                            &selection,
-                        ),
-                        None => String::new(),
-                    },
-                };
-                if let Some(message) = notice::copied(&text) {
-                    self.to_terminal.extend(clipboard::osc52(&text));
-                    self.notices.show(message, now);
-                    self.flash_until = Some(now + FLASH);
-                }
-                self.view_seq += 1;
-            }
-        }
     }
 }
 
@@ -632,6 +553,43 @@ mod tests {
                 }
             }]
         );
+    }
+
+    #[test]
+    fn interrupting_a_drag_drops_its_selection_but_not_a_finished_one() {
+        let mut s = State::default();
+        route(&mut s, ev(Down(LEFT), 3, 2, NONE), plain());
+        route(&mut s, ev(Drag(LEFT), 8, 2, NONE), plain());
+        let held = Interrupted {
+            held: true,
+            releases: vec![],
+        };
+        assert_eq!(s.interrupt(), held);
+        assert_eq!((s.selection(), s.selecting()), (None, None));
+
+        route(&mut s, ev(Down(LEFT), 3, 2, NONE), plain());
+        route(&mut s, ev(Drag(LEFT), 8, 2, NONE), plain());
+        route(&mut s, ev(Up(LEFT), 8, 2, NONE), plain());
+        assert_eq!(s.interrupt(), Interrupted::default());
+        assert!(s.selection().is_some());
+    }
+
+    #[test]
+    fn interrupting_a_forwarded_drag_owes_the_program_its_releases() {
+        let mut s = State::default();
+        route(&mut s, ev(Down(LEFT), 5, 3, NONE), mouse_mode());
+        route(
+            &mut s,
+            ev(Down(MouseButton::Middle), 6, 3, NONE),
+            mouse_mode(),
+        );
+        route(&mut s, ev(Drag(LEFT), 50, 4, NONE), mouse_mode());
+        let owed = Interrupted {
+            held: true,
+            releases: vec![(LEFT, cell(3, 37)), (MouseButton::Middle, cell(3, 37))],
+        };
+        assert_eq!(s.interrupt(), owed);
+        assert_eq!(s.interrupt(), Interrupted::default(), "owed once");
     }
 
     #[test]

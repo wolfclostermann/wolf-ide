@@ -21,3 +21,13 @@ pub fn echoing_program() -> Vec<String> {
     let argv = ["cat"];
     argv.iter().map(|s| s.to_string()).collect()
 }
+
+/// Input that makes [`echoing_program`] exit by itself.
+#[cfg(test)]
+pub fn end_echoing_program() -> Vec<u8> {
+    #[cfg(windows)]
+    let input = b"exit\r";
+    #[cfg(unix)]
+    let input = b"\x04";
+    input.to_vec()
+}

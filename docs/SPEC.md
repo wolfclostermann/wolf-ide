@@ -175,6 +175,10 @@ clanker-wrangler §5.3–5.4.
 └── archive/projects/<project-slug>/tasks/<task-slug>/
 ```
 
+`<tracker>` is `tracker.dir` in `config.toml`, default `~/Projects/tracker` on every OS: the files
+are the user's documents, so they live where they can be browsed, opened in an editor and backed
+up. `wi`'s own state stays in the data folder (§3.3).
+
 **PROJECT.md**
 
 ```markdown
@@ -223,7 +227,8 @@ All of a task's worktrees sit **together**, one per repo, named after the repo:
   inside the 260-character path limit with build folders such as `target/`), `~/w` on macOS.
 - Each worktree is on branch **`wolf/<task-id>/<task-slug>`** (same name in every repo; `-2`,
   `-3` only if taken), branched from the repo's remote default branch (`origin/HEAD`, else
-  `main`), as clanker-wrangler §7.
+  `main`), as clanker-wrangler §7. The default branch is fetched first, for at most 15 s; if that
+  fails the branch starts from what was last fetched, and a notice says so.
 - Because repos are siblings, **`../other-repo` from one repo resolves to the task's own worktree
   of the other**, so interconnected repos build against each other's in-progress branches.
 - A task with one repo uses the same layout (one subfolder).
@@ -240,6 +245,27 @@ From `directories` (per OS). As clanker-wrangler §9: `config.toml`, `panes.json
 Config sections: top level (`projects_root`, `scan_depth`, `command`, `restore_panes`,
 `scrollback`, default 10 000 lines), `[keys]`, `[layout]`, `[worktrees]` (`root`, `branch_prefix` = `wolf/`),
 `[tracker]` (`dir`, `brief_agents`), `[subagents]` (§5.4).
+
+### 3.4 Several instances
+
+Several `wi` instances may run at once and share one tracker. None is in charge, and any of them can
+open any project or task.
+
+- **Reading:** each instance polls the tracker by mtime (§3.1), so a change made by another
+  instance, an agent or an editor shows within about 2 s.
+- **Writing:** an edit is an operation on named lines ("set `priority` from 2 to 1"), never a saved
+  copy of the file. The instance re-reads the file and applies the edit to what is there now. If
+  the lines being edited are no longer what the user saw, nothing is written: a notice says so and
+  the new content is shown. The result goes to a temporary file, the original is checked once more,
+  and the temporary file is renamed over it. A change landing between that check and the rename
+  would be lost; without locks, which editors and agents wouldn't honour, that can't be ruled out.
+- **Ids:** two instances may give the same new file an id at once. After writing one, an instance
+  uses the id it reads back. Of two files with the same id, the one whose path sorts first keeps it.
+- **Task open elsewhere:** an instance with a task open holds an OS file lock on
+  `<data>/open/<task-id>.<instance-id>.lock`. Opening a task that another instance has locked shows
+  a warning, and a second confirmation opens it anyway. The OS drops the lock when a process dies,
+  so a file that can be locked is left over from a crash, and is deleted.
+- **Worktrees:** if creating one fails because it now exists, look again and reuse it.
 
 ---
 
@@ -277,17 +303,39 @@ Each open task has its **own workspace** (`1`–`9` switch tasks) in the task la
   spawned them.
 - Panes not tied to a task (ad-hoc agents) use clanker-wrangler's plain auto-tiling workspaces.
 
+**Several workspaces** (milestone 2, step 4; `app::workspace`). `App` holds a list of `Workspace`s
+and which one is shown. For now each holds one orchestrator with its session, subagent column,
+selection and scrollback; the mode and the notices are the app's.
+
+- A workspace that isn't shown keeps running: its output is parsed, its exit noticed, and its
+  session and subagents followed (§5.1). Its output doesn't redraw the screen.
+- **Sizes:** a PTY in the background is resized when it is next shown, just before that frame is
+  drawn, not while the window changes. Claude redraws its whole screen on every resize, and dragging
+  a window edge gives many. The cost is one such redraw after switching, inside the resize grace
+  window, so it doesn't count as work.
+- **Opening** one puts it after the others and shows it. If the command can't be started, or the
+  folder doesn't exist (`portable-pty` would silently use the home folder), nothing changes.
+- **Closing** one kills its process off the UI thread; the numbers of those after it move down. If
+  it was shown, the one after it is shown, else the one before. The last one can't be closed: what
+  `wi` shows without any is **open**. Nothing in the UI opens or closes one yet.
+- A process that exits by itself leaves its pane, showing `exited`.
+- **Quitting** kills all of them at once and waits at most 2 s in total.
+
 ### 4.3 Sidebar
 
 Projects, each unfolding to its tasks; then ad-hoc **Agents**. Task markers: `●` an agent is
 working, `○` idle, `!` with `[you]` when an agent needs attention, `✓ all done`. Status
 inference and attention as clanker-wrangler §4.3.
 
+Plain `wi` starts Claude in the current folder, as an ad-hoc agent listed under **Agents**, with the
+tasks in the sidebar beside it. `wi --resume <id>` does the same with an existing session.
+
 ### 4.4 Keys
 
 clanker-wrangler's keymap (INSERT / COMMAND modes, double-tap Ctrl or `Ctrl-a`, `n`, `!`, `x`,
 `hjkl`, `HJKL`, `z`, `1`–`9`, `a`, `⏎`, `v`, `e`, `D`, …), with `N` creating a task (form: project,
-name, summary, repos) and these additions:
+name, summary, repos) and these additions. A project name that doesn't exist yet creates the
+project: the form then asks which repos belong to it.
 
 | Key | Action |
 | --- | --- |
@@ -297,6 +345,12 @@ name, summary, repos) and these additions:
 | `b` | Open the build log for the latest run |
 
 Final key choices are settled when implementing; avoid clashing with clanker-wrangler's.
+
+**`1`–`9`** show the workspace at that position (§4.2); a number without one does nothing. `wi` stays
+in COMMAND, as with `s` and `f`. Each workspace keeps its scrollback position, subagent focus and
+pane modes, and its finished selection. A drag in progress ends: its selection is dropped without
+copying, a program that was sent the press is sent the release, and the rest of the drag is ignored
+in the workspace now shown.
 
 Key encoding beyond clanker-wrangler §4.4 (settled in milestone 1):
 
@@ -398,7 +452,7 @@ scrolled Claude Code's prompt history instead of the pane.
   nothing. The highlight stays until the next click or input to the pane. A missed release (button
   let go outside the window) ends the selection at the next plain move or press. **While the button
   is down the pane holds still**, so output can't change what is being selected: the main pane shows
-  its screen as it was at the press (`App::frozen_screen`), and for a drag in a subagent pane the
+  its screen as it was at the press (`Workspace::frozen_screen`), and for a drag in a subagent pane the
   column isn't polled. Both catch up at the release.
 - **Feedback.** A **notice** is a message in the bottom status line for 5 s; a newer one replaces
   it. It and its expiry are part of the frame key, so showing and clearing each redraw. Copying a
@@ -409,10 +463,13 @@ scrolled Claude Code's prompt history instead of the pane.
 - **OSC 52 from panes** (clanker-wrangler §3.3): vt100 0.16's `copy_to_clipboard` callback collects
   a program's clipboard writes; each tick forwards them to the real terminal, after checking the
   selector (`cpqs0-7`) and data (base64 characters only) so a pane can't smuggle other sequences
-  out. Clipboard reads (`OSC 52 ; ?`) are not answered.
+  out. Clipboard reads (`OSC 52 ; ?`) are not answered. Only the workspace shown may write: writes from
+  one in the background are dropped, not kept for later, because the user would find their clipboard
+  replaced by something they can't see. What it wrote before the switch still counts. (This differs
+  from clanker-wrangler, which forwards every pane's.)
 - Code: `mouse` (coordinates, encoding, alternate-scroll arrows, scroll clamping), `selection`
   (range, text extraction), `clipboard` (base64, OSC 52), `app::mouse` (the routing decision,
-  pure and tested, and carrying it out).
+  pure and tested), `app::workspace` (carrying it out).
 
 ---
 
@@ -439,6 +496,10 @@ An idle poll costs one `stat` per transcript and meta file plus one for the fold
 listed only when its mtime changes (and every 10th poll as a fallback). A transcript that shrinks,
 vanishes or whose first bytes change was replaced: its pane is cleared and it is read again from
 the start. No threads.
+
+A workspace in the background (§4.2) is polled every 2 s even while it works, as nobody sees its
+column, and at once when it is shown, so the first frame is up to date. That keeps the cost of
+several workspaces near that of one. `/clear` and `/resume` (§7.3) are noticed with the same poll.
 Hooks (`SubagentStart`, `SubagentStop`, `PostToolUse`) may be added later for anything polling
 can't see.
 
@@ -586,9 +647,13 @@ any other way are still visible in the subagent panes, just not in the build pan
 ### 7.1 Command line
 
 As clanker-wrangler §6.1: `claude [prompt] --add-dir … --append-system-prompt <brief>
-(--session-id | --resume) <uuid> --settings <SessionStart hook>`. The orchestrator starts in the
-task's worktree folder (`<root>/<project>/<task>/`), so `--add-dir` is needed only for the task's
-tracker folder.
+(--session-id | --resume) <uuid> --settings <SessionStart hook>`.
+
+- **A task with one repo:** the orchestrator starts inside that repo's worktree
+  (`<root>/<project>/<task>/<repo>/`), so that the repo's own `.claude/` and `CLAUDE.md` apply.
+- **Several repos:** it starts in the task's worktree folder (`<root>/<project>/<task>/`), with
+  `--add-dir` for each repo.
+- Either way the task's tracker folder is added with `--add-dir`.
 
 ### 7.2 The brief
 
@@ -610,7 +675,7 @@ As clanker-wrangler §6.3 and §8.7: chosen session ids, the `SessionStart` hook
 restore, detection of cut-off turns, `panes.json` saved every 5 s and on quit. Subagent panes are
 rebuilt from transcripts on restore, not saved.
 
-**Following the session** (brought forward from milestone 4; `session_hook`):
+**Following the session** (brought forward from milestone 5; `session_hook`):
 
 - Each pane has a key (a UUID) and two files in `<data>/sessions/`: `<pane-key>.settings.json`,
   passed with `--settings`, and `<pane-key>.json`, written by the hook. The settings go in a file so
@@ -664,8 +729,9 @@ checks), build stage parsing, GitHub issues, hooks for subagent events.
    live. Proves the riskiest, most valuable parts.
 2. **Tracker and task worktrees.** Projects and tasks in the sidebar, the new-task form, worktree
    creation, the brief.
-3. **Builds.** `wi run` and the build pane.
-4. **Persistence and polish.** Session resume, `panes.json`, attention flags, archiving, the
+3. **Shell, viewer and editor panes**, and the auto-tiling they need (§4.2).
+4. **Builds.** `wi run` and the build pane.
+5. **Persistence and polish.** Session resume, `panes.json`, attention flags, archiving, the
    plugin with agent tiers.
-5. **Daily driver.** Edit and ship a real project in wolf-ide for a full day without switching
+6. **Daily driver.** Edit and ship a real project in wolf-ide for a full day without switching
    back.

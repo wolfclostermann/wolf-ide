@@ -1,7 +1,8 @@
 //! `wi`: wolf-ide, a terminal UI for running Claude Code sessions per project and task.
 //!
-//! Milestone 1 (docs/SPEC.md §9): one hard-coded task, a `claude` orchestrator on a PTY in the
-//! main pane and the subagent column replaying its subagents' transcripts live.
+//! Milestone 2 (docs/SPEC.md §9) is being built. `app` can hold several workspaces, each a `claude`
+//! orchestrator on a PTY with the subagent column replaying its subagents' transcripts live, but
+//! nothing opens a second one yet.
 
 mod app;
 mod cli;
@@ -24,6 +25,7 @@ mod version;
 
 use std::io::{self, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
@@ -36,7 +38,7 @@ use ratatui::crossterm::terminal::{
 use ratatui::crossterm::{cursor, execute};
 use ratatui::layout::Rect;
 
-/// How long to wait on quit for the orchestrator to be killed and reaped.
+/// How long to wait on quit for the orchestrators, all together, to be killed and reaped.
 const QUIT_REAP_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Whether the alternate screen was entered and still has to be left.
@@ -83,14 +85,17 @@ fn main() -> anyhow::Result<()> {
     );
     panics::print_background();
 
-    // The terminal is back; now make sure the orchestrator is gone, without hanging on it.
-    if let Some(reaper) = app.close() {
-        let deadline = Instant::now() + QUIT_REAP_TIMEOUT;
-        while !reaper.is_finished() && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(10));
-        }
-    }
+    // The terminal is back; now make sure the orchestrators are gone, without hanging on them.
+    wait_for_reapers(&app.close(), QUIT_REAP_TIMEOUT);
     result
+}
+
+/// Wait until all of `reapers` have finished, for at most `timeout` in total.
+fn wait_for_reapers(reapers: &[JoinHandle<()>], timeout: Duration) {
+    let deadline = Instant::now() + timeout;
+    while !reapers.iter().all(JoinHandle::is_finished) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 /// Run `body` between `enter` and `restore`. `restore` also runs when `enter` fails, which may be
@@ -144,6 +149,30 @@ fn restore_terminal() {
 mod tests {
     use super::*;
     use std::cell::Cell;
+
+    /// The timeout is for all of them, not for each.
+    #[test]
+    fn quitting_waits_for_all_reapers_within_one_timeout() {
+        let (stop, stopped) = std::sync::mpsc::channel::<()>();
+        let stopped = std::sync::Arc::new(std::sync::Mutex::new(stopped));
+        let stuck: Vec<_> = (0..5)
+            .map(|_| {
+                let stopped = stopped.clone();
+                std::thread::spawn(move || {
+                    let _ = stopped.lock().unwrap().recv();
+                })
+            })
+            .collect();
+        let start = Instant::now();
+        wait_for_reapers(&stuck, Duration::from_millis(200));
+        let waited = start.elapsed();
+        assert!(waited >= Duration::from_millis(200), "{waited:?}");
+        assert!(waited < Duration::from_millis(800), "{waited:?}");
+
+        drop(stop);
+        wait_for_reapers(&stuck, Duration::from_secs(10));
+        assert!(stuck.iter().all(JoinHandle::is_finished));
+    }
 
     #[test]
     fn a_failed_start_still_restores_the_terminal() {

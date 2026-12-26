@@ -1,0 +1,504 @@
+//! One workspace (SPEC §4.2): what `1`–`9` switch between. It holds everything that belongs to one
+//! orchestrator: its terminal, the Claude session it is in, its subagent column, and what the
+//! mouse is doing in them. [`App`](super::App) keeps the list and says which one is shown; the
+//! mode, notices and the real terminal are the app's, so what a workspace wants from those it
+//! returns as [`Effect`]s.
+//!
+//! A workspace that isn't shown keeps running: its threads parse the output, and
+//! [`Workspace::tick`] notices the exit and follows the session and its subagents.
+
+use std::path::Path;
+use std::thread::JoinHandle;
+use std::time::{Instant, SystemTime};
+
+use anyhow::{Context, Result, ensure};
+use ratatui::crossterm::event::{KeyModifiers, MouseEvent, MouseEventKind};
+use ratatui::layout::Rect;
+use uuid::Uuid;
+
+use super::mouse::{self as routing, Action, PaneMouse, Target};
+use super::{FLASH, SCROLLBACK, poll_due};
+use crate::mouse;
+use crate::selection::{self, Selection};
+use crate::session::{self, Launch};
+use crate::session_hook::{self, Report, SessionFile};
+use crate::subagent::{Column, Config as ColumnConfig, Status as AgentStatus};
+use crate::subagent_view::{self, Region};
+use crate::term::{Size, Status, Term};
+use crate::transcript::SessionWatcher;
+use crate::ui;
+
+/// Tells workspaces apart for as long as `wi` runs. Their position in the list won't do: it moves
+/// when an earlier one closes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct WorkspaceId(pub(super) u64);
+
+/// What a mouse event in a workspace asks of the app.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Effect {
+    /// Back to INSERT.
+    Insert,
+    /// This text was selected: copy it to the clipboard.
+    Copy(String),
+}
+
+/// One orchestrator and everything that is its own. The task it is for (tracker id, title, folder)
+/// joins these fields when the sidebar opens tasks (docs/plans/milestone-2.md, step 8).
+pub struct Workspace {
+    id: WorkspaceId,
+    /// How the orchestrator was started; its session id follows `/clear` and `/resume`.
+    launch: Launch,
+    /// Where Claude reports session changes; `None` for another command, or if setting it up
+    /// failed.
+    session_file: Option<SessionFile>,
+    term: Term,
+    /// Watches the session's `subagents/` folder; `None` if the projects root is unknown.
+    watcher: Option<SessionWatcher>,
+    /// The watched folder is the right one (it exists, or a scan found the session).
+    located: bool,
+    column: Column,
+    column_seq: u64,
+    last_poll: Option<Instant>,
+    /// Where the subagents were drawn last, for the mouse. Empty until drawn after being shown.
+    regions: Vec<Region>,
+    mouse: routing::State,
+    /// The orchestrator's screen as it was when the drag selecting in it began.
+    frozen: Option<vt100::Parser>,
+    /// Bumped when the mouse changes what is shown (scrolling, selection).
+    view_seq: u64,
+    /// The selection flashes until then (set when it is copied).
+    flash_until: Option<Instant>,
+}
+
+impl Workspace {
+    /// Start an orchestrator in `cwd` on a terminal of `size`. Also returns a warning to show if
+    /// it runs with something missing.
+    pub fn open(
+        id: WorkspaceId,
+        cwd: &Path,
+        size: Size,
+        launch: Launch,
+        command_override: Option<&str>,
+    ) -> Result<(Workspace, Option<String>)> {
+        // portable-pty would start the program in the home folder instead.
+        ensure!(cwd.is_dir(), "{} is not a folder", cwd.display());
+        let watcher =
+            session::subagents_dir(cwd, &launch.session_id.to_string()).map(SessionWatcher::new);
+        let mut warning = None;
+        let mut session_file = None;
+        let command = session::override_command(command_override).unwrap_or_else(|| {
+            match create_session_file() {
+                Ok(file) => session_file = Some(file),
+                // Claude still works; only /clear and /resume go unnoticed.
+                Err(e) => warning = Some(format!("Can't follow /clear and /resume: {e:#}")),
+            }
+            session::orchestrator_command(&launch, session_file.as_ref().map(SessionFile::settings))
+        });
+        let term = Term::spawn(cwd, &command, size, SCROLLBACK)?;
+        let workspace = Workspace {
+            id,
+            launch,
+            session_file,
+            term,
+            watcher,
+            located: false,
+            column: Column::new(ColumnConfig::default()),
+            column_seq: 0,
+            last_poll: None,
+            regions: Vec::new(),
+            mouse: routing::State::default(),
+            frozen: None,
+            view_seq: 0,
+            flash_until: None,
+        };
+        Ok((workspace, warning))
+    }
+
+    pub fn id(&self) -> WorkspaceId {
+        self.id
+    }
+
+    pub fn launch(&self) -> &Launch {
+        &self.launch
+    }
+
+    pub fn term(&self) -> &Term {
+        &self.term
+    }
+
+    pub fn column(&self) -> &Column {
+        &self.column
+    }
+
+    pub fn column_seq(&self) -> u64 {
+        self.column_seq
+    }
+
+    pub fn view_seq(&self) -> u64 {
+        self.view_seq
+    }
+
+    /// The selection to highlight: the content area it lies in and the cells.
+    pub fn selection(&self) -> Option<(Rect, Selection)> {
+        self.mouse.selection()
+    }
+
+    /// The screen to show instead of the orchestrator's live one, while a selection is dragged
+    /// in it (SPEC §4.4 "Selection").
+    pub fn frozen_screen(&self) -> Option<&vt100::Screen> {
+        self.frozen.as_ref().map(vt100::Parser::screen)
+    }
+
+    /// Whether the selection is flashing after a copy, at `now`.
+    pub fn flashing(&self, now: Instant) -> bool {
+        self.flash_until.is_some_and(|t| now < t)
+    }
+
+    /// Whole seconds the running subagents have run, added up.
+    pub fn running_seconds(&self) -> u64 {
+        let now = SystemTime::now();
+        self.column
+            .agents()
+            .iter()
+            .filter(|a| a.status() == AgentStatus::Running)
+            .map(|a| a.elapsed(now).as_secs())
+            .sum()
+    }
+
+    /// Change the subagent column (focus, pane mode), and have it redrawn.
+    pub fn change_column(&mut self, change: impl FnOnce(&mut Column)) {
+        change(&mut self.column);
+        self.column_seq += 1;
+    }
+
+    /// Per-loop housekeeping, `shown` or not: notice the orchestrator exiting, and poll the
+    /// session file and the subagent transcripts when due.
+    pub fn tick(&mut self, shown: bool, now: Instant) {
+        self.term.poll_exit();
+        self.poll_column(shown, now);
+    }
+
+    fn poll_column(&mut self, shown: bool, now: Instant) {
+        // New lines would move the text under a drag; they are picked up after the release.
+        if matches!(self.mouse.selecting(), Some(Target::Subagent(_))) {
+            return;
+        }
+        // Nobody sees a hidden column, so it can wait (SPEC §5.1); `on_shown` catches up.
+        let fast = shown && (self.column.any_running() || self.term.status() == Status::Working);
+        let since = self.last_poll.map(|t| now.saturating_duration_since(t));
+        if !poll_due(since, fast) {
+            return;
+        }
+        self.last_poll = Some(now);
+        if let Some(report) = self.session_file.as_mut().and_then(SessionFile::poll) {
+            self.follow_session(&report);
+        }
+        self.locate_session();
+        if let Some(watcher) = &mut self.watcher
+            && self.column.sync(watcher, SystemTime::now())
+        {
+            self.column_seq += 1;
+        }
+    }
+
+    /// Claude reported its session: after `/clear` or `/resume` a different one, whose subagents
+    /// replace the column (SPEC §7.3).
+    fn follow_session(&mut self, report: &Report) {
+        let changed = report.session_id != self.launch.session_id;
+        if !changed && self.located {
+            return;
+        }
+        if changed {
+            self.launch.session_id = report.session_id;
+            self.column = Column::new(self.column.config().clone());
+            self.column_seq += 1;
+            self.mouse.clear_subagent_selection();
+            self.watcher = None;
+            self.located = false;
+        }
+        if let Some(dir) = report.subagents_dir() {
+            self.watcher = Some(SessionWatcher::new(dir));
+            self.located = true;
+        }
+    }
+
+    /// Settles which folder to watch: the expected one once it exists, else the session's folder
+    /// found by scanning the projects root (for slugs we couldn't predict). Retried on each poll
+    /// until one of them works.
+    fn locate_session(&mut self) {
+        if self.located {
+            return;
+        }
+        if self.watcher.as_ref().is_some_and(|w| w.dir().is_dir()) {
+            self.located = true;
+        } else if let Some(dir) = session::find_session_dir(&self.launch.session_id.to_string()) {
+            self.watcher = Some(SessionWatcher::new(dir.join("subagents")));
+            self.located = true;
+        }
+    }
+
+    /// Fit the orchestrator's PTY to its pane, and remember where the frame drawn at `now` puts
+    /// the subagents, for the mouse. Only the shown workspace is laid out, so one in the
+    /// background is resized when it is next shown (SPEC §4.2).
+    pub fn layout_frame(&mut self, areas: &ui::Areas, now: SystemTime) {
+        self.term.resize(areas.main_term_size());
+        self.regions = subagent_view::regions(&self.column, areas.subagents, now);
+    }
+
+    /// This workspace is now the shown one: its transcripts are polled on the next tick, so the
+    /// first frame is up to date.
+    pub fn on_shown(&mut self) {
+        self.last_poll = None;
+        // Clipboard writes since the last tick came from the background: dropped.
+        self.term.take_clipboard();
+        // What was drawn last time may not be where it will be drawn now.
+        self.regions.clear();
+    }
+
+    /// Another workspace is shown from now on. A drag in progress ends: a selection is dropped
+    /// uncopied, and the program gets the releases of the buttons pressed on it. A finished
+    /// selection, the scrollback position and the subagent focus stay. Returns whether a button
+    /// was held, so its drags and release still to come belong to nobody.
+    pub fn on_hidden(&mut self) -> bool {
+        let interrupted = self.mouse.interrupt();
+        self.frozen = None;
+        for (button, cell) in interrupted.releases {
+            let release = MouseEvent {
+                kind: MouseEventKind::Up(button),
+                column: 0,
+                row: 0,
+                modifiers: KeyModifiers::NONE,
+            };
+            if let Some(bytes) = self.encode_mouse(&release, cell) {
+                self.term.write(bytes);
+            }
+        }
+        interrupted.held
+    }
+
+    /// Send typed or pasted input to the pane: back to the live screen, and the selection goes.
+    pub fn type_into_pane(&mut self, bytes: Vec<u8>) {
+        let scrolled = self.term.scroll_to_live();
+        let selected = self.mouse.clear_selection();
+        self.frozen = None;
+        if scrolled || selected {
+            self.view_seq += 1;
+        }
+        self.term.write(bytes);
+    }
+
+    /// Handle a mouse event at `now`, with the panes where they were last drawn (`areas`).
+    pub fn handle_mouse(
+        &mut self,
+        ev: &MouseEvent,
+        areas: &ui::Areas,
+        now: Instant,
+    ) -> Vec<Effect> {
+        let pane = {
+            let parser = self.term.parser();
+            let screen = parser.screen();
+            PaneMouse {
+                mode: screen.mouse_protocol_mode(),
+                alternate_screen: screen.alternate_screen(),
+            }
+        };
+        let actions = self
+            .mouse
+            .route(ev, areas.main, areas.main_inner(), &self.regions, pane);
+        let effects = actions
+            .into_iter()
+            .filter_map(|action| self.apply(ev, action, now))
+            .collect();
+        // After the actions: a copy reads the screen its drag froze, and the press that ends
+        // one drag may start another.
+        if self.mouse.selecting() != Some(&Target::Main) {
+            self.frozen = None;
+        } else if self.frozen.is_none() || matches!(ev.kind, MouseEventKind::Down(_)) {
+            self.frozen = Some(selection::freeze(self.term.parser().screen()));
+        }
+        effects
+    }
+
+    fn apply(&mut self, ev: &MouseEvent, action: Action, now: Instant) -> Option<Effect> {
+        match action {
+            Action::Forward(cell) => {
+                if let Some(bytes) = self.encode_mouse(ev, cell) {
+                    if self.term.scroll_to_live() {
+                        self.view_seq += 1;
+                    }
+                    self.term.write(bytes);
+                }
+            }
+            Action::ScrollMain(delta) => {
+                self.term.scroll(delta);
+                self.view_seq += 1;
+            }
+            Action::WheelArrows { up } => {
+                let app_cursor = self.term.parser().screen().application_cursor();
+                self.term.write(mouse::wheel_arrows(up, app_cursor));
+            }
+            Action::ScrollSubagent { id, delta } => {
+                let inner = self.regions.iter().find(|r| r.id == id)?.inner();
+                let agent = self.column.get(&id)?;
+                let total = subagent_view::content_len(agent, inner.width);
+                let top = mouse::scroll_top(agent.scroll, delta, total, inner.height as usize);
+                if top != agent.scroll {
+                    self.change_column(|c| c.set_scroll(&id, top));
+                }
+            }
+            Action::Insert => return Some(Effect::Insert),
+            Action::Focus(id) => self.change_column(|c| c.set_focus(Some(&id))),
+            Action::Redraw => self.view_seq += 1,
+            Action::Copy {
+                target,
+                area,
+                selection,
+            } => {
+                let text = match target {
+                    Target::Main => match &self.frozen {
+                        Some(frozen) => selection::screen_text(frozen.screen(), &selection),
+                        None => selection::screen_text(self.term.parser().screen(), &selection),
+                    },
+                    Target::Subagent(id) => match self.column.get(&id) {
+                        Some(agent) => selection::lines_text(
+                            &subagent_view::shown_text(agent, area),
+                            &selection,
+                        ),
+                        None => String::new(),
+                    },
+                };
+                self.view_seq += 1;
+                if !text.is_empty() {
+                    self.flash_until = Some(now + FLASH);
+                    return Some(Effect::Copy(text));
+                }
+            }
+        }
+        None
+    }
+
+    /// `ev` at `cell` as the orchestrator's program wants it reported, if it does.
+    fn encode_mouse(&self, ev: &MouseEvent, cell: mouse::Cell) -> Option<Vec<u8>> {
+        let parser = self.term.parser();
+        let screen = parser.screen();
+        mouse::encode(
+            ev,
+            cell,
+            screen.mouse_protocol_mode(),
+            screen.mouse_protocol_encoding(),
+        )
+    }
+
+    /// Kill the orchestrator off the UI thread; the returned handle finishes once it is gone.
+    pub fn close(self) -> Option<JoinHandle<()>> {
+        self.term.close()
+    }
+
+    /// Follow `file` as if Claude had been started with it.
+    #[cfg(test)]
+    pub fn set_session_file(&mut self, file: SessionFile) {
+        self.session_file = Some(file);
+    }
+}
+
+/// The session file for a new pane, with this program as the hook.
+fn create_session_file() -> Result<SessionFile> {
+    let dir = session_hook::sessions_dir().context("no data folder")?;
+    let exe = std::env::current_exe().context("finding wi itself")?;
+    SessionFile::create(&dir, Uuid::new_v4(), &exe)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::super::POLL_SLOW;
+    use super::*;
+
+    /// After `/clear` the column shows the new session's subagents, not the old one's, and the
+    /// status line its id (SPEC §7.3).
+    #[test]
+    fn a_reported_session_change_replaces_the_column() {
+        let root = std::env::temp_dir().join(format!("wi-test-follow-{}", Uuid::new_v4()));
+        let cwd = std::env::current_dir().unwrap();
+        let size = Size { rows: 37, cols: 78 };
+        let program = crate::platform::shell::echoing_program().join(" ");
+        let launch = Launch::new_session();
+        let (mut ws, warning) =
+            Workspace::open(WorkspaceId(0), &cwd, size, launch, Some(&program)).unwrap();
+        assert_eq!(warning, None);
+        let report = |agent: &str| {
+            let session_id = Uuid::new_v4();
+            let dir = root.join(session_id.to_string()).join("subagents");
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join(format!("agent-{agent}.jsonl")), "").unwrap();
+            let meta = r#"{"agentType":"scout","description":"d"}"#;
+            std::fs::write(dir.join(format!("agent-{agent}.meta.json")), meta).unwrap();
+            Report {
+                session_id,
+                transcript: Some(root.join(format!("{session_id}.jsonl"))),
+            }
+        };
+        let ids = |ws: &Workspace| -> Vec<String> {
+            let agents = ws.column.agents().iter();
+            agents.map(|a| a.id.clone()).collect()
+        };
+        let t0 = Instant::now();
+        let first = report("one");
+        ws.follow_session(&first);
+        ws.poll_column(true, t0);
+        assert_eq!(ids(&ws), ["one"]);
+
+        // The same session again (a compaction) changes nothing.
+        let seq = ws.column_seq;
+        ws.follow_session(&first);
+        assert_eq!((ws.column_seq, ids(&ws).len()), (seq, 1));
+
+        let second = report("two");
+        ws.follow_session(&second);
+        assert_eq!(ws.launch().session_id, second.session_id);
+        assert!(ids(&ws).is_empty() && ws.column_seq > seq, "redraws");
+        ws.poll_column(true, t0 + POLL_SLOW);
+        assert_eq!(ids(&ws), ["two"]);
+        if let Some(h) = ws.close() {
+            h.join().unwrap();
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A hidden column is polled slowly even while the orchestrator works, and at once when it is
+    /// shown again (SPEC §5.1).
+    #[test]
+    fn a_hidden_workspace_is_polled_slowly_until_shown() {
+        let cwd = std::env::current_dir().unwrap();
+        let size = Size { rows: 37, cols: 78 };
+        let program = crate::platform::shell::echoing_program().join(" ");
+        let launch = Launch::new_session();
+        let (mut ws, _) =
+            Workspace::open(WorkspaceId(0), &cwd, size, launch, Some(&program)).unwrap();
+        let t0 = Instant::now();
+        ws.poll_column(false, t0);
+        assert_eq!(ws.last_poll, Some(t0));
+        // As if a subagent was running, which makes a shown column poll fast.
+        let line = r#"{"type":"user","message":{"role":"user","content":"go"}}"#;
+        ws.column.apply(
+            vec![crate::transcript::Update::Records {
+                agent_id: "a".into(),
+                records: crate::transcript::parse_line(line),
+            }],
+            SystemTime::now(),
+        );
+        assert!(ws.column.any_running());
+        let short = Duration::from_millis(1900);
+        ws.poll_column(false, t0 + short);
+        assert_eq!(ws.last_poll, Some(t0), "hidden: not due yet");
+        ws.poll_column(true, t0 + short);
+        assert_eq!(ws.last_poll, Some(t0 + short), "shown: due");
+        ws.on_shown();
+        ws.poll_column(true, t0 + short);
+        assert_eq!(ws.last_poll, Some(t0 + short), "just shown: at once");
+        if let Some(h) = ws.close() {
+            h.join().unwrap();
+        }
+    }
+}
