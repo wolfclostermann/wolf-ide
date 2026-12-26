@@ -175,6 +175,10 @@ clanker-wrangler §5.3–5.4.
 └── archive/projects/<project-slug>/tasks/<task-slug>/
 ```
 
+`<tracker>` is `tracker.dir` in `config.toml`, default `~/Projects/tracker` on every OS: the files
+are the user's documents, so they live where they can be browsed, opened in an editor and backed
+up. `wi`'s own state stays in the data folder (§3.3).
+
 **PROJECT.md**
 
 ```markdown
@@ -211,6 +215,31 @@ completed: 2026-12-30        # set when archived
 
 There is no ticket table in the MVP. (Later: GitHub issues in the same table shape.)
 
+**Ids** go into branch names (§3.2) and lock file names (§3.4), so an id written by hand is kept only
+if it is 1 to 32 characters, all ASCII letters, digits, `-` or `_`, and starts with a letter or
+digit, and it isn't a Windows device name such as `con`. Any other counts as missing and is replaced. Ids that differ only in case are duplicates.
+
+- A file without an id is given one once it has been left alone for 3 s, since a save may still be
+  under way; at most five files per poll.
+- A file that can't be given one (read-only, or held open by another program) is tried again every
+  10 s. Until then it shows no id, also where its own is a duplicate.
+- A folder reached twice through a link is one file with one id: the later path shows none.
+
+**Reading and editing:**
+
+- Files in UTF-16, or whose front matter is never closed, are listed but never edited, and get no id.
+  A `repos: [` list that goes on over several lines is not read, and can't be edited.
+- Whether a line still says what the user saw (§3.4) is judged by its value: a changed comment after
+  it is no conflict, and is kept.
+
+**New projects and tasks:**
+
+- A new task's priority is the project's highest plus one, so it comes last of those that have one.
+- Without repos the file says `repos: []`. Repo names can't contain `:`.
+- Lines of the summary that would start a heading or a code block get a leading `\`. `#123` is
+  not a heading and stays as typed.
+- A crash while writing can leave a `.wi-<uuid>.tmp` file behind. It is ignored, and not deleted.
+
 ### 3.2 Task worktrees
 
 All of a task's worktrees sit **together**, one per repo, named after the repo:
@@ -223,7 +252,8 @@ All of a task's worktrees sit **together**, one per repo, named after the repo:
   inside the 260-character path limit with build folders such as `target/`), `~/w` on macOS.
 - Each worktree is on branch **`wolf/<task-id>/<task-slug>`** (same name in every repo; `-2`,
   `-3` only if taken), branched from the repo's remote default branch (`origin/HEAD`, else
-  `main`), as clanker-wrangler §7.
+  `main`), as clanker-wrangler §7. The default branch is fetched first, for at most 15 s; if that
+  fails the branch starts from what was last fetched, and a notice says so.
 - Because repos are siblings, **`../other-repo` from one repo resolves to the task's own worktree
   of the other**, so interconnected repos build against each other's in-progress branches.
 - A task with one repo uses the same layout (one subfolder).
@@ -240,6 +270,27 @@ From `directories` (per OS). As clanker-wrangler §9: `config.toml`, `panes.json
 Config sections: top level (`projects_root`, `scan_depth`, `command`, `restore_panes`,
 `scrollback`, default 10 000 lines), `[keys]`, `[layout]`, `[worktrees]` (`root`, `branch_prefix` = `wolf/`),
 `[tracker]` (`dir`, `brief_agents`), `[subagents]` (§5.4).
+
+### 3.4 Several instances
+
+Several `wi` instances may run at once and share one tracker. None is in charge, and any of them can
+open any project or task.
+
+- **Reading:** each instance polls the tracker by mtime (§3.1), so a change made by another
+  instance, an agent or an editor shows within about 2 s.
+- **Writing:** an edit is an operation on named lines ("set `priority` from 2 to 1"), never a saved
+  copy of the file. The instance re-reads the file and applies the edit to what is there now. If
+  the lines being edited are no longer what the user saw, nothing is written: a notice says so and
+  the new content is shown. The result goes to a temporary file, the original is checked once more,
+  and the temporary file is renamed over it. A change landing between that check and the rename
+  would be lost; without locks, which editors and agents wouldn't honour, that can't be ruled out.
+- **Ids:** two instances may give the same new file an id at once. After writing one, an instance
+  uses the id it reads back. Of two files with the same id, the one whose path sorts first keeps it.
+- **Task open elsewhere:** an instance with a task open holds an OS file lock on
+  `<data>/open/<task-id>.<instance-id>.lock`. Opening a task that another instance has locked shows
+  a warning, and a second confirmation opens it anyway. The OS drops the lock when a process dies,
+  so a file that can be locked is left over from a crash, and is deleted.
+- **Worktrees:** if creating one fails because it now exists, look again and reuse it.
 
 ---
 
@@ -283,11 +334,15 @@ Projects, each unfolding to its tasks; then ad-hoc **Agents**. Task markers: `�
 working, `○` idle, `!` with `[you]` when an agent needs attention, `✓ all done`. Status
 inference and attention as clanker-wrangler §4.3.
 
+Plain `wi` starts Claude in the current folder, as an ad-hoc agent listed under **Agents**, with the
+tasks in the sidebar beside it. `wi --resume <id>` does the same with an existing session.
+
 ### 4.4 Keys
 
 clanker-wrangler's keymap (INSERT / COMMAND modes, double-tap Ctrl or `Ctrl-a`, `n`, `!`, `x`,
 `hjkl`, `HJKL`, `z`, `1`–`9`, `a`, `⏎`, `v`, `e`, `D`, …), with `N` creating a task (form: project,
-name, summary, repos) and these additions:
+name, summary, repos) and these additions. A project name that doesn't exist yet creates the
+project: the form then asks which repos belong to it.
 
 | Key | Action |
 | --- | --- |
@@ -586,9 +641,28 @@ any other way are still visible in the subagent panes, just not in the build pan
 ### 7.1 Command line
 
 As clanker-wrangler §6.1: `claude [prompt] --add-dir … --append-system-prompt <brief>
-(--session-id | --resume) <uuid> --settings <SessionStart hook>`. The orchestrator starts in the
-task's worktree folder (`<root>/<project>/<task>/`), so `--add-dir` is needed only for the task's
-tracker folder.
+(--session-id | --resume) <uuid> --settings <SessionStart hook>`.
+
+- **A task with one repo:** the orchestrator starts inside that repo's worktree
+  (`<root>/<project>/<task>/<repo>/`), so that the repo's own `.claude/` and `CLAUDE.md` apply.
+- **Several repos:** it starts in the task's worktree folder (`<root>/<project>/<task>/`), with
+  `--add-dir` for each repo.
+- Either way the task's tracker folder is added with `--add-dir`.
+
+What Claude loads (checked with Claude Code 2.1.358 on Windows, `-p` mode):
+
+| | Repo it starts in | Repo given with `--add-dir` |
+| --- | --- | --- |
+| Agents and skills in `.claude/` | yes | yes |
+| `CLAUDE.md` | yes | only with `CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD=1` |
+| `.claude/settings.json` (seen with a hook) | yes | **no** |
+
+So `wi` sets that variable for every orchestrator it starts for a task. In a task with several repos
+the repos' own settings, hooks included, don't apply.
+
+The brief goes in with `--append-system-prompt-file`, so its length and quoting don't depend on the
+command line. The flag works but `claude --help` doesn't list it as an option. An interactive start
+in a new folder may show Claude's trust prompt (not tested); `wi` leaves that to the user.
 
 ### 7.2 The brief
 
@@ -610,7 +684,7 @@ As clanker-wrangler §6.3 and §8.7: chosen session ids, the `SessionStart` hook
 restore, detection of cut-off turns, `panes.json` saved every 5 s and on quit. Subagent panes are
 rebuilt from transcripts on restore, not saved.
 
-**Following the session** (brought forward from milestone 4; `session_hook`):
+**Following the session** (brought forward from milestone 5; `session_hook`):
 
 - Each pane has a key (a UUID) and two files in `<data>/sessions/`: `<pane-key>.settings.json`,
   passed with `--settings`, and `<pane-key>.json`, written by the hook. The settings go in a file so
@@ -664,8 +738,9 @@ checks), build stage parsing, GitHub issues, hooks for subagent events.
    live. Proves the riskiest, most valuable parts.
 2. **Tracker and task worktrees.** Projects and tasks in the sidebar, the new-task form, worktree
    creation, the brief.
-3. **Builds.** `wi run` and the build pane.
-4. **Persistence and polish.** Session resume, `panes.json`, attention flags, archiving, the
+3. **Shell, viewer and editor panes**, and the auto-tiling they need (§4.2).
+4. **Builds.** `wi run` and the build pane.
+5. **Persistence and polish.** Session resume, `panes.json`, attention flags, archiving, the
    plugin with agent tiers.
-5. **Daily driver.** Edit and ship a real project in wolf-ide for a full day without switching
+6. **Daily driver.** Edit and ship a real project in wolf-ide for a full day without switching
    back.
