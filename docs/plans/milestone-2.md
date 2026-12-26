@@ -25,6 +25,7 @@ worktrees that knows what it is working on. Several tasks can be open at once.
 | 2 | **`tracker`**: parse PROJECT.md and TASK.md, line edits, ids, polling, the write rules in SPEC §3.4 | builder, architect reviews | – |
 | 3 | **`git`**: branch names, creating and reusing worktrees, per repo; off the UI thread | architect | 1 |
 | 4 | **Several sessions in `App`**: move everything belonging to one orchestrator (terminal, session file, subagent column, selection) into its own type; `App` holds a list; `1`–`9` switch | architect | – |
+| 4b | **Vim keys** in COMMAND mode (asked for by the user, below) | builder | 4 |
 | 5 | **Sidebar**: projects, tasks and Agents; `●` / `○` status; moving, unfolding, task preview; mouse | builder | 2, 4 |
 | 6 | **New-task form** (`N`): project, name, summary, repos; writes the files | builder | 2, 3 |
 | 7 | **The brief** and the launch arguments (SPEC §7.1, §7.2) | builder | 0, 2 |
@@ -35,6 +36,20 @@ Then 1 and 3, then 5, 6 and 7, then 8. Step 4 is the riskiest, since it reworks 
 changes nothing visible until there is a second session, so it merges on its own first.
 
 Each step is its own branch and PR, with the usual checks.
+
+### Vim keys (step 4b)
+
+In COMMAND mode, beside `s` / `S`, which stay:
+
+| Key | Action |
+| --- | --- |
+| `h` / `l` | Focus the pane to the left / right: sidebar, main pane, subagent column |
+| `j` / `k` | Next / previous within the focused column: subagents (collapsed rows included, which open while focused), sidebar entries |
+| `Ctrl-d` / `Ctrl-u` | Scroll the focused pane half a page down / up |
+| `g` / `G` | Top / back to following the latest output |
+
+`l` returns to the subagent focused last. The sidebar part comes with step 5. The keys are added to
+SPEC §4.4 and the status-line hints when built.
 
 ## Tests
 
