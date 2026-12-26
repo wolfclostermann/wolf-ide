@@ -175,6 +175,10 @@ clanker-wrangler §5.3–5.4.
 └── archive/projects/<project-slug>/tasks/<task-slug>/
 ```
 
+`<tracker>` is `tracker.dir` in `config.toml`, default `~/Projects/tracker` on every OS: the files
+are the user's documents, so they live where they can be browsed, opened in an editor and backed
+up. `wi`'s own state stays in the data folder (§3.3).
+
 **PROJECT.md**
 
 ```markdown
@@ -223,7 +227,8 @@ All of a task's worktrees sit **together**, one per repo, named after the repo:
   inside the 260-character path limit with build folders such as `target/`), `~/w` on macOS.
 - Each worktree is on branch **`wolf/<task-id>/<task-slug>`** (same name in every repo; `-2`,
   `-3` only if taken), branched from the repo's remote default branch (`origin/HEAD`, else
-  `main`), as clanker-wrangler §7.
+  `main`), as clanker-wrangler §7. The default branch is fetched first, for at most 15 s; if that
+  fails the branch starts from what was last fetched, and a notice says so.
 - Because repos are siblings, **`../other-repo` from one repo resolves to the task's own worktree
   of the other**, so interconnected repos build against each other's in-progress branches.
 - A task with one repo uses the same layout (one subfolder).
@@ -240,6 +245,27 @@ From `directories` (per OS). As clanker-wrangler §9: `config.toml`, `panes.json
 Config sections: top level (`projects_root`, `scan_depth`, `command`, `restore_panes`,
 `scrollback`, default 10 000 lines), `[keys]`, `[layout]`, `[worktrees]` (`root`, `branch_prefix` = `wolf/`),
 `[tracker]` (`dir`, `brief_agents`), `[subagents]` (§5.4).
+
+### 3.4 Several instances
+
+Several `wi` instances may run at once and share one tracker. None is in charge, and any of them can
+open any project or task.
+
+- **Reading:** each instance polls the tracker by mtime (§3.1), so a change made by another
+  instance, an agent or an editor shows within about 2 s.
+- **Writing:** an edit is an operation on named lines ("set `priority` from 2 to 1"), never a saved
+  copy of the file. The instance re-reads the file and applies the edit to what is there now. If
+  the lines being edited are no longer what the user saw, nothing is written: a notice says so and
+  the new content is shown. The result goes to a temporary file, the original is checked once more,
+  and the temporary file is renamed over it. A change landing between that check and the rename
+  would be lost; without locks, which editors and agents wouldn't honour, that can't be ruled out.
+- **Ids:** two instances may give the same new file an id at once. After writing one, an instance
+  uses the id it reads back. Of two files with the same id, the one whose path sorts first keeps it.
+- **Task open elsewhere:** an instance with a task open holds an OS file lock on
+  `<data>/open/<task-id>.<instance-id>.lock`. Opening a task that another instance has locked shows
+  a warning, and a second confirmation opens it anyway. The OS drops the lock when a process dies,
+  so a file that can be locked is left over from a crash, and is deleted.
+- **Worktrees:** if creating one fails because it now exists, look again and reuse it.
 
 ---
 
@@ -283,11 +309,15 @@ Projects, each unfolding to its tasks; then ad-hoc **Agents**. Task markers: `�
 working, `○` idle, `!` with `[you]` when an agent needs attention, `✓ all done`. Status
 inference and attention as clanker-wrangler §4.3.
 
+Plain `wi` starts Claude in the current folder, as an ad-hoc agent listed under **Agents**, with the
+tasks in the sidebar beside it. `wi --resume <id>` does the same with an existing session.
+
 ### 4.4 Keys
 
 clanker-wrangler's keymap (INSERT / COMMAND modes, double-tap Ctrl or `Ctrl-a`, `n`, `!`, `x`,
 `hjkl`, `HJKL`, `z`, `1`–`9`, `a`, `⏎`, `v`, `e`, `D`, …), with `N` creating a task (form: project,
-name, summary, repos) and these additions:
+name, summary, repos) and these additions. A project name that doesn't exist yet creates the
+project: the form then asks which repos belong to it.
 
 | Key | Action |
 | --- | --- |
@@ -586,9 +616,13 @@ any other way are still visible in the subagent panes, just not in the build pan
 ### 7.1 Command line
 
 As clanker-wrangler §6.1: `claude [prompt] --add-dir … --append-system-prompt <brief>
-(--session-id | --resume) <uuid> --settings <SessionStart hook>`. The orchestrator starts in the
-task's worktree folder (`<root>/<project>/<task>/`), so `--add-dir` is needed only for the task's
-tracker folder.
+(--session-id | --resume) <uuid> --settings <SessionStart hook>`.
+
+- **A task with one repo:** the orchestrator starts inside that repo's worktree
+  (`<root>/<project>/<task>/<repo>/`), so that the repo's own `.claude/` and `CLAUDE.md` apply.
+- **Several repos:** it starts in the task's worktree folder (`<root>/<project>/<task>/`), with
+  `--add-dir` for each repo.
+- Either way the task's tracker folder is added with `--add-dir`.
 
 ### 7.2 The brief
 
@@ -610,7 +644,7 @@ As clanker-wrangler §6.3 and §8.7: chosen session ids, the `SessionStart` hook
 restore, detection of cut-off turns, `panes.json` saved every 5 s and on quit. Subagent panes are
 rebuilt from transcripts on restore, not saved.
 
-**Following the session** (brought forward from milestone 4; `session_hook`):
+**Following the session** (brought forward from milestone 5; `session_hook`):
 
 - Each pane has a key (a UUID) and two files in `<data>/sessions/`: `<pane-key>.settings.json`,
   passed with `--settings`, and `<pane-key>.json`, written by the hook. The settings go in a file so
@@ -664,8 +698,9 @@ checks), build stage parsing, GitHub issues, hooks for subagent events.
    live. Proves the riskiest, most valuable parts.
 2. **Tracker and task worktrees.** Projects and tasks in the sidebar, the new-task form, worktree
    creation, the brief.
-3. **Builds.** `wi run` and the build pane.
-4. **Persistence and polish.** Session resume, `panes.json`, attention flags, archiving, the
+3. **Shell, viewer and editor panes**, and the auto-tiling they need (§4.2).
+4. **Builds.** `wi run` and the build pane.
+5. **Persistence and polish.** Session resume, `panes.json`, attention flags, archiving, the
    plugin with agent tiers.
-5. **Daily driver.** Edit and ship a real project in wolf-ide for a full day without switching
+6. **Daily driver.** Edit and ship a real project in wolf-ide for a full day without switching
    back.

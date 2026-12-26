@@ -3,12 +3,11 @@
 ## Metadata
 
 - **Agent:** Claude Code (Opus 5.6)
-- **Timestamp:** 2026-12-25
-- **Branch:** `session/follow-changes`, off `main`.
-- **Status:** milestone 1 (https://github.com/wolfclostermann/wolf-ide/pull/1), double-tap Ctrl
-  (https://github.com/wolfclostermann/wolf-ide/pull/2) and bugs 10–13
-  (https://github.com/wolfclostermann/wolf-ide/pull/3) are merged into `main`. Following session
-  changes (SPEC §7.3) is on this branch, hand-tested by the user, who said to merge it.
+- **Timestamp:** 2026-12-26
+- **Branch:** `m2/plan`, off `main`.
+- **Status:** milestone 1 and its follow-ups (PRs 1 to 4, the last
+  https://github.com/wolfclostermann/wolf-ide/pull/4) are merged into `main`. Milestone 2 is
+  planned and agreed in `docs/plans/milestone-2.md`; steps 0, 2 and 4 are being built.
 
 ## Objective
 
@@ -145,14 +144,12 @@ background panic in a running `wi`.
 
 ## Next actions
 
-The user runs real work in `wi`, several instances at once (each has its own session id and there
-is no shared state, so that is fine until the tracker arrives).
+The user runs real work in `wi`, several instances at once. How they will share the tracker is
+settled in SPEC §3.4.
 
-**Installed binaries** (`~/.cargo/bin`): `wi.exe` is `b71a80a` (double-tap Ctrl, no fixes) and was
-in use by the user's other tasks; `wi-next.exe` is a release build of `686a845` (PR 3), copied there
-so those needn't be ended. `--version` prints `wi` for both; the commit tells them apart. Once the
-other tasks are done: quit `wi`, `cargo install --path . --bin wi`, delete `wi-next.exe`. `cargo
-install` can't replace a running `wi.exe`; `cargo build` is fine.
+**Installed binary** (`~/.cargo/bin`): `wi.exe` is `755d10b` (PR 4). `wi-next.exe` is the older
+`686a845` and can be deleted. `cargo install` can't replace a running `wi.exe`; `cargo build` is
+fine, and `cargo run --bin wi` tests a branch without installing it.
 
 1. **Following session changes:** done (`/clear`, `/resume`, `wi --resume <id>`).
 2. **Not confirmed by hand:** drag-select in the main pane while Claude is writing (PR 3). Replies
@@ -162,8 +159,7 @@ install` can't replace a running `wi.exe`; `cargo build` is fine.
    keys) because crossterm 0.29 doesn't parse "associated text", so they are opt-in
    (`WI_KITTY_KEYBOARD=1`, SPEC §2.1). Options: keep opt-in (recommended to the user, no answer yet),
    accept the loss, or read Unix input ourselves.
-4. **Milestone 2** (SPEC §9): tracker and task worktrees, the sidebar, the new-task form, the brief.
-   Plan it and split it between agents first (`delegate` skill). Settle what several `wi` instances
-   sharing the tracker files should do; the spec doesn't cover it.
+4. **Milestone 2:** build in the order of `docs/plans/milestone-2.md` (`delegate` skill). Steps 2
+   and 4 are on `m2/tracker` and `m2/sessions`, off `m2/plan`; review each before merging.
 
 Branch new work from `main`.
