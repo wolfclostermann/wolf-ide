@@ -624,6 +624,21 @@ As clanker-wrangler §6.1: `claude [prompt] --add-dir … --append-system-prompt
   `--add-dir` for each repo.
 - Either way the task's tracker folder is added with `--add-dir`.
 
+What Claude loads (checked with Claude Code 2.1.358 on Windows, `-p` mode):
+
+| | Repo it starts in | Repo given with `--add-dir` |
+| --- | --- | --- |
+| Agents and skills in `.claude/` | yes | yes |
+| `CLAUDE.md` | yes | only with `CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD=1` |
+| `.claude/settings.json` (seen with a hook) | yes | **no** |
+
+So `wi` sets that variable for every orchestrator it starts for a task. In a task with several repos
+the repos' own settings, hooks included, don't apply.
+
+The brief goes in with `--append-system-prompt-file`, so its length and quoting don't depend on the
+command line. The flag works but `claude --help` doesn't list it as an option. An interactive start
+in a new folder may show Claude's trust prompt (not tested); `wi` leaves that to the user.
+
 ### 7.2 The brief
 
 Rewritten from clanker-wrangler §6.2 for projects and tasks, same structure:
