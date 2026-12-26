@@ -168,8 +168,8 @@ fn numbered(base: &str, n: u32) -> String {
     format!("{}{suffix}", base[..keep].trim_end_matches('-'))
 }
 
-/// A Windows device name, which can't be a folder.
-fn is_reserved(slug: &str) -> bool {
+/// A Windows device name, which can't be a folder or, on some versions, a file with an extension.
+pub(super) fn is_reserved(slug: &str) -> bool {
     matches!(slug, "con" | "prn" | "aux" | "nul")
         || ["com", "lpt"].iter().any(|p| {
             slug.strip_prefix(p)
@@ -202,7 +202,7 @@ fn section(summary: &str) -> String {
         let start = line.len() - line.trim_start().len();
         let (indent, rest) = line.split_at(start);
         out.push_str(indent);
-        if ["#", "```", "~~~"].iter().any(|m| rest.starts_with(m)) {
+        if is_heading(rest) || rest.starts_with("```") || rest.starts_with("~~~") {
             out.push('\\');
         }
         out.push_str(rest);
@@ -212,6 +212,13 @@ fn section(summary: &str) -> String {
         out.push('\n');
     }
     out
+}
+
+/// Whether Markdown takes `line` as a heading: one to six `#`, then a space or nothing. `#123` isn't.
+fn is_heading(line: &str) -> bool {
+    let rest = line.trim_start_matches('#');
+    (1..=6).contains(&(line.len() - rest.len()))
+        && (rest.is_empty() || rest.starts_with([' ', '\t']))
 }
 
 /// The `repos` field's lines.
@@ -231,6 +238,14 @@ mod tests {
     use super::super::TempDir;
     use super::super::parse::Doc;
     use super::*;
+
+    #[test]
+    fn only_real_headings_in_a_summary_are_escaped() {
+        assert_eq!(
+            section("#123 is broken\n#tag\n####### seven\n# one\n  ## two\n###"),
+            "#123 is broken\n#tag\n####### seven\n\\# one\n  \\## two\n\\###\n\n"
+        );
+    }
 
     #[test]
     fn slugs() {

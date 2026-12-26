@@ -243,6 +243,7 @@ pub(super) fn is_usable_id(id: &str) -> bool {
         && id
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        && !super::create::is_reserved(&id.to_ascii_lowercase())
 }
 
 /// Where the `repos` list is among the front matter lines.
@@ -455,13 +456,14 @@ completed: 2026-12-30        # set when archived
     fn only_ids_fit_for_a_branch_and_a_file_name_count() {
         let id = |id: &str| Doc::parse(format!("---\nid: {id}\n---\n").as_bytes()).id;
         let longest = "a".repeat(32);
-        for good in ["k3f9x2", "7", "GFS-12_b", &longest] {
+        for good in ["k3f9x2", "7", "GFS-12_b", "console", &longest] {
             assert_eq!(id(good).as_deref(), Some(good));
         }
         assert_eq!(id("'k3f9x2' # mine").as_deref(), Some("k3f9x2"));
         let long = "a".repeat(33);
         for bad in [
-            "-a", "_a", "a b", "a/b", "a.b", "../a", "é1", "a:b", "\"\"", &long,
+            "-a", "_a", "a b", "a/b", "a.b", "../a", "é1", "a:b", "\"\"", "con", "NUL", "Com1",
+            &long,
         ] {
             assert_eq!(id(bad), None, "{bad}");
         }

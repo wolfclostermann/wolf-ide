@@ -217,7 +217,7 @@ There is no ticket table in the MVP. (Later: GitHub issues in the same table sha
 
 **Ids** go into branch names (§3.2) and lock file names (§3.4), so an id written by hand is kept only
 if it is 1 to 32 characters, all ASCII letters, digits, `-` or `_`, and starts with a letter or
-digit. Any other counts as missing and is replaced. Ids that differ only in case are duplicates.
+digit, and it isn't a Windows device name such as `con`. Any other counts as missing and is replaced. Ids that differ only in case are duplicates.
 
 - A file without an id is given one once it has been left alone for 3 s, since a save may still be
   under way; at most five files per poll.
@@ -236,8 +236,9 @@ digit. Any other counts as missing and is replaced. Ids that differ only in case
 
 - A new task's priority is the project's highest plus one, so it comes last of those that have one.
 - Without repos the file says `repos: []`. Repo names can't contain `:`.
-- Lines of the summary that start with `#`, `` ``` `` or `~~~` get a leading `\`, so that they
-  don't start a heading or a code block.
+- Lines of the summary that would start a heading or a code block get a leading `\`. `#123` is
+  not a heading and stays as typed.
+- A crash while writing can leave a `.wi-<uuid>.tmp` file behind. It is ignored, and not deleted.
 
 ### 3.2 Task worktrees
 
