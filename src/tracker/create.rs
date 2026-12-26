@@ -1,8 +1,8 @@
 //! New projects and tasks, in the format of SPEC §3.1. Each gets its own new folder; nothing
 //! existing is written to.
 
-use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
+use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
@@ -90,13 +90,7 @@ impl Tracker {
     }
 
     fn unused_id(&self) -> String {
-        new_id(
-            &self
-                .files
-                .values()
-                .filter_map(|c| c.doc.id.clone())
-                .collect(),
-        )
+        new_id(&self.ids())
     }
 }
 
@@ -138,14 +132,17 @@ fn write_new(path: &Path, content: &[u8]) -> Result<()> {
     match fs::hard_link(&tmp.0, path) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Err(e).with_context(context),
-        // A file system without hard links.
-        Err(_) => OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(path)
-            .and_then(|mut f| f.write_all(content))
-            .with_context(context),
+        Err(_) => move_new(&tmp.0, path).with_context(context),
     }
+}
+
+/// Move `tmp` to `path`, on a file system without hard links. Nobody else has reason to write a
+/// file into the folder just made, so looking first is enough.
+fn move_new(tmp: &Path, path: &Path) -> io::Result<()> {
+    if fs::symlink_metadata(path).is_ok() {
+        return Err(io::ErrorKind::AlreadyExists.into());
+    }
+    fs::rename(tmp, path)
 }
 
 /// Lower-case ASCII letters, digits and `-`, at most [`SLUG_MAX`]; `empty` if nothing is left.
@@ -336,6 +333,18 @@ mod tests {
         assert_eq!(fs::read_to_string(old).unwrap(), "mine");
         assert!(write_new(&task.path, b"other").is_err());
         assert!(fs::read_to_string(&task.path).unwrap().contains("# Do it"));
+    }
+
+    #[test]
+    fn without_hard_links_a_new_file_is_moved_into_place() {
+        let tmp = TempDir::new();
+        let path = tmp.0.join("TASK.md");
+        let content = TempFile::write(&path, b"new").unwrap();
+        move_new(&content.0, &path).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"new");
+        let other = TempFile::write(&path, b"other").unwrap();
+        assert!(move_new(&other.0, &path).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"new");
     }
 
     #[test]

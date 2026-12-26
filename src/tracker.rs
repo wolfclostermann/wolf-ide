@@ -12,11 +12,12 @@ mod create;
 mod edit;
 mod parse;
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::hash_map::Entry;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
 use uuid::Uuid;
 
@@ -26,6 +27,18 @@ pub use parse::{Doc, Progress, Repo, expand_path};
 
 const PROJECT_FILE: &str = "PROJECT.md";
 const TASK_FILE: &str = "TASK.md";
+
+/// How long a file must have been left alone before its stamp is trusted and it may be given an
+/// id. Two writes in quick succession can leave the same mtime (it moves in ticks, of 2 s on FAT),
+/// and a file just touched may be in the middle of a save: replacing it then would lose what the
+/// other program has yet to write.
+const SETTLE: Duration = Duration::from_secs(3);
+
+/// How long to wait before trying again to give an id to a file that refused one.
+const RETRY: Duration = Duration::from_secs(10);
+
+/// The most ids given in one poll. Each costs some 30 ms on Windows, and the caller waits.
+const IDS_PER_POLL: usize = 5;
 
 /// A project: its folder, its PROJECT.md and its tasks in display order.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -58,6 +71,11 @@ type Stamp = (u64, Option<SystemTime>);
 struct Cached {
     /// The stamp of the content in `doc`; `None` if the file has to be read again.
     stamp: Option<Stamp>,
+    /// Whether the file had been left alone for [`SETTLE`] when it was read. If not, it is read
+    /// again at the next poll, whatever its stamp.
+    settled: bool,
+    /// Not to be given an id before this.
+    retry: Option<Instant>,
     /// The last good content; empty if the file was never read.
     doc: Doc,
 }
@@ -68,6 +86,20 @@ struct Listing {
     files: BTreeMap<PathBuf, Option<Stamp>>,
     /// Folders that couldn't be listed: what was known below them is kept.
     unlisted: Vec<PathBuf>,
+}
+
+fn stamp(md: &fs::Metadata) -> Stamp {
+    (md.len(), md.modified().ok())
+}
+
+/// Whether a file with this stamp has been left alone for [`SETTLE`]. An mtime well in the future
+/// counts as left alone, since the next write will change it.
+fn is_settled(stamp: Option<Stamp>) -> bool {
+    let now = SystemTime::now();
+    stamp.and_then(|(_, modified)| modified).is_some_and(|m| {
+        let apart = now.duration_since(m).unwrap_or_else(|e| e.duration());
+        apart >= SETTLE
+    })
 }
 
 impl Listing {
@@ -85,8 +117,16 @@ impl Listing {
         let mut folders = Vec::new();
         for entry in entries {
             match entry {
-                Ok(entry) if entry.path().is_dir() => folders.push(entry.path()),
-                Ok(_) => {}
+                Ok(entry) => {
+                    // The type comes with the listing; only a link needs another look.
+                    let path = entry.path();
+                    if entry
+                        .file_type()
+                        .is_ok_and(|t| t.is_dir() || (t.is_symlink() && path.is_dir()))
+                    {
+                        folders.push(path);
+                    }
+                }
                 Err(_) => self.unlisted.push(dir.to_path_buf()),
             }
         }
@@ -96,8 +136,7 @@ impl Listing {
     fn file(&mut self, path: PathBuf) {
         match fs::metadata(&path) {
             Ok(md) if md.is_file() => {
-                self.files
-                    .insert(path, Some((md.len(), md.modified().ok())));
+                self.files.insert(path, Some(stamp(&md)));
             }
             Ok(_) => {}
             Err(e) if is_absent(&e) => {}
@@ -144,7 +183,7 @@ impl Tracker {
     }
 
     /// Bring the view up to date, giving ids to files that lack one. Reads only files whose
-    /// mtime or length changed. True if [`Tracker::projects`] changed.
+    /// mtime or length changed, or that changed a moment ago. True if [`Tracker::projects`] changed.
     pub fn poll(&mut self) -> bool {
         let listing = self.list();
         let before = self.files.len();
@@ -180,16 +219,21 @@ impl Tracker {
     fn refresh(&mut self, path: &Path, stamp: Option<Stamp>) -> bool {
         let new = !self.files.contains_key(path);
         let cached = self.files.entry(path.to_path_buf()).or_default();
-        if stamp.is_some() && cached.stamp == stamp {
+        if stamp.is_some() && cached.stamp == stamp && cached.settled {
             return false;
         }
+        let settled = is_settled(stamp);
         let Ok(bytes) = fs::read(path) else {
             // Retried at the next poll; the last good content stays.
             cached.stamp = None;
             return new;
         };
         let doc = Doc::parse(&bytes);
+        if cached.stamp != stamp {
+            cached.retry = None;
+        }
         cached.stamp = stamp;
+        cached.settled = settled;
         let changed = new || doc != cached.doc;
         cached.doc = doc;
         changed
@@ -198,36 +242,64 @@ impl Tracker {
     /// Give an id to each file without one, and a new one to each file whose id belongs to a
     /// path sorting before it. True if any file's content changed.
     fn assign_ids(&mut self) -> bool {
-        let mut taken: HashSet<String> = self
-            .files
-            .values()
-            .filter_map(|c| c.doc.id.clone())
-            .collect();
-        let mut owned = HashSet::new();
+        let mut taken = self.ids();
+        let mut owners: HashMap<String, &Path> = HashMap::new();
         let mut needy = Vec::new();
         for (path, cached) in &self.files {
-            let owns = matches!(&cached.doc.id, Some(id) if owned.insert(id.clone()));
-            // A file that can't be read now is left alone.
-            if !owns && cached.stamp.is_some() {
-                needy.push((path.clone(), cached.doc.id.clone()));
+            let owner = cached
+                .doc
+                .id
+                .as_ref()
+                .and_then(|id| match owners.entry(id_key(id)) {
+                    Entry::Occupied(owner) => Some(owner.get().to_path_buf()),
+                    Entry::Vacant(free) => {
+                        free.insert(path);
+                        None
+                    }
+                });
+            let owns = cached.doc.id.is_some() && owner.is_none();
+            // A file that can't be read now, or may be in the middle of a save, is left alone.
+            let ready = cached.stamp.is_some()
+                && cached.settled
+                && cached.retry.is_none_or(|at| at <= Instant::now());
+            if !owns && ready {
+                needy.push((path.clone(), cached.doc.id.clone(), owner));
             }
         }
         let mut changed = false;
-        for (path, seen) in needy {
+        for (path, seen, owner) in needy.into_iter().take(IDS_PER_POLL) {
+            let Some(cached) = self.files.get_mut(&path) else {
+                continue;
+            };
+            // Tried again later if this fails; forgotten once the file changes.
+            cached.retry = Some(Instant::now() + RETRY);
+            // One file reached by two paths, through a link: a new id would be the other's too.
+            let same_file = |owner: PathBuf| matches!((fs::canonicalize(owner), fs::canonicalize(&path)), (Ok(a), Ok(b)) if a == b);
+            if owner.is_some_and(same_file) {
+                continue;
+            }
+            // Touched since it was read: left to the next poll.
+            if fs::metadata(&path).ok().map(|md| stamp(&md)) != cached.stamp {
+                continue;
+            }
             let new = new_id(&taken);
             taken.insert(new.clone());
-            // A failure is retried at the next poll, since the file still has no id of its own.
             // Another instance may have got there first: what the file says now is what counts.
-            let _ = apply(&path, &Edit::Id { seen, new });
-            let stamp = fs::metadata(&path)
-                .ok()
-                .map(|md| (md.len(), md.modified().ok()));
-            if let Some(cached) = self.files.get_mut(&path) {
-                cached.stamp = None;
+            if apply(&path, &Edit::Id { seen, new }).is_ok() {
+                cached.settled = false;
+                let stamp = fs::metadata(&path).ok().map(|md| stamp(&md));
+                changed |= self.refresh(&path, stamp);
             }
-            changed |= self.refresh(&path, stamp);
         }
         changed
+    }
+
+    /// Every id in use, as [`id_key`].
+    fn ids(&self) -> HashSet<String> {
+        self.files
+            .values()
+            .filter_map(|c| c.doc.id.as_deref().map(id_key))
+            .collect()
     }
 
     /// The projects from the files, sorted. An id shared with an earlier path (because it
@@ -250,7 +322,7 @@ impl Tracker {
                 continue;
             };
             let mut doc = cached.doc.clone();
-            if doc.id.as_ref().is_some_and(|id| !owned.insert(id.clone())) {
+            if doc.id.as_ref().is_some_and(|id| !owned.insert(id_key(id))) {
                 doc.id = None;
             }
             let slug = folder_name(folder);
@@ -309,6 +381,11 @@ fn order(doc: &Doc, slug: &str) -> (bool, Option<u32>, String, String) {
     )
 }
 
+/// What two ids are compared by: they name files, and Windows ignores case there.
+fn id_key(id: &str) -> String {
+    id.to_ascii_lowercase()
+}
+
 /// A random id that isn't in `taken`: a letter, then five of a-z0-9.
 fn new_id(taken: &HashSet<String>) -> String {
     const CHARS: &[u8; 36] = b"abcdefghijklmnopqrstuvwxyz0123456789";
@@ -341,12 +418,20 @@ impl TempDir {
         TempDir(dir)
     }
 
+    /// A file last written an hour ago.
     fn write(&self, path: &str, content: impl AsRef<[u8]>) -> PathBuf {
         let path = self.0.join(path);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(&path, content).unwrap();
+        set_age(&path, Duration::from_secs(3600));
         path
     }
+}
+
+#[cfg(test)]
+fn set_age(path: &Path, age: Duration) {
+    let file = fs::OpenOptions::new().write(true).open(path).unwrap();
+    file.set_modified(SystemTime::now() - age).unwrap();
 }
 
 #[cfg(test)]
@@ -374,6 +459,250 @@ mod tests {
 
     fn task(id: &str, priority: &str, title: &str) -> String {
         format!("---\nid: {id}\n{priority}---\n# {title}\n")
+    }
+
+    /// A file that is there but can't be opened, until this is dropped.
+    struct Unreadable {
+        #[cfg(windows)]
+        _open: fs::File,
+        #[cfg(unix)]
+        path: PathBuf,
+    }
+
+    #[cfg(windows)]
+    impl Unreadable {
+        fn new(path: &Path) -> Unreadable {
+            use std::os::windows::fs::OpenOptionsExt;
+            let mut options = fs::OpenOptions::new();
+            Unreadable {
+                _open: options.read(true).share_mode(0).open(path).unwrap(),
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    impl Unreadable {
+        fn new(path: &Path) -> Unreadable {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(path, fs::Permissions::from_mode(0o000)).unwrap();
+            Unreadable { path: path.into() }
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for Unreadable {
+        fn drop(&mut self) {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&self.path, fs::Permissions::from_mode(0o644)).unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    fn link_folder(target: &Path, link: &Path) {
+        std::os::unix::fs::symlink(target, link).unwrap();
+    }
+
+    /// A junction: unlike a symbolic link, it needs no special rights.
+    #[cfg(windows)]
+    fn link_folder(target: &Path, link: &Path) {
+        let plain = |p: &Path| p.to_string_lossy().replace('/', "\\");
+        let made = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J", &plain(link), &plain(target)])
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{made:?}");
+    }
+
+    #[test]
+    fn a_file_in_the_middle_of_a_save_is_not_given_an_id() {
+        let tmp = TempDir::new();
+        let path = tmp.write("projects/p/tasks/a/TASK.md", "# Old\n");
+        // Another program has emptied the file and not yet written the new text.
+        let mut open = fs::File::create(&path).unwrap();
+        let mut tracker = Tracker::new(&tmp.0);
+        tracker.poll();
+        let text = "---\npriority: 1\n---\n# Precious\n";
+        io::Write::write_all(&mut open, text.as_bytes()).unwrap();
+        drop(open);
+        tracker.poll();
+        assert_eq!(fs::read_to_string(&path).unwrap(), text);
+
+        // Once it has been left alone, it gets one.
+        set_age(&path, SETTLE);
+        assert!(tracker.poll());
+        assert!(tracker.projects()[0].tasks[0].doc.id.is_some());
+        assert!(fs::read_to_string(&path).unwrap().contains("# Precious"));
+    }
+
+    #[test]
+    fn a_file_changed_after_it_was_read_waits_for_its_id() {
+        let tmp = TempDir::new();
+        let path = tmp.write("projects/p/tasks/a/TASK.md", "# Old\n");
+        let mut tracker = Tracker::new(&tmp.0);
+        let listing = tracker.list();
+        tracker.refresh(&path, listing.files[&path]);
+        fs::write(&path, "").unwrap();
+        assert!(!tracker.assign_ids());
+        assert_eq!(fs::read(&path).unwrap(), b"");
+    }
+
+    #[test]
+    fn a_change_within_the_same_tick_is_seen() {
+        let tmp = TempDir::new();
+        let path = tmp.write("projects/p/tasks/a/TASK.md", task("taaaaa", "", "One"));
+        let now = SystemTime::now();
+        let touch = || {
+            let file = fs::OpenOptions::new().write(true).open(&path).unwrap();
+            file.set_modified(now).unwrap();
+        };
+        touch();
+        let mut tracker = Tracker::new(&tmp.0);
+        tracker.poll();
+        // Same length, same mtime: another instance's id over this one's, say.
+        fs::write(&path, task("tbbbbb", "", "Two")).unwrap();
+        touch();
+        assert!(tracker.poll());
+        let shown = &tracker.projects()[0].tasks[0].doc;
+        assert_eq!(
+            (shown.id.as_deref(), &*shown.title),
+            (Some("tbbbbb"), "Two")
+        );
+    }
+
+    #[test]
+    fn a_settled_file_is_not_read_again() {
+        let tmp = TempDir::new();
+        let path = tmp.write("projects/p/tasks/a/TASK.md", task("taaaaa", "", "One"));
+        let mut tracker = Tracker::new(&tmp.0);
+        tracker.poll();
+        // Seen only if it is read: the stamp says nothing changed.
+        let modified = fs::metadata(&path).unwrap().modified().unwrap();
+        fs::write(&path, task("taaaaa", "", "Two")).unwrap();
+        let file = fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.set_modified(modified).unwrap();
+        drop(file);
+        assert!(!tracker.poll());
+    }
+
+    #[test]
+    fn a_linked_folder_shares_its_id_and_is_not_rewritten() {
+        let tmp = TempDir::new();
+        let path = tmp.write("projects/p/tasks/a/TASK.md", "# A\n");
+        let tasks = tmp.0.join("projects").join("p").join("tasks");
+        link_folder(&tasks.join("a"), &tasks.join("b"));
+        let mut tracker = Tracker::new(&tmp.0);
+        tracker.poll();
+        let first = fs::read(&path).unwrap();
+        for _ in 0..3 {
+            for cached in tracker.files.values_mut() {
+                cached.retry = None;
+            }
+            set_age(&path, SETTLE);
+            tracker.poll();
+            assert_eq!(fs::read(&path).unwrap(), first);
+        }
+        let tasks = &tracker.projects()[0].tasks;
+        assert_eq!(tasks.len(), 2);
+        assert!(tasks[0].doc.id.is_some());
+        assert_eq!(tasks[1].doc.id, None);
+    }
+
+    #[test]
+    fn ids_that_differ_only_in_case_are_duplicates() {
+        let tmp = TempDir::new();
+        tmp.write("projects/p/tasks/a/TASK.md", task("My-Task", "", "A"));
+        let later = tmp.write("projects/p/tasks/b/TASK.md", task("my-task", "", "B"));
+        let mut tracker = Tracker::new(&tmp.0);
+        tracker.poll();
+        let tasks = &tracker.projects()[0].tasks;
+        assert_eq!(tasks[0].doc.id.as_deref(), Some("My-Task"));
+        assert!(is_id(tasks[1].doc.id.as_deref().unwrap()));
+        assert!(!fs::read_to_string(later).unwrap().contains("my-task"));
+    }
+
+    #[test]
+    fn an_id_that_cant_name_a_branch_is_replaced() {
+        let tmp = TempDir::new();
+        let path = tmp.write(
+            "projects/p/tasks/a/TASK.md",
+            task("../x y  # mine", "", "A"),
+        );
+        let mut tracker = Tracker::new(&tmp.0);
+        assert!(tracker.poll());
+        let id = tracker.projects()[0].tasks[0].doc.id.clone().unwrap();
+        assert!(is_id(&id), "{id}");
+        let want = task(&format!("{id}  # mine"), "", "A");
+        assert_eq!(fs::read_to_string(path).unwrap(), want);
+    }
+
+    #[test]
+    fn many_ids_are_given_over_several_polls() {
+        let tmp = TempDir::new();
+        for n in 0..IDS_PER_POLL + 1 {
+            tmp.write(&format!("projects/p/tasks/t{n}/TASK.md"), "# T\n");
+        }
+        let mut tracker = Tracker::new(&tmp.0);
+        let missing = |t: &Tracker| {
+            let tasks = &t.projects()[0].tasks;
+            tasks.iter().filter(|t| t.doc.id.is_none()).count()
+        };
+        tracker.poll();
+        assert_eq!(missing(&tracker), 1);
+        tracker.poll();
+        assert_eq!(missing(&tracker), 0);
+    }
+
+    #[test]
+    fn instances_giving_ids_at_once_agree_and_then_leave_the_files_alone() {
+        let tmp = TempDir::new();
+        let same = task("tsame1", "", "T");
+        let paths: Vec<PathBuf> = (0..4)
+            .map(|n| {
+                let text = if n < 2 { &same } else { "# T\r\nbody" };
+                tmp.write(&format!("projects/p/tasks/t{n}/TASK.md"), text)
+            })
+            .collect();
+        let mut trackers: Vec<Tracker> = (0..4).map(|_| Tracker::new(&tmp.0)).collect();
+        let start = std::sync::Barrier::new(trackers.len());
+        std::thread::scope(|scope| {
+            for tracker in &mut trackers {
+                scope.spawn(|| {
+                    start.wait();
+                    for _ in 0..3 {
+                        tracker.poll();
+                    }
+                });
+            }
+        });
+        let settle = |trackers: &mut [Tracker]| {
+            for path in &paths {
+                set_age(path, SETTLE);
+            }
+            for tracker in trackers {
+                for cached in tracker.files.values_mut() {
+                    cached.retry = None;
+                }
+                tracker.poll();
+            }
+        };
+        settle(&mut trackers);
+        settle(&mut trackers);
+        let read = || -> Vec<String> {
+            let read = |p| fs::read_to_string(p).unwrap();
+            paths.iter().map(read).collect()
+        };
+        let before = read();
+        settle(&mut trackers);
+        assert_eq!(read(), before);
+        assert_eq!(before[0], same);
+        for (n, text) in before.iter().enumerate() {
+            assert_eq!(text.matches("id: ").count(), 1, "{text}");
+            assert!(text.ends_with(if n < 2 { "# T\n" } else { "# T\r\nbody" }));
+        }
+        for tracker in &trackers {
+            assert_eq!(tracker.projects(), trackers[0].projects());
+            assert_eq!(tracker.ids().len(), 4);
+        }
     }
 
     #[test]
@@ -490,14 +819,12 @@ mod tests {
         let mut tracker = Tracker::new(&tmp.0);
         tracker.poll();
 
-        // A read that fails: here, because the file has gone since it was listed.
-        fs::remove_file(&path).unwrap();
-        assert!(!tracker.refresh(&path, None), "kept");
-        assert_eq!(tracker.files[&path].doc.title, "Good");
-        assert_eq!(tracker.files[&path].stamp, None, "to be read again");
-
         fs::write(&path, task("taaaaa", "", "Better")).unwrap();
-        tracker.poll();
+        let closed = Unreadable::new(&path);
+        assert!(!tracker.poll(), "kept");
+        assert_eq!(titles(&tracker.projects()[0].tasks), ["Good"]);
+        drop(closed);
+        assert!(tracker.poll());
         assert_eq!(titles(&tracker.projects()[0].tasks), ["Better"]);
     }
 
@@ -571,6 +898,8 @@ mod tests {
         #[allow(clippy::permissions_set_readonly_false)] // Only so the folder can be removed.
         permissions.set_readonly(false);
         fs::set_permissions(&locked, permissions).unwrap();
+        assert!(!tracker.poll(), "not tried again at every poll");
+        tracker.files.get_mut(&locked).unwrap().retry = Some(Instant::now());
         assert!(tracker.poll(), "given an id once it can be");
         assert!(tracker.projects()[0].tasks[1].doc.id.is_some());
     }

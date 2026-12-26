@@ -87,6 +87,8 @@ impl TempFile {
             .with_context(context)?;
         let tmp = TempFile(path.clone());
         file.write_all(bytes).with_context(context)?;
+        // Else a power cut after the rename could leave the name with no content behind it.
+        file.sync_all().with_context(context)?;
         Ok(tmp)
     }
 }
@@ -119,7 +121,7 @@ fn edited(old: &[u8], edit: &Edit) -> Result<Change> {
     let number = |p: &u32| p.to_string();
     let (same, seen) = match edit {
         Edit::Id { seen, new } => {
-            let now = parse::scalar(front, "id");
+            let now = parse::id(front);
             (now.as_ref() == Some(new), now == *seen)
         }
         Edit::Priority { seen, new } => {
@@ -132,6 +134,10 @@ fn edited(old: &[u8], edit: &Edit) -> Result<Change> {
             (now.as_ref() == Some(new), now == *seen)
         }
         Edit::Repos { seen, new } => {
+            let list = front.iter().find_map(|l| parse::field(l, "repos"));
+            if list.is_some_and(|f| parse::is_open_list(f.value)) {
+                bail!("`repos` is a [ ] list over several lines");
+            }
             let now = parse::repos(front);
             (now == *new, now == *seen)
         }
@@ -183,41 +189,45 @@ fn set(
         .find_map(|(i, line)| Some((i + 1, parse::field(line, key)?)));
     match found {
         Some((at, field)) => {
-            let line = with_value(&field, value);
-            replace_line(&mut out[at], &line);
+            set_value(&mut out[at], &field, value);
         }
         None => out.insert(insert, format!("{key}: {value}{eol}").into_bytes()),
     }
 }
 
-/// The field's line with another value, its spacing and comment kept.
-fn with_value(field: &parse::Field, value: &str) -> String {
+/// Give the `field` of `line` another value, keeping its spacing, its comment and the line end.
+fn set_value(line: &mut Vec<u8>, field: &parse::Field, value: &str) {
     let parse::Field {
         head,
         gap,
         value: old,
         tail,
     } = field;
-    if old.is_empty() && !tail.is_empty() {
-        format!("{head} {value}  {tail}")
+    let start = if old.is_empty() && !tail.is_empty() {
+        format!("{head} {value}  ")
     } else if value.is_empty() {
-        format!("{head}{tail}")
+        head.to_string()
     } else {
         let gap = if gap.is_empty() { " " } else { gap };
-        format!("{head}{gap}{value}{tail}")
-    }
+        format!("{head}{gap}{value}")
+    };
+    let end = raw_len(line, head.len() + gap.len() + old.len());
+    line.splice(..end, start.into_bytes());
 }
 
-/// Put `text` in place of the line's, keeping its line end.
-fn replace_line(line: &mut Vec<u8>, text: &str) {
-    let end = if line.ends_with(b"\r\n") {
-        line.len() - 2
-    } else if line.ends_with(b"\n") {
-        line.len() - 1
-    } else {
-        line.len()
-    };
-    line.splice(..end, text.bytes());
+/// How many bytes of `line` the first `len` bytes of its text ([`parse::text`]) stand for: a
+/// sequence that isn't UTF-8 has become one U+FFFD there.
+fn raw_len(line: &[u8], mut len: usize) -> usize {
+    let mut raw = 0;
+    for chunk in line.utf8_chunks() {
+        let valid = chunk.valid().len();
+        if len <= valid {
+            break;
+        }
+        raw += valid + chunk.invalid().len();
+        len = len.saturating_sub(valid + char::REPLACEMENT_CHARACTER.len_utf8());
+    }
+    raw + len
 }
 
 /// Replace the items of `repos`. An entry that stays keeps its line, comment and all; comment and
@@ -236,10 +246,12 @@ fn set_repos(
         &line[..line.len() - line.trim_start().len()]
     });
     let mut chunks = Vec::new();
+    let mut unused: Vec<_> = items.iter().collect();
     for repo in new {
-        let kept = items
+        let kept = unused
             .iter()
-            .find(|item| parse::repo(&front[item.start]).as_ref() == Some(repo));
+            .position(|item| parse::repo(&front[item.start]).as_ref() == Some(repo))
+            .map(|n| unused.remove(n));
         chunks.push(match kept {
             // Line 0 of the file is the opening fence.
             Some(item) => out[item.start + 1..item.end + 1].concat(),
@@ -275,7 +287,7 @@ fn set_repos(
     if let Some(field) = parse::field(&front[found.key], "repos") {
         // `repos: []` or `[a]` is rewritten; a plain `repos:` only if the list is now empty.
         if !field.value.is_empty() || !empty.is_empty() {
-            replace_line(&mut out[found.key + 1], &with_value(&field, empty));
+            set_value(&mut out[found.key + 1], &field, empty);
         }
     }
     Ok(())
@@ -303,7 +315,13 @@ fn quoted(value: &str) -> Result<String> {
     if plain {
         return Ok(value.to_string());
     }
-    match ['"', '\''].into_iter().find(|&q| !value.contains(q)) {
+    // In YAML a backslash (a Windows path) is itself only within single quotes.
+    let quotes = if value.contains('\\') {
+        ['\'', '"']
+    } else {
+        ['"', '\'']
+    };
+    match quotes.into_iter().find(|&q| !value.contains(q)) {
         Some(q) => Ok(format!("{q}{value}{q}")),
         None => bail!("has both kinds of quote: {value:?}"),
     }
@@ -366,6 +384,123 @@ mod tests {
             fs::read(path).unwrap(),
             b"---\npriority: 2\n---\n# caf\xe9\n"
         );
+
+        // Also on the line that is edited, before and after the value's end.
+        let path = tmp.write(
+            "TASK.md",
+            b"---\ncompleted: \xe9\xffx\xe9  # caf\xe9\r\n---\n",
+        );
+        let edit = Edit::Completed {
+            seen: Some("\u{fffd}\u{fffd}x\u{fffd}".into()),
+            new: "now".into(),
+        };
+        assert_eq!(apply(&path, &edit).unwrap(), Outcome::Written);
+        assert_eq!(
+            fs::read(path).unwrap(),
+            b"---\ncompleted: now  # caf\xe9\r\n---\n"
+        );
+    }
+
+    #[test]
+    fn mixed_line_ends_are_kept() {
+        assert_eq!(
+            written(
+                "---\r\npriority: 2\nid: a\r\n---\n# T\r\n\n---\npriority: 2",
+                &priority(Some(2), 1)
+            ),
+            "---\r\npriority: 1\nid: a\r\n---\n# T\r\n\n---\npriority: 2"
+        );
+    }
+
+    /// Every short name and path made of the characters that mean something is read back as it
+    /// was written, or refused.
+    #[test]
+    fn values_are_read_back_as_written() {
+        let mut values = vec![String::new()];
+        let mut from = 0;
+        for _ in 0..4 {
+            let to = values.len();
+            for n in from..to {
+                for c in " \"'#:[],-\\a".chars() {
+                    values.push(format!("{}{c}", values[n]));
+                }
+            }
+            from = to;
+        }
+        let mut written = 0;
+        for value in &values {
+            for repo in [
+                repo(value, None),
+                repo(value, Some("C:\\a b")),
+                repo("a", Some(value)),
+            ] {
+                if let Ok(text) = item_text(&repo) {
+                    let doc = format!("---\nrepos:\n  - {text}\n---\n");
+                    assert_eq!(super::parse::repos_of(&doc), [repo], "{doc}");
+                    written += 1;
+                }
+            }
+            if let Ok(text) = quoted(value) {
+                let doc = parse::Doc::parse(format!("---\ncompleted: {text} # c\n---").as_bytes());
+                assert_eq!(doc.completed.as_ref(), Some(value));
+                written += 1;
+            }
+            // Whatever a file says, reading and editing it doesn't panic.
+            for field in ["repos", "priority", "completed"] {
+                let old = format!("---\n{field}:{value}\n- {value}\n---\n");
+                let doc = parse::Doc::parse(old.as_bytes());
+                let _ = edited(old.as_bytes(), &priority(doc.priority, 7));
+                let edit = Edit::Repos {
+                    seen: doc.repos,
+                    new: vec![super::tests::repo("z", None)],
+                };
+                let _ = edited(old.as_bytes(), &edit);
+            }
+        }
+        assert!(written > values.len());
+        assert_eq!(quoted(r"C:\my #1").unwrap(), r"'C:\my #1'");
+    }
+
+    #[test]
+    fn a_repo_listed_twice_keeps_both_lines() {
+        let before = "---\nrepos:\n  - a # one\n  - a # two\n---\n";
+        let a = repo("a", None);
+        let edit = Edit::Repos {
+            seen: vec![a.clone(), a.clone()],
+            new: vec![a.clone(), a, repo("b", None)],
+        };
+        assert_eq!(
+            written(before, &edit),
+            before.replace("two\n", "two\n  - b\n")
+        );
+    }
+
+    /// On Windows, a program can hold a file open in a way that forbids replacing it.
+    #[cfg(windows)]
+    #[test]
+    fn a_file_held_open_is_an_error_and_untouched() {
+        use std::os::windows::fs::OpenOptionsExt;
+        const SHARE_READ_WRITE: u32 = 1 | 2;
+        let tmp = TempDir::new();
+        let path = tmp.write("TASK.md", "---\npriority: 2\n---\n");
+        let mut options = OpenOptions::new();
+        let open = options.read(true).share_mode(SHARE_READ_WRITE).open(&path);
+        assert!(apply(&path, &priority(Some(2), 1)).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"---\npriority: 2\n---\n");
+        assert_eq!(fs::read_dir(&tmp.0).unwrap().count(), 1);
+        drop(open);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_stays_a_link() {
+        let tmp = TempDir::new();
+        let real = tmp.write("real/TASK.md", "---\npriority: 2\n---\n");
+        let link = tmp.0.join("TASK.md");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        apply(&link, &priority(Some(2), 1)).unwrap();
+        assert!(fs::symlink_metadata(&link).unwrap().is_symlink());
+        assert_eq!(fs::read(&real).unwrap(), b"---\npriority: 1\n---\n");
     }
 
     #[test]
@@ -526,6 +661,14 @@ mod tests {
             assert!(apply(&path, &priority(None, 1)).is_err());
             assert_eq!(fs::read(&path).unwrap(), content);
         }
+        let content = "---\nrepos: [\n  a\n]\n---\n";
+        let path = tmp.write("TASK.md", content);
+        let repos = Edit::Repos {
+            seen: Vec::new(),
+            new: vec![repo("b", None)],
+        };
+        assert!(apply(&path, &repos).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), content);
         let path = tmp.write("TASK.md", "---\n---\n");
         let newline = Edit::Completed {
             seen: None,

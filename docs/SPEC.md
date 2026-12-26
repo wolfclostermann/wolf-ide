@@ -215,6 +215,30 @@ completed: 2026-12-30        # set when archived
 
 There is no ticket table in the MVP. (Later: GitHub issues in the same table shape.)
 
+**Ids** go into branch names (§3.2) and lock file names (§3.4), so an id written by hand is kept only
+if it is 1 to 32 characters, all ASCII letters, digits, `-` or `_`, and starts with a letter or
+digit. Any other counts as missing and is replaced. Ids that differ only in case are duplicates.
+
+- A file without an id is given one once it has been left alone for 3 s, since a save may still be
+  under way; at most five files per poll.
+- A file that can't be given one (read-only, or held open by another program) is tried again every
+  10 s. Until then it shows no id, also where its own is a duplicate.
+- A folder reached twice through a link is one file with one id: the later path shows none.
+
+**Reading and editing:**
+
+- Files in UTF-16, or whose front matter is never closed, are listed but never edited, and get no id.
+  A `repos: [` list that goes on over several lines is not read, and can't be edited.
+- Whether a line still says what the user saw (§3.4) is judged by its value: a changed comment after
+  it is no conflict, and is kept.
+
+**New projects and tasks:**
+
+- A new task's priority is the project's highest plus one, so it comes last of those that have one.
+- Without repos the file says `repos: []`. Repo names can't contain `:`.
+- Lines of the summary that start with `#`, `` ``` `` or `~~~` get a leading `\`, so that they
+  don't start a heading or a code block.
+
 ### 3.2 Task worktrees
 
 All of a task's worktrees sit **together**, one per repo, named after the repo:

@@ -24,6 +24,7 @@ pub struct Progress {
 /// What a PROJECT.md or TASK.md says.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Doc {
+    /// Only an id that can be used (SPEC §3.1); any other counts as missing.
     pub id: Option<String>,
     pub priority: Option<u32>,
     pub repos: Vec<Repo>,
@@ -45,7 +46,7 @@ impl Doc {
         let body_start = match front(&texts) {
             Front::Closed(close) => {
                 let front = &texts[1..close];
-                doc.id = scalar(front, "id");
+                doc.id = id(front);
                 doc.priority = scalar(front, "priority").and_then(|p| p.parse().ok());
                 doc.build = scalar(front, "build");
                 doc.completed = scalar(front, "completed");
@@ -61,15 +62,19 @@ impl Doc {
     fn body(&mut self, lines: &[Cow<str>]) {
         let mut section = "";
         let mut summary = Vec::new();
-        let mut fenced = false;
+        let mut fence: Option<Fence> = None;
         for line in lines {
             let line: &str = line;
             self.body.push_str(line);
             self.body.push('\n');
             let trimmed = line.trim_start();
-            if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
-                fenced = !fenced;
-            } else if !fenced {
+            if let Some(open) = &fence {
+                if open.closed_by(trimmed) {
+                    fence = None;
+                }
+            } else if let Some(open) = Fence::opened_by(trimmed) {
+                fence = Some(open);
+            } else {
                 if let Some(title) = line.strip_prefix("# ") {
                     if self.title.is_empty() {
                         self.title = title.trim().to_string();
@@ -94,6 +99,24 @@ impl Doc {
             }
         }
         self.summary = summary.join("\n").trim().to_string();
+    }
+}
+
+/// The start of a code block: its character and how many of them.
+struct Fence(char, usize);
+
+impl Fence {
+    fn opened_by(line: &str) -> Option<Fence> {
+        let c = line.chars().next().filter(|c| matches!(c, '`' | '~'))?;
+        let rest = line.trim_start_matches(c);
+        let count = line.len() - rest.len();
+        // ```code``` within a line is not a block.
+        (count >= 3 && !(c == '`' && rest.contains(c))).then_some(Fence(c, count))
+    }
+
+    fn closed_by(&self, line: &str) -> bool {
+        let rest = line.trim_start_matches(self.0);
+        line.len() - rest.len() >= self.1 && rest.trim().is_empty()
     }
 }
 
@@ -194,7 +217,12 @@ fn value_len(rest: &str) -> usize {
 fn unquote(value: &str) -> &str {
     ['"', '\'']
         .iter()
-        .find_map(|&q| value.strip_prefix(q)?.strip_suffix(q))
+        .find_map(|&q| {
+            value
+                .strip_prefix(q)?
+                .strip_suffix(q)
+                .filter(|v| !v.contains(q))
+        })
         .unwrap_or(value)
 }
 
@@ -202,6 +230,19 @@ fn unquote(value: &str) -> &str {
 pub(super) fn scalar(front: &[Cow<str>], key: &str) -> Option<String> {
     let value = unquote(front.iter().find_map(|l| field(l, key))?.value);
     (!value.is_empty()).then(|| value.to_string())
+}
+
+/// The `id`, if it can be used in a branch name and a file name.
+pub(super) fn id(front: &[Cow<str>]) -> Option<String> {
+    scalar(front, "id").filter(|id| is_usable_id(id))
+}
+
+pub(super) fn is_usable_id(id: &str) -> bool {
+    id.len() <= 32
+        && id.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
 /// Where the `repos` list is among the front matter lines.
@@ -268,18 +309,51 @@ pub(super) fn repos(front: &[Cow<str>]) -> Vec<Repo> {
         return Vec::new();
     };
     let inline = field(&front[found.key], "repos").map_or("", |f| f.value);
+    if is_open_list(inline) {
+        return Vec::new();
+    }
     if !inline.is_empty() {
         let list = inline
             .strip_prefix('[')
             .and_then(|l| l.strip_suffix(']'))
             .unwrap_or(inline);
-        return list.split(',').filter_map(|i| entry(i.trim())).collect();
+        return split_list(list)
+            .into_iter()
+            .filter_map(|i| entry(i.trim()))
+            .collect();
     }
     found
         .items
         .iter()
         .filter_map(|item| repo(&front[item.start]))
         .collect()
+}
+
+/// A `[` list that goes on over the next lines, which isn't read.
+pub(super) fn is_open_list(inline: &str) -> bool {
+    inline.starts_with('[') && !inline.ends_with(']')
+}
+
+/// `list` at its commas, those inside quotes left alone.
+fn split_list(list: &str) -> Vec<&str> {
+    let mut items = Vec::new();
+    let mut start = 0;
+    let mut quote = None;
+    for (i, c) in list.char_indices() {
+        let before = list[start..i].trim_start();
+        if quote.is_some() {
+            if quote == Some(c) {
+                quote = None;
+            }
+        } else if matches!(c, '"' | '\'') && (before.is_empty() || before.ends_with(": ")) {
+            quote = Some(c);
+        } else if c == ',' {
+            items.push(&list[start..i]);
+            start = i + 1;
+        }
+    }
+    items.push(&list[start..]);
+    items
 }
 
 #[cfg(test)]
@@ -369,11 +443,54 @@ completed: 2026-12-30        # set when archived
     }
 
     #[test]
+    fn code_blocks_end_only_at_their_own_fence() {
+        let doc = Doc::parse(
+            b"## Progress\n````md\n```\n- [ ] no\n~~~\n````\n- [x] yes\n```a``` inline\n- [ ] yes\n\
+              ~~~\n- [ ] no\n~~~ x\n- [ ] no\n",
+        );
+        assert_eq!(doc.progress, Progress { done: 1, total: 2 });
+    }
+
+    #[test]
+    fn only_ids_fit_for_a_branch_and_a_file_name_count() {
+        let id = |id: &str| Doc::parse(format!("---\nid: {id}\n---\n").as_bytes()).id;
+        let longest = "a".repeat(32);
+        for good in ["k3f9x2", "7", "GFS-12_b", &longest] {
+            assert_eq!(id(good).as_deref(), Some(good));
+        }
+        assert_eq!(id("'k3f9x2' # mine").as_deref(), Some("k3f9x2"));
+        let long = "a".repeat(33);
+        for bad in [
+            "-a", "_a", "a b", "a/b", "a.b", "../a", "é1", "a:b", "\"\"", &long,
+        ] {
+            assert_eq!(id(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn quotes_around_parts_of_a_value_are_kept() {
+        let build = |v: &str| Doc::parse(format!("---\nbuild: {v}\n---\n").as_bytes()).build;
+        assert_eq!(build("'a # b' # c").as_deref(), Some("a # b"));
+        assert_eq!(build("\"a b\" \"c\"").as_deref(), Some("\"a b\" \"c\""));
+        assert_eq!(build("cargo test: x#y").as_deref(), Some("cargo test: x#y"));
+    }
+
+    #[test]
     fn lists_in_other_shapes() {
         let repos = |front: &str| Doc::parse(format!("---\n{front}\n---\n").as_bytes()).repos;
         assert_eq!(repos("repos: []"), []);
         assert_eq!(repos("repos:"), []);
         assert_eq!(repos("repos: [a, b]").len(), 2);
+        assert_eq!(repos("repos: [\n  a,\n  b\n]"), []);
+        assert_eq!(
+            repos("repos: [a: 'C:\\x, y', \"b, c\", d's, e]"),
+            [
+                named("a", Some("C:\\x, y")),
+                named("b, c", None),
+                named("d's", None),
+                named("e", None),
+            ]
+        );
         assert_eq!(
             repos("repos:\n# c\n- a\n\n- \"b c\": 'C:\\x #1' # d\n    extra: 1\n-\nid: x\n- z"),
             [named("a", None), named("b c", Some("C:\\x #1"))]
