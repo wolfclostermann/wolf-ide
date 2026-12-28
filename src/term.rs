@@ -182,8 +182,14 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 
 impl Term {
     /// Spawn `command` (program and arguments) in `cwd` on a new PTY of `size`, with a screen
-    /// keeping `scrollback` lines.
-    pub fn spawn(cwd: &Path, command: &[String], size: Size, scrollback: usize) -> Result<Term> {
+    /// keeping `scrollback` lines. `env` is added to the environment it inherits.
+    pub fn spawn(
+        cwd: &Path,
+        command: &[String],
+        env: &[(&str, &str)],
+        size: Size,
+        scrollback: usize,
+    ) -> Result<Term> {
         let (program, args) = command
             .split_first()
             .ok_or_else(|| anyhow!("empty command"))?;
@@ -200,6 +206,9 @@ impl Term {
         cmd.env("COLORTERM", "truecolor");
         // So a nested Claude doesn't think it runs inside another session.
         cmd.env_remove("CLAUDECODE");
+        for (name, value) in env {
+            cmd.env(name, value);
+        }
 
         let child = pair
             .slave
@@ -331,21 +340,22 @@ impl Term {
 
     /// Kill the child and close the PTY on a background thread. Join the handle to be sure the
     /// child is gone (e.g. before the app exits); dropping a `Term` does the same detached.
-    pub fn close(mut self) -> Option<JoinHandle<()>> {
-        self.process.take().and_then(reap)
+    /// `until_gone` is dropped once the child is gone.
+    pub fn close(mut self, until_gone: impl Send + 'static) -> Option<JoinHandle<()>> {
+        self.process.take().and_then(|p| reap(p, until_gone))
     }
 }
 
 impl Drop for Term {
     fn drop(&mut self) {
         if let Some(p) = self.process.take() {
-            reap(p);
+            reap(p, ());
         }
     }
 }
 
 /// Kill, wait (no zombies), then close the PTY, all off the calling thread.
-fn reap(p: Process) -> Option<JoinHandle<()>> {
+fn reap(p: Process, until_gone: impl Send + 'static) -> Option<JoinHandle<()>> {
     let Process { mut child, master } = p;
     thread::Builder::new()
         .name("pty-reaper".into())
@@ -355,6 +365,7 @@ fn reap(p: Process) -> Option<JoinHandle<()>> {
                 let _ = child.kill();
             }
             let _ = child.wait();
+            drop(until_gone);
             drop(master);
         })
         .ok()
@@ -511,14 +522,21 @@ mod tests {
     fn spawns_a_real_process_and_sees_output_and_exit() {
         let cwd = std::env::current_dir().unwrap();
         let size = Size { rows: 10, cols: 40 };
-        let mut term = Term::spawn(&cwd, &command_line("echo hi-from-pty"), size, 100).unwrap();
+        // A variable given is there, beside the ones inherited.
+        let line = if cfg!(windows) {
+            "echo hi-from-%WI_TEST_VAR%"
+        } else {
+            "echo hi-from-$WI_TEST_VAR"
+        };
+        let env = [("WI_TEST_VAR", "pty")];
+        let mut term = Term::spawn(&cwd, &command_line(line), &env, size, 100).unwrap();
         wait_for(&mut term, "output and exit", |term| {
             term.poll_exit();
             term.status() == Status::Exited
                 && term.parser().screen().contents().contains("hi-from-pty")
         });
         assert!(term.output_seq() > 0);
-        if let Some(h) = term.close() {
+        if let Some(h) = term.close(()) {
             h.join().unwrap();
         }
     }
@@ -528,8 +546,14 @@ mod tests {
         let cwd = std::env::current_dir().unwrap();
         let size = Size { rows: 10, cols: 60 };
         // A program that echoes its input until killed.
-        let mut term =
-            Term::spawn(&cwd, &crate::platform::shell::echoing_program(), size, 100).unwrap();
+        let mut term = Term::spawn(
+            &cwd,
+            &crate::platform::shell::echoing_program(),
+            &[],
+            size,
+            100,
+        )
+        .unwrap();
         term.write(b"ping-123\r".to_vec());
         wait_for(&mut term, "echoed input", |term| {
             term.parser().screen().contents().contains("ping-123")
@@ -538,7 +562,7 @@ mod tests {
         assert_eq!(term.parser().screen().size(), (12, 70));
         term.poll_exit();
         assert_ne!(term.status(), Status::Exited);
-        let h = term.close().expect("a reaper thread");
+        let h = term.close(()).expect("a reaper thread");
         let start = Instant::now();
         h.join().unwrap();
         assert!(start.elapsed() < Duration::from_secs(5));

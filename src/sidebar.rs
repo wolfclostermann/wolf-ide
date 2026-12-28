@@ -67,12 +67,16 @@ pub struct Row {
     pub working: bool,
     /// The open workspace of an agent or task.
     pub workspace: Option<WorkspaceId>,
+    /// A task being opened.
+    pub opening: bool,
 }
 
 #[derive(Debug)]
 pub struct Sidebar {
     projects: Vec<Project>,
     open: Vec<Open>,
+    /// The ids of the tasks being opened.
+    opening: Vec<String>,
     folded: Vec<Key>,
     rows: Vec<Row>,
     /// Index into `rows`; `None` until something is selected.
@@ -90,6 +94,7 @@ impl Default for Sidebar {
         let mut sidebar = Sidebar {
             projects: Vec::new(),
             open: Vec::new(),
+            opening: Vec::new(),
             folded: Vec::new(),
             rows: Vec::new(),
             selected: None,
@@ -154,7 +159,15 @@ impl Sidebar {
         }
     }
 
-    /// The selected task with its project, for the preview.
+    /// The task with `id`, and its project.
+    pub fn task(&self, id: &str) -> Option<(&Project, &Task)> {
+        self.projects
+            .iter()
+            .flat_map(|p| p.tasks.iter().map(move |t| (p, t)))
+            .find(|(_, t)| t.doc.id.as_deref() == Some(id))
+    }
+
+    /// The selected task with its project.
     pub fn selected_task(&self) -> Option<(&Project, &Task)> {
         let Some(Entry::Task(key)) = &self.selected_row()?.entry else {
             return None;
@@ -190,6 +203,14 @@ impl Sidebar {
     pub fn set_open(&mut self, open: Vec<Open>) {
         if open != self.open {
             self.open = open;
+            self.rebuild();
+        }
+    }
+
+    /// Take the ids of the tasks being opened now.
+    pub fn set_opening(&mut self, opening: Vec<String>) {
+        if opening != self.opening {
+            self.opening = opening;
             self.rebuild();
         }
     }
@@ -346,6 +367,7 @@ impl Sidebar {
                 title: project.doc.title.clone(),
                 working: false,
                 workspace: None,
+                opening: false,
             });
             if folded {
                 continue;
@@ -361,6 +383,11 @@ impl Sidebar {
                     title: task.doc.title.clone(),
                     working: open.is_some_and(|o| o.working),
                     workspace: open.map(|o| o.id),
+                    opening: task
+                        .doc
+                        .id
+                        .as_ref()
+                        .is_some_and(|id| self.opening.contains(id)),
                 });
             }
         }
@@ -370,6 +397,7 @@ impl Sidebar {
             title: "Agents".to_string(),
             working: false,
             workspace: None,
+            opening: false,
         });
         // A workspace whose task the tracker doesn't list (yet) is still reachable.
         let listed = |id: &Option<String>| {
@@ -386,6 +414,7 @@ impl Sidebar {
                 title: open.name.clone(),
                 working: open.working,
                 workspace: Some(open.id),
+                opening: false,
             });
         }
         rows

@@ -11,7 +11,7 @@
 mod command;
 mod repo;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
@@ -184,6 +184,11 @@ impl Job {
     /// Whether every repo has its outcome.
     pub fn is_done(&self) -> bool {
         self.outcomes.iter().all(Option::is_some)
+    }
+
+    /// How many repos have their outcome, and how many there are.
+    pub fn progress(&self) -> (usize, usize) {
+        (self.outcomes().count(), self.outcomes.len())
     }
 
     /// The outcomes so far, in the order of the request's repos.

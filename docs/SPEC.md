@@ -316,7 +316,7 @@ merely inside one (a versioned home folder, say) is refused.
 ### 3.3 Data folder
 
 From `directories` (per OS). As clanker-wrangler §9: `config.toml`, `panes.json`,
-`sessions/<pane-key>.json`, `recent.toml`, `crash.log`; plus `builds/` (§6).
+`sessions/<pane-key>.json`, `recent.toml`, `crash.log`; plus `open/` (§3.4) and `builds/` (§6).
 
 Config sections: top level (`projects_root`, `scan_depth`, `command`, `restore_panes`,
 `scrollback`, default 10 000 lines), `[keys]`, `[layout]`, `[worktrees]` (`root`, `branch_prefix` = `wolf/`),
@@ -359,7 +359,16 @@ open any project or task.
 - **Task open elsewhere:** an instance with a task open holds an OS file lock on
   `<data>/open/<task-id>.<instance-id>.lock`. Opening a task that another instance has locked shows
   a warning, and a second confirmation opens it anyway. The OS drops the lock when a process dies,
-  so a file that can be locked is left over from a crash, and is deleted.
+  so a file that can be locked is left over from a crash, and is deleted. Details (`task_lock`):
+  - An instance takes its own lock first and then looks for others', so of two opening a task at
+    once at least one is warned. The lock goes once the task's Claude is gone, on closing and on
+    quitting.
+  - Opening any task clears the leftovers of all tasks, but only files named exactly
+    `<task-id>.<uuid>.lock` in that folder.
+  - The second `⏎` counts from 0.5 s after the last one (so a held key or a double press doesn't)
+    until 10 s after the warning. Later it warns again.
+  - If the lock can't be taken or the others' can't be read, whether the task is open elsewhere
+    isn't known: that gives the same warning, and a second `⏎` opens the task without a lock.
 - **Worktrees:** an instance locks `wi-worktrees.lock` in the repo's git folder while it creates one, and
   looks again once it has the lock. If creating one still fails because it now exists (made by
   another program), it looks again and reuses it. A worktree that git is still filling is waited for,
@@ -411,11 +420,11 @@ selection and scrollback; the mode and the notices are the app's.
   drawn, not while the window changes. Claude redraws its whole screen on every resize, and dragging
   a window edge gives many. The cost is one such redraw after switching, inside the resize grace
   window, so it doesn't count as work.
-- **Opening** one puts it after the others and shows it. If the command can't be started, or the
+- **Opening** one puts it after the others and shows it (a task's: §4.3 "Opening a task"). If the command can't be started, or the
   folder doesn't exist (`portable-pty` would silently use the home folder), nothing changes.
 - **Closing** one kills its process off the UI thread; the numbers of those after it move down. If
   it was shown, the one after it is shown, else the one before. The last one can't be closed: what
-  `wi` shows without any is **open**. Nothing in the UI opens or closes one yet.
+  `wi` shows without any is **open**. Nothing in the UI closes one yet.
 - A process that exits by itself leaves its pane, showing `exited`.
 - **Quitting** kills all of them at once and waits at most 2 s in total.
 
@@ -433,14 +442,14 @@ Settled when building it (`sidebar`, `sidebar_view`, `app::sidebar`; milestone 2
 - **Rows:** each project (`▾` unfolded, `▸` folded) with its tasks under it, both in tracker order
   (priority, then title), then the heading `Agents` and the open workspaces that are no task's,
   named after their folder. A task or agent has `●` while its orchestrator is working, else `○`
-  (also a task that isn't open); the workspace in the main pane has `◀` after its name. `!` and
+  (also a task that isn't open), and a task being opened has `◌`; the workspace in the main pane has `◀` after its name. `!` and
   `✓ all done` wait for attention flags (milestone 5). Long names are cut with `…`. Projects start
   unfolded, and folding lasts until `wi` quits.
 - **Selection:** follows its project or task by id (by file while it has none) through tracker
   changes. If it goes, the one now at that place is selected; a task moved into a folded project
   selects the project. The first time the sidebar is focused it selects the workspace shown.
 - **`⏎`:** folds or unfolds a project; shows an open agent or task and focuses the main pane;
-  on a task that isn't open it only says so (opening is step 8).
+  opens a task that isn't open, or whose Claude has exited (below).
 - **Preview:** while the sidebar is focused in COMMAND and a task that isn't open is selected, the
   main pane shows its title, project, priority, repos, progress and the text of TASK.md, cut at
   the bottom (no scrolling, and no Markdown rendering beyond bold headings). The orchestrator
@@ -450,9 +459,36 @@ Settled when building it (`sidebar`, `sidebar_view`, `app::sidebar`; milestone 2
   over the left of the panes only while focused in COMMAND, so no PTY is resized by focusing it.
 - **Tracker:** `tracker.dir` is polled every 2 s on a thread of its own (`tracker::watch`); the
   screen is redrawn when the rows or the preview change. A missing folder isn't created.
-- **Config:** `config.toml` is loaded at start, and its warnings show together as one notice.
+- **Config:** `config.toml` is loaded at start, and its warnings show as notices, one by one.
   `command` replaces `claude` (the session arguments are added to it); `WI_COMMAND` replaces the
   whole command line.
+
+**Opening a task** (`app::open_task`; milestone 2, step 8). `⏎` on a task that isn't open here:
+
+1. Reads its TASK.md and PROJECT.md afresh. A task without an id has to wait for one (§3.1).
+2. Takes its lock, or warns (§3.4).
+3. Makes sure of its worktrees in the background (§3.2). Meanwhile the row has `◌`, the status line
+   says `Opening “<title>”: 1/2 worktrees` before the key hints, and everything else can be used,
+   including opening other tasks. Another `⏎` on the task only says that it is being opened. There
+   is no way to cancel it except quitting.
+4. Reads the files again, writes the brief, starts Claude (§7.1) at the size of the main pane and
+   shows it, staying in COMMAND. If the user is in INSERT or the new-task form by then, it starts in
+   the background instead, with a notice giving its number, so that nothing typed ends up in it.
+
+- **Which task it is** goes by its id alone. Its title, folder and project may change while it is
+  being opened or is open; the worktrees stay where they were made.
+- **Some repos without a worktree:** it opens with the others, and a notice for each gives the
+  reason. **None:** it isn't opened, and the notices say why. **A task without repos** opens in its
+  tracker folder at once.
+- **Gone from the tracker** by the time the worktrees are there: not opened, and a notice says where
+  they are. They are left alone.
+- **If the brief can't be written** the task isn't opened, as Claude wouldn't know what it is for.
+  Without the session files (§7.3) it opens, as any agent does.
+- **Claude has exited:** `⏎` does all of this again, except for the lock, which is still held, and
+  the new Claude takes the workspace's place and number. It resumes the session that the old one was
+  in last (`/clear` and `/resume` included). It gets a new session if that one has no transcript
+  (nothing was ever said), if another workspace is in it, or if the old Claude was itself resuming
+  and ended before reporting a session. Other agents aren't started again.
 
 ### 4.4 Keys
 
@@ -479,7 +515,7 @@ and in INSERT they are typed as usual):
 | `j` / `k` | Next / previous within the focused column, wrapping: sidebar entries, or subagents as `s` / `S` (column order, collapsed rows included). Nothing while the main pane is focused |
 | `Ctrl-d` / `Ctrl-u` | Scroll the focused pane half its height down / up. In the sidebar, move the selection that far |
 | `g` / `G` | The focused pane's top / back to following the latest output. In the sidebar, the first / last entry |
-| `⏎` | In the sidebar, fold a project or show what is open (§4.3) |
+| `⏎` | In the sidebar, fold a project, or show or open a task (§4.3) |
 
 - **Focus colours:** in COMMAND the focused pane has a yellow border, be it the sidebar, the main
   pane or a subagent; in INSERT the main pane, which gets the typing, has a cyan one. All other
@@ -499,7 +535,7 @@ and in INSERT they are typed as usual):
 - The letters count only without Ctrl or Alt, and `d` / `u` only with Ctrl alone (not AltGr).
 - The status line's COMMAND hints list `q quit`, `N new task`, the mode keys, `hjkl` and
   scrolling first, since a narrow window cuts the end. While the sidebar is focused they give
-  `⏎ show/fold` and `g/G jump`. In COMMAND the session id is shown only in a window of 104
+  `⏎ open/fold` and `g/G jump`. In COMMAND the session id is shown only in a window of 104
   columns or more, so that in a narrower one the hints have the whole line.
 
 **`1`–`9`** show the workspace at that position (§4.2); a number without one does nothing. `wi` stays
@@ -666,7 +702,11 @@ scrolled Claude Code's prompt history instead of the pane.
   its screen as it was at the press (`Workspace::frozen_screen`), and for a drag in a subagent pane the
   column isn't polled. Both catch up at the release.
 - **Feedback.** A **notice** is a message in the bottom status line for 5 s, in place of the key
-  hints and the session id; a newer one replaces it. It and its expiry are part of the frame key, so showing and clearing each redraw. Copying a
+  hints and the session id. It and its expiry are part of the frame key, so showing and clearing each redraw.
+  Feedback on what was just done shows at once, and newer feedback replaces it. What mustn't be missed
+  (problems at start and with opening a task) is queued: one after another, 5 s each, with
+  `(+2 more)` while others wait. Feedback in between puts those off, and they then show in full. A
+  notice too long for the line is wrapped, over the lowest rows of the panes. Copying a
   non-empty selection shows `Copied N characters` (`Copied 1 character`; N counts characters, not
   bytes), and flashes the selected cells (reverse video, green) for 250 ms before they settle into
   the usual highlight; an empty copy shows nothing. A paste in COMMAND mode is still dropped, with
@@ -888,8 +928,13 @@ So `wi` sets that variable for every orchestrator it starts for a task. In a tas
 the repos' own settings, hooks included, don't apply.
 
 The brief goes in with `--append-system-prompt-file`, so its length and quoting don't depend on the
-command line. The flag works but `claude --help` doesn't list it as an option. An interactive start
-in a new folder may show Claude's trust prompt (not tested); `wi` leaves that to the user.
+command line. The flag works but `claude --help` doesn't list it as an option.
+
+**Trust prompt** (checked with an interactive 2.1.358 on Windows): a worktree of a repo that is trusted
+starts without one, wherever the worktree is. A new folder that is no such worktree shows `Trust this
+folder?`, with `No, exit` preselected. So it can come up for a task with several repos (its folder
+holds the worktrees but isn't one) or none, and for a repo Claude was never used in. `wi` leaves the
+answer to the user; after `No, exit`, `⏎` on the task starts Claude again.
 
 Settled for step 7 (`brief`):
 
@@ -924,7 +969,8 @@ Rewritten from clanker-wrangler §6.2 for projects and tasks, same structure:
   doesn't look for agents: the brief states the condition.
 
 If some of a task's repos fail to get a worktree, the task opens with the others: a notice gives the
-reason, and the brief names the repos that are missing (decided with the user; built in step 8).
+reason, and the brief names the repos that are missing with the reason, and tells Claude not to make
+the worktrees itself or use the main checkouts (decided with the user).
 
 The brief names the files and doesn't copy their summaries or notes. Each value from the tracker is
 kept to one line: line breaks and control characters become spaces.

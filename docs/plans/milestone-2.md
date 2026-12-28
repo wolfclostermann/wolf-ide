@@ -1,6 +1,7 @@
 # Milestone 2 plan: tracker and task worktrees
 
-**Status: agreed with the user on 2026-12-26.** `docs/SPEC.md` is the source of truth; the decisions
+**Status: agreed with the user on 2026-12-26; all steps are built (2026-12-28).** What is left are the
+hand tests at the end of "Tests". `docs/SPEC.md` is the source of truth; the decisions
 below are recorded there.
 
 **Goal:** pick a task in the sidebar, press `⏎`, and get an orchestrator in that task's own

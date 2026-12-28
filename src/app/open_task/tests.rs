@@ -1,0 +1,604 @@
+//! Real git repos with a local remote, and a script in place of Claude that writes down how it was
+//! started and then echoes what is typed. Everything is in a temporary folder.
+
+use std::fs;
+use std::path::Path;
+use std::time::SystemTime;
+
+use ratatui::Terminal;
+use ratatui::backend::TestBackend;
+use ratatui::crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+use ratatui::layout::Rect;
+
+use super::*;
+use crate::config::Config;
+use crate::git::tests::{Sandbox, run, text};
+use crate::platform::shell;
+use crate::session_hook;
+use crate::ui;
+
+const SCREEN: Rect = Rect::new(0, 0, 140, 30);
+const WAIT: Duration = Duration::from_secs(90);
+
+/// A project `Garden` with the repos `web` and `api`, and tasks in it.
+struct Fixture(Sandbox);
+
+impl Fixture {
+    /// Tasks are `(folder, repos)`; each has its folder's name as its id and title.
+    fn new(tasks: &[(&str, &[&str])]) -> Fixture {
+        let sandbox = Sandbox::new();
+        let f = Fixture(sandbox);
+        for repo in ["web", "api"] {
+            f.0.clone(repo);
+        }
+        let repos = ["web", "api"].map(|r| format!("  - {r}: {}\n", text(&f.0.repo(r))));
+        f.write(
+            "tracker/projects/garden/PROJECT.md",
+            &format!("---\nid: p1\nrepos:\n{}---\n# Garden\n", repos.concat()),
+        );
+        for (task, repos) in tasks {
+            f.task(task, task, repos);
+        }
+        f
+    }
+
+    fn path(&self, path: &str) -> PathBuf {
+        self.0.0.join(path)
+    }
+
+    fn write(&self, path: &str, content: &str) {
+        let path = self.path(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, content).unwrap();
+    }
+
+    fn task(&self, folder: &str, id: &str, repos: &[&str]) {
+        let repos: String = repos.iter().map(|r| format!("  - {r}\n")).collect();
+        self.write(
+            &format!("tracker/projects/garden/tasks/{folder}/TASK.md"),
+            &format!("---\nid: {id}\nrepos:\n{repos}---\n# {folder}\n"),
+        );
+    }
+
+    fn worktree(&self, path: &str) -> PathBuf {
+        self.path("w/garden").join(path)
+    }
+
+    /// The command standing in for Claude: it writes its arguments, folder, terminal size and
+    /// the variable to a new file in `starts`.
+    fn stub(&self) -> Vec<String> {
+        fs::create_dir_all(self.path("starts")).unwrap();
+        let starts = self.path("starts");
+        let var = brief::ENV.0;
+        if cfg!(windows) {
+            let starts = starts.display();
+            // Counted by folders made, as %RANDOM% is the same for all scripts of one second.
+            let script = format!(
+                "@echo off\r\nset N=0\r\n:next\r\nset /a N+=1 > nul\r\nset F={starts}\\%N%\r\n\
+                 mkdir \"%F%\" 2> nul || goto next\r\n\
+                 (echo args %*& echo env %{var}%& echo cwd %CD%& mode con) > \"%F%.tmp\"\r\n\
+                 ren \"%F%.tmp\" *.txt\r\ncmd.exe /d /q\r\n"
+            );
+            self.write("stub.cmd", &script);
+            let script = self.path("stub.cmd").display().to_string();
+            // `call` keeps cmd from taking the quotes off a path with a space.
+            ["cmd.exe", "/d", "/c", "call", &script]
+                .map(str::to_string)
+                .into()
+        } else {
+            let starts = text(&starts);
+            let script = format!(
+                "F='{starts}'/$$\n(echo \"args $*\"; echo \"env ${var}\"; echo \"cwd $(pwd)\"; \
+                 stty size) > \"$F.tmp\"\nmv \"$F.tmp\" \"$F.txt\"\nexec cat\n"
+            );
+            self.write("stub.sh", &script);
+            vec!["/bin/sh".into(), text(&self.path("stub.sh"))]
+        }
+    }
+
+    fn config(&self) -> Config {
+        let mut config = Config {
+            command: self.stub(),
+            ..Config::default()
+        };
+        config.worktrees.root = self.path("w");
+        config.tracker.dir = self.path("tracker");
+        config.projects_root = self.path("repos");
+        config
+    }
+
+    fn app(&self) -> App {
+        self.app_with(self.config())
+    }
+
+    /// In COMMAND with the sidebar focused, once it lists the tracker. Its first workspace is an
+    /// echoing program.
+    fn app_with(&self, config: Config) -> App {
+        // Claude's own folder is never looked at.
+        crate::session::tests::PROJECTS.set(Some(self.path("claude")));
+        let program = shell::echoing_program().join(" ");
+        let mut app = App::new(
+            &self.0.0,
+            SCREEN,
+            Launch::new_session(),
+            Some(&program),
+            config,
+            Some(&self.path("data")),
+        )
+        .unwrap();
+        // The tasks run the stub.
+        app.command_override = None;
+        app.watch_tracker(self.path("tracker"));
+        draw(&mut app);
+        until(&mut app, "the tracker", |app| {
+            !app.sidebar.projects().is_empty()
+        });
+        app.mode = Mode::Command;
+        app.focus_sidebar();
+        app
+    }
+
+    /// What the stub wrote on each start, once there are `n`.
+    fn starts(&self, n: usize) -> Vec<String> {
+        let deadline = Instant::now() + WAIT;
+        loop {
+            let mut files: Vec<_> = fs::read_dir(self.path("starts"))
+                .unwrap()
+                .flatten()
+                .filter(|e| e.path().extension().is_some_and(|e| e == "txt"))
+                .map(|e| (e.metadata().unwrap().modified().unwrap(), e.path()))
+                .collect();
+            if files.len() >= n {
+                files.sort();
+                return files
+                    .iter()
+                    .map(|(_, path)| String::from_utf8_lossy(&fs::read(path).unwrap()).into_owned())
+                    .collect();
+            }
+            assert!(Instant::now() < deadline, "{} of {n} starts", files.len());
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn files(&self, dir: &str) -> Vec<String> {
+        let Ok(entries) = fs::read_dir(self.path(dir)) else {
+            return Vec::new();
+        };
+        let names = entries.flatten();
+        names
+            .map(|e| e.file_name().into_string().unwrap())
+            .collect()
+    }
+
+    /// Checking out `repo` waits until [`Fixture::release`], and says that it does.
+    fn hold(&self, repo: &str) {
+        let filter = format!(
+            "echo x > '{}'; until [ -e '{}' ]; do sleep 0.05; done; cat",
+            text(&self.path("held")),
+            text(&self.path("go"))
+        );
+        let repo = self.0.repo(repo);
+        run(&repo, &["config", "filter.slow.smudge", &filter]);
+        fs::create_dir_all(repo.join(".git/info")).unwrap();
+        fs::write(repo.join(".git/info/attributes"), "* filter=slow\n").unwrap();
+    }
+
+    fn until_held(&self, app: &mut App) {
+        until(app, "git to start", |_| self.path("held").exists());
+    }
+
+    fn release(&self) {
+        fs::write(self.path("go"), "").unwrap();
+    }
+}
+
+/// Tick as the event loop does until `done`.
+fn until(app: &mut App, what: &str, done: impl Fn(&App) -> bool) {
+    let deadline = Instant::now() + WAIT;
+    while !done(app) {
+        assert!(
+            Instant::now() < deadline,
+            "no {what}; notice {:?}",
+            app.notice(Instant::now())
+        );
+        std::thread::sleep(Duration::from_millis(10));
+        app.tick();
+    }
+}
+
+fn opened(app: &mut App) {
+    until(app, "end of the opening", |app| app.openings.is_empty());
+}
+
+fn draw(app: &mut App) -> String {
+    let areas = app.areas(SCREEN);
+    let now = SystemTime::now();
+    app.layout_frame(&areas, now);
+    let mut terminal = Terminal::new(TestBackend::new(SCREEN.width, SCREEN.height)).unwrap();
+    terminal.draw(|f| ui::draw(f, app, &areas, now)).unwrap();
+    let buf = terminal.backend().buffer();
+    let row = |y| {
+        (0..SCREEN.width)
+            .map(|x| buf[(x, y)].symbol())
+            .collect::<String>()
+    };
+    let rows: Vec<String> = (0..SCREEN.height).map(row).collect();
+    rows.join("\n")
+}
+
+fn enter_at(app: &mut App, now: Instant) {
+    let key = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+    app.handle_event_at(Event::Key(key), now);
+}
+
+/// Select the task and press `Enter`.
+fn open(app: &mut App, id: &str) {
+    app.mode = Mode::Command;
+    app.focus_sidebar();
+    app.sidebar.select_task(id);
+    enter_at(app, Instant::now());
+}
+
+/// Every notice shown or waiting.
+fn notices(app: &App) -> Vec<String> {
+    notices_at(app, Instant::now())
+}
+
+fn notices_at(app: &App, mut now: Instant) -> Vec<String> {
+    let mut all = Vec::new();
+    while let Some(text) = app.notice(now) {
+        all.push(text.to_string());
+        now += crate::notice::LIFETIME;
+    }
+    all
+}
+
+fn finish(app: App) {
+    for h in app.close() {
+        h.join().unwrap();
+    }
+}
+
+fn brief_path(start: &str) -> PathBuf {
+    let args = start.lines().next().unwrap();
+    let (_, rest) = args.split_once("--append-system-prompt-file ").unwrap();
+    let end = rest.find(".brief.md").unwrap() + ".brief.md".len();
+    PathBuf::from(rest[..end].trim_start_matches('"'))
+}
+
+fn same(a: &Path, b: &Path) -> bool {
+    fs::canonicalize(a).unwrap() == fs::canonicalize(b).unwrap()
+}
+
+fn cwd(start: &str) -> PathBuf {
+    let line = start.lines().find_map(|l| l.strip_prefix("cwd ")).unwrap();
+    PathBuf::from(line.trim())
+}
+
+#[test]
+fn enter_opens_a_task_in_its_worktrees_with_its_brief() {
+    let f = Fixture::new(&[("sowing", &["web", "api"]), ("frost", &["api"])]);
+    let mut app = f.app();
+    open(&mut app, "sowing");
+    assert_eq!(app.workspaces.len(), 1, "git isn't waited for");
+    let drawn = draw(&mut app);
+    assert!(
+        drawn.contains("Opening \u{201c}sowing\u{201d}: "),
+        "{drawn}"
+    );
+    assert!(drawn.contains("◌ sowing"), "{drawn}");
+    // Once more doesn't start another.
+    enter_at(&mut app, Instant::now());
+    assert_eq!(app.openings.len(), 1);
+    assert_eq!(notices(&app), ["Still opening \u{201c}sowing\u{201d}"]);
+    opened(&mut app);
+
+    assert_eq!((app.workspaces.len(), app.shown), (2, 1), "it is shown");
+    assert!(!app.sidebar_focused());
+    assert_eq!(app.shown().task(), Some("sowing"));
+    let start = &f.starts(1)[0];
+    assert!(same(&cwd(start), &f.worktree("sowing")), "{start}");
+    assert!(start.contains("\nenv 1"), "{start}");
+    assert_eq!(start.matches("--add-dir").count(), 3, "{start}");
+    assert!(start.contains("--session-id"), "{start}");
+    assert!(start.contains("--settings"), "{start}");
+    // The size the pane is drawn at, from the start.
+    let size = app.areas.main_term_size();
+    for n in [size.rows, size.cols] {
+        assert!(start.contains(&n.to_string()), "{size:?} {start}");
+    }
+    let brief = fs::read_to_string(brief_path(start)).unwrap();
+    assert!(brief.contains("- Task: sowing"), "{brief}");
+    assert!(brief.contains("on branch `wolf/sowing/sowing`"), "{brief}");
+    assert!(brief.contains("- frost (uses api)"), "{brief}");
+    for repo in ["web", "api"] {
+        let file = f.worktree("sowing").join(repo).join("a.txt");
+        assert_eq!(fs::read_to_string(file).unwrap(), "one");
+    }
+    assert_eq!(f.files("data/open").len(), 1);
+    assert!(app.opening_text().is_none());
+
+    // It is open: `Enter` shows it, whatever it is called now.
+    app.show(0);
+    f.task("sowing", "sowing", &["web"]);
+    fs::rename(
+        f.path("tracker/projects/garden/tasks/sowing"),
+        f.path("tracker/projects/garden/tasks/renamed"),
+    )
+    .unwrap();
+    until(&mut app, "the new folder", |app| {
+        app.sidebar
+            .task("sowing")
+            .is_some_and(|(_, t)| t.slug == "renamed")
+    });
+    open(&mut app, "sowing");
+    assert_eq!((app.workspaces.len(), app.shown), (2, 1));
+    assert!(app.openings.is_empty());
+
+    finish(app);
+    assert_eq!(f.files("data/open"), [""; 0]);
+    assert_eq!(f.files("data/sessions"), [""; 0]);
+}
+
+#[test]
+fn a_task_opens_with_the_repos_that_have_a_worktree() {
+    let f = Fixture::new(&[("sowing", &["gone", "web", "lost"])]);
+    let mut app = f.app();
+    open(&mut app, "sowing");
+    opened(&mut app);
+    assert_eq!(app.shown().task(), Some("sowing"));
+    let start = &f.starts(1)[0];
+    assert!(same(&cwd(start), &f.worktree("sowing/web")), "{start}");
+    let brief = fs::read_to_string(brief_path(start)).unwrap();
+    assert!(brief.contains("- gone: PROJECT.md gives no"), "{brief}");
+    let notices = notices(&app);
+    assert_eq!(notices.len(), 2, "{notices:?}");
+    assert!(notices[0].starts_with("Opened \u{201c}sowing\u{201d} without gone: "));
+    assert!(notices[1].contains("without lost: "));
+    finish(app);
+}
+
+#[test]
+fn a_task_without_any_worktree_is_not_opened() {
+    let f = Fixture::new(&[("sowing", &["gone", "lost"])]);
+    let mut app = f.app();
+    open(&mut app, "sowing");
+    opened(&mut app);
+    assert_eq!(app.workspaces.len(), 1);
+    assert!(app.sidebar_focused());
+    let notices = notices(&app);
+    assert_eq!(notices.len(), 2, "{notices:?}");
+    assert!(notices[1].contains("\u{201c}sowing\u{201d} wasn't opened. No worktree for lost: "));
+    assert_eq!(f.files("data/open"), [""; 0], "the lock is released");
+    finish(app);
+}
+
+#[test]
+fn a_task_without_repos_opens_at_once_in_its_tracker_folder() {
+    let f = Fixture::new(&[("sowing", &[])]);
+    let mut config = f.config();
+    config.tracker.brief_agents = false;
+    let mut app = f.app_with(config);
+    open(&mut app, "sowing");
+    assert_eq!(app.shown().task(), Some("sowing"));
+    let start = &f.starts(1)[0];
+    let folder = f.path("tracker/projects/garden/tasks/sowing");
+    assert!(same(&cwd(start), &folder), "{start}");
+    assert!(!start.contains("--append-system-prompt-file"), "{start}");
+    assert!(start.contains("\nenv 1"), "{start}");
+    finish(app);
+}
+
+#[test]
+fn a_task_open_in_another_instance_needs_a_second_enter() {
+    let f = Fixture::new(&[("sowing", &[])]);
+    let mut app = f.app();
+    let other = TaskLock::take(&f.path("data/open"), "sowing", Uuid::new_v4()).unwrap();
+    app.sidebar.select_task("sowing");
+    let t0 = Instant::now();
+    let at = |ms| t0 + Duration::from_millis(ms);
+    enter_at(&mut app, t0);
+    assert!(app.notice(t0).unwrap().contains("is open in another wi"));
+    // A held key isn't an answer, nor is one long after.
+    for ms in (400..2000).step_by(400) {
+        enter_at(&mut app, at(ms));
+    }
+    enter_at(&mut app, at(20_000));
+    assert_eq!(app.workspaces.len(), 1);
+    assert!(app.notice(at(20_000)).unwrap().contains("in another wi"));
+    assert_eq!(f.files("data/open").len(), 1, "ours is let go meanwhile");
+    enter_at(&mut app, at(21_000));
+    assert_eq!(app.notice(at(21_000)), None, "it has its answer");
+    assert_eq!(app.shown().task(), Some("sowing"));
+    assert_eq!(f.files("data/open").len(), 2);
+    drop(other);
+    finish(app);
+    assert_eq!(f.files("data/open"), [""; 0]);
+}
+
+#[test]
+fn what_cannot_be_written_is_said_and_only_the_brief_stops_it() {
+    let f = Fixture::new(&[("sowing", &[])]);
+    let mut app = f.app();
+    // The data folder can't be made.
+    f.write("a file", "");
+    app.data = Some(f.path("a file"));
+    app.sidebar.select_task("sowing");
+    let t0 = Instant::now();
+    let later = t0 + Duration::from_secs(1);
+    enter_at(&mut app, t0);
+    let warning = app.notice(t0).unwrap();
+    assert!(warning.contains("may be open in another wi"), "{warning}");
+    enter_at(&mut app, later);
+    assert_eq!(app.workspaces.len(), 1);
+    let why = app.notice(later).unwrap();
+    assert!(why.contains("its brief can't be written"), "{why}");
+
+    app.config.tracker.brief_agents = false;
+    enter_at(&mut app, later);
+    let later = later + Duration::from_secs(1);
+    enter_at(&mut app, later);
+    assert_eq!(app.shown().task(), Some("sowing"));
+    let all = notices_at(&app, later);
+    assert!(
+        all.iter().any(|n| n.starts_with("Can't follow /clear")),
+        "{all:?}"
+    );
+    finish(app);
+}
+
+/// End the shown task's program and wait for that to be noticed.
+fn exit(app: &mut App) {
+    app.shown().term().write(shell::end_echoing_program());
+    until(app, "exit", |app| {
+        app.shown().term().status() == Status::Exited
+    });
+}
+
+#[test]
+fn enter_on_a_task_whose_claude_has_exited_starts_it_again() {
+    let f = Fixture::new(&[("sowing", &["web"]), ("frost", &[])]);
+    let mut app = f.app();
+    open(&mut app, "sowing");
+    opened(&mut app);
+    f.starts(1);
+    let first = app.shown().launch().session_id;
+    open(&mut app, "frost");
+    app.show(1);
+    exit(&mut app);
+
+    // Claude never wrote a transcript, so there is nothing to resume.
+    open(&mut app, "sowing");
+    assert_eq!(app.workspaces.len(), 3);
+    opened(&mut app);
+    assert_eq!((app.workspaces.len(), app.shown), (3, 1), "in its place");
+    assert_ne!(app.shown().term().status(), Status::Exited);
+    let second = app.shown().launch().clone();
+    assert!(second.session_id != first && !second.resume);
+    f.starts(3);
+    assert_eq!(f.files("data/open").len(), 2, "still locked");
+
+    // With one it is resumed, also after a `/clear` that wasn't polled yet.
+    let cleared = Uuid::new_v4();
+    f.write(&format!("claude/x/{cleared}.jsonl"), "{}");
+    let key = brief_path(
+        f.starts(3)
+            .iter()
+            .find(|s| s.contains(&second.session_id.to_string()))
+            .unwrap(),
+    );
+    let report = PathBuf::from(key.to_str().unwrap().replace(".brief.md", ".json"));
+    exit(&mut app);
+    let input = format!(r#"{{"session_id":"{cleared}"}}"#);
+    session_hook::record(input.as_bytes(), &report).unwrap();
+    open(&mut app, "sowing");
+    opened(&mut app);
+    let third = app.shown().launch().clone();
+    assert_eq!((third.session_id, third.resume), (cleared, true));
+    let starts = f.starts(4);
+    assert!(
+        starts
+            .iter()
+            .any(|s| s.contains(&format!("--resume {cleared}"))),
+        "{starts:?}"
+    );
+
+    // It ends without having reported a session: resuming doesn't work, so not again.
+    exit(&mut app);
+    open(&mut app, "sowing");
+    opened(&mut app);
+    assert!(!app.shown().launch().resume);
+    f.starts(5);
+    finish(app);
+    assert_eq!(f.files("data/open"), [""; 0]);
+}
+
+#[test]
+fn two_tasks_on_one_repo_open_at_once() {
+    let f = Fixture::new(&[("sowing", &["web"]), ("frost", &["web", "api"])]);
+    let mut app = f.app();
+    open(&mut app, "sowing");
+    open(&mut app, "frost");
+    assert_eq!(app.openings.len(), 2);
+    assert!(app.opening_text().unwrap().contains("2 tasks"));
+    opened(&mut app);
+    assert_eq!(app.workspaces.len(), 3, "{:?}", notices(&app));
+    let starts = f.starts(2);
+    for path in ["sowing/web", "frost"] {
+        assert!(starts.iter().any(|s| same(&cwd(s), &f.worktree(path))));
+    }
+    let branch = |path| run(&f.worktree(path), &["symbolic-ref", "--short", "HEAD"]);
+    assert_eq!(branch("sowing/web"), "wolf/sowing/sowing");
+    assert_eq!(branch("frost/web"), "wolf/frost/frost");
+    finish(app);
+}
+
+#[test]
+fn quitting_during_a_checkout_does_not_wait_for_it() {
+    let f = Fixture::new(&[("sowing", &["web"])]);
+    f.hold("web");
+    let mut app = f.app();
+    open(&mut app, "sowing");
+    f.until_held(&mut app);
+    let start = Instant::now();
+    finish(app);
+    assert!(start.elapsed() < Duration::from_secs(10));
+    assert_eq!(f.files("data/open"), [""; 0]);
+    f.release();
+
+    // The checkout goes on, and the next wi uses it.
+    let mut app = f.app();
+    open(&mut app, "sowing");
+    opened(&mut app);
+    assert_eq!(app.shown().task(), Some("sowing"), "{:?}", notices(&app));
+    let file = f.worktree("sowing/web/a.txt");
+    assert_eq!(fs::read_to_string(file).unwrap(), "one");
+    finish(app);
+}
+
+#[test]
+fn a_task_that_goes_or_moves_while_it_is_opened() {
+    let f = Fixture::new(&[("sowing", &["web"]), ("frost", &["web"])]);
+    f.hold("web");
+    let mut app = f.app();
+    open(&mut app, "sowing");
+    f.until_held(&mut app);
+    open(&mut app, "frost");
+    let folder = |name: &str| f.path("tracker/projects/garden/tasks").join(name);
+    // Unlike the tracker, which hasn't looked again yet, this is noticed at once.
+    fs::remove_dir_all(folder("frost")).unwrap();
+    fs::rename(folder("sowing"), folder("reaping")).unwrap();
+    f.release();
+    opened(&mut app);
+    assert_eq!(app.workspaces.len(), 2);
+    assert_eq!(app.shown().task(), Some("sowing"));
+    let start = &f.starts(1)[0];
+    assert!(same(&cwd(start), &f.worktree("sowing/web")), "{start}");
+    let brief = fs::read_to_string(brief_path(start)).unwrap();
+    assert!(brief.contains("reaping"), "{brief}");
+    let all = notices(&app);
+    assert_eq!(all.len(), 1, "{all:?}");
+    assert!(all[0].contains("\u{201c}frost\u{201d} wasn't opened: it is no longer in the tracker"));
+    assert!(all[0].contains("Its worktrees are in"));
+    assert_eq!(f.files("data/open").len(), 1);
+    finish(app);
+}
+
+#[test]
+fn what_is_typed_meanwhile_stays_in_its_pane() {
+    let f = Fixture::new(&[("sowing", &["web"])]);
+    f.hold("web");
+    let mut app = f.app();
+    open(&mut app, "sowing");
+    f.until_held(&mut app);
+    app.mode = Mode::Insert;
+    f.release();
+    opened(&mut app);
+    assert_eq!((app.workspaces.len(), app.shown), (2, 0));
+    assert_eq!(
+        notices(&app),
+        ["Opened \u{201c}sowing\u{201d} in the background, as number 2"]
+    );
+    assert_ne!(app.workspaces[1].term().status(), Status::Exited);
+    finish(app);
+}

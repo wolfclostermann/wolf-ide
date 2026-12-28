@@ -27,6 +27,13 @@ pub struct Worktree {
     pub branch: Option<String>,
 }
 
+/// One of the task's repos that has no worktree.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Missing {
+    pub repo: String,
+    pub why: String,
+}
+
 /// The task being opened.
 #[derive(Clone, Copy, Debug)]
 pub struct Input<'a> {
@@ -36,6 +43,8 @@ pub struct Input<'a> {
     /// `<worktrees root>/<project-slug>/<task-slug>`, which holds the worktrees.
     pub worktree_dir: &'a Path,
     pub worktrees: &'a [Worktree],
+    /// The repos that failed to get one.
+    pub missing: &'a [Missing],
     /// `tracker.brief_agents`.
     pub brief_agents: bool,
     /// Whether `wi run` exists, so the brief can ask for builds to go through it.
@@ -181,8 +190,21 @@ its Notes.
         show(&task.path),
     ));
 
+    if !input.missing.is_empty() {
+        out.push_str(
+            "\nThese repos of the task have no worktree, so they are not part of this session. The \
+             user has been told, and opening the task again tries again. Don't create the worktrees \
+             yourself or work in the main checkouts instead; if you need one of these repos, tell \
+             the user.\n\n",
+        );
+        for m in input.missing {
+            out.push_str(&format!("- {}: {}\n", line(&m.repo), line(&m.why)));
+        }
+    }
     if input.worktrees.is_empty() {
-        out.push_str("\nThis task has no repos.\n");
+        if input.missing.is_empty() {
+            out.push_str("\nThis task has no repos.\n");
+        }
         return;
     }
     out.push_str(&format!(
@@ -275,6 +297,7 @@ mod tests {
         root: PathBuf,
         project: Project,
         worktrees: Vec<Worktree>,
+        missing: Vec<Missing>,
     }
 
     impl Fixture {
@@ -318,6 +341,7 @@ mod tests {
                 root,
                 project,
                 worktrees,
+                missing: Vec::new(),
             }
         }
 
@@ -336,6 +360,7 @@ mod tests {
                 task: &self.project.tasks[0],
                 worktree_dir: &self.worktree_dir(),
                 worktrees: &self.worktrees,
+                missing: &self.missing,
                 brief_agents,
                 wi_run,
             })
@@ -409,6 +434,25 @@ mod tests {
         }
         assert!(!brief.contains("Shed plans"), "shares no repo: {brief}");
         assert!(!brief.contains("- Sowing calendar"), "itself: {brief}");
+    }
+
+    #[test]
+    fn repos_without_a_worktree_are_named_with_the_reason() {
+        let mut f = Fixture::new(&["planner-web"]);
+        assert!(!f.brief().contains("no worktree"));
+        f.missing = vec![Missing {
+            repo: "seed-db".to_string(),
+            why: "its main checkout\ndoesn't exist".to_string(),
+        }];
+        let brief = f.brief();
+        assert!(
+            brief.contains("\n- seed-db: its main checkout doesn't exist\n"),
+            "{brief}"
+        );
+        assert!(brief.contains("- planner-web: `"), "{brief}");
+        // One worktree is left, so it starts inside that.
+        let start = f.start_with(true, false).unwrap();
+        assert_eq!(start.cwd, f.worktrees[0].path);
     }
 
     #[test]

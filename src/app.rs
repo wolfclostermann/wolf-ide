@@ -4,11 +4,12 @@
 
 mod form;
 mod mouse;
+mod open_task;
 mod sidebar;
 mod workspace;
 
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -35,7 +36,9 @@ use crate::tracker::watch::Watch;
 use crate::ui;
 
 use form::FormState;
-use workspace::{Effect, Scroll};
+use open_task::{Confirm, Opening};
+use uuid::Uuid;
+use workspace::{Effect, Scroll, Start};
 pub use workspace::{Workspace, WorkspaceId};
 
 /// How long to wait for input before the next tick.
@@ -78,9 +81,11 @@ pub struct FrameKey {
     pub mode: Mode,
     /// Double-tap Ctrl is available, which the key hints depend on.
     pub double_tap: bool,
-    /// Which status-line notice is showing (`None`: none), so one appearing, being replaced and
-    /// expiring each redraw.
-    pub notice: Option<u64>,
+    /// Which status-line notice is showing and how many wait (`None`: none), so one appearing,
+    /// being replaced and expiring each redraw.
+    pub notice: Option<(u64, usize)>,
+    /// Bumped when the opening of a task moves on.
+    pub opening_seq: u64,
     /// Bumped when the sidebar's rows, selection, scrolling or preview change.
     pub sidebar_seq: u64,
     pub sidebar_focused: bool,
@@ -132,6 +137,17 @@ pub struct App {
     form: Option<FormState>,
     /// Forms opened so far.
     form_count: u64,
+    /// `WI_COMMAND`, which replaces the orchestrator's command.
+    command_override: Option<String>,
+    /// The data folder, if there is one: session files, briefs and locks.
+    data: Option<PathBuf>,
+    /// This instance, in the names of its lock files (SPEC §3.4).
+    instance: Uuid,
+    /// The tasks being opened, whose worktrees are being made.
+    openings: Vec<Opening>,
+    opening_seq: u64,
+    /// The task that a warning was given for, which another `Enter` opens anyway.
+    confirm: Option<Confirm>,
 }
 
 impl App {
@@ -143,6 +159,7 @@ impl App {
         launch: Launch,
         command_override: Option<&str>,
         config: Config,
+        data: Option<&Path>,
     ) -> Result<App> {
         let mut app = App {
             workspaces: Vec::new(),
@@ -164,6 +181,12 @@ impl App {
             tracker: None,
             form: None,
             form_count: 0,
+            command_override: command_override.map(str::to_string),
+            data: data.map(Path::to_path_buf),
+            instance: Uuid::new_v4(),
+            openings: Vec::new(),
+            opening_seq: 0,
+            confirm: None,
         };
         app.open(cwd, launch, command_override)?;
         Ok(app)
@@ -178,19 +201,23 @@ impl App {
         command_override: Option<&str>,
     ) -> Result<WorkspaceId> {
         let id = WorkspaceId(self.next_id);
-        let size = self.areas.main_term_size();
-        let (workspace, warning) =
-            Workspace::open(id, cwd, size, launch, command_override, &self.config)?;
+        let start = Start {
+            cwd,
+            size: self.areas.main_term_size(),
+            launch,
+            command_override,
+            config: &self.config,
+            data: self.data.as_deref(),
+            task: None,
+        };
+        let (workspace, warning) = Workspace::open(id, start)?;
         self.next_id += 1;
-        if !self.workspaces.is_empty() {
-            self.leave_shown();
-        }
         self.workspaces.push(workspace);
-        self.shown = self.workspaces.len() - 1;
+        self.show(self.workspaces.len() - 1);
         self.sidebar_focused = false;
         self.refresh_sidebar();
         if let Some(warning) = warning {
-            self.notices.show(warning, Instant::now());
+            self.notices.queue(warning, Instant::now());
         }
         Ok(id)
     }
@@ -276,8 +303,9 @@ impl App {
         self.closing.retain(|reaper| !reaper.is_finished());
         self.refresh_sidebar();
         self.poll_form(now);
+        self.poll_openings(now);
         if let Some(thread) = panics::take_new() {
-            self.notices.show(
+            self.notices.queue(
                 format!("Internal error in {thread}: a pane may be stuck, details on quit"),
                 now,
             );
@@ -298,18 +326,21 @@ impl App {
         std::mem::take(&mut self.to_terminal)
     }
 
-    /// Show what went wrong while starting, keeping a notice already there.
-    pub fn show_warnings(&mut self, mut warnings: Vec<String>, now: Instant) {
-        if warnings.is_empty() {
-            return;
+    /// Show each of these, one after another.
+    pub fn show_warnings(&mut self, warnings: Vec<String>, now: Instant) {
+        for warning in warnings {
+            self.notices.queue(warning, now);
         }
-        warnings.extend(self.notices.text(now).map(str::to_string));
-        self.notices.show(warnings.join(" · "), now);
     }
 
     /// The status-line notice to show at `now`.
     pub fn notice(&self, now: Instant) -> Option<&str> {
         self.notices.text(now)
+    }
+
+    /// How many notices follow the one shown at `now`.
+    pub fn notices_waiting(&self, now: Instant) -> usize {
+        self.notices.waiting(now)
     }
 
     /// Whether double-tap Ctrl toggles the mode: on unless the terminal is known not to report
@@ -360,6 +391,7 @@ impl App {
             mode: self.mode,
             double_tap: self.double_tap_enabled(),
             notice: self.notices.key(now),
+            opening_seq: self.opening_seq,
             sidebar_seq: self.sidebar.seq(),
             sidebar_focused: self.sidebar_focused,
             form: self.form().map(|f| (self.form_count, f.seq())),
@@ -549,7 +581,8 @@ impl App {
     }
 
     /// Kill every orchestrator, all at once, and stop following the tracker. The returned handles,
-    /// including those of workspaces closed just before, finish once their process is gone.
+    /// including those of workspaces closed just before, finish once their process is gone. Tasks
+    /// being opened are given up: a git command under way still finishes (`git::Job`).
     pub fn close(self) -> Vec<JoinHandle<()>> {
         let mut closing = self.closing;
         closing.extend(self.tracker.map(Watch::stop));
@@ -654,6 +687,7 @@ mod tests {
             clocks: 0,
             view_seq: 0,
             notice: None,
+            opening_seq: 0,
             flash: false,
             double_tap: true,
             sidebar_seq: 0,
@@ -678,6 +712,7 @@ mod tests {
             Launch::new_session(),
             Some(&program),
             Config::default(),
+            None,
         )
         .unwrap();
         app.layout_frame(&ui::layout(screen), SystemTime::now());
@@ -738,6 +773,7 @@ mod tests {
             Launch::new_session(),
             Some(&program),
             Config::default(),
+            None,
         )
         .unwrap();
         app.layout_frame(&ui::layout(screen), SystemTime::now());

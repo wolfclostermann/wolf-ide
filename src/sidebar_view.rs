@@ -59,7 +59,9 @@ pub fn draw(
 
 fn row_line(row: &Row, shown: bool, width: usize) -> Line<'static> {
     let status = || {
-        if row.working {
+        if row.opening {
+            Span::styled("◌ ", Style::new().fg(Color::Yellow))
+        } else if row.working {
             Span::styled("● ", Style::new().fg(Color::Green))
         } else {
             Span::styled("○ ", dim())

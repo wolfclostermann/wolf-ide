@@ -2,12 +2,10 @@
 //!
 //! Milestone 2 (docs/SPEC.md §9) is being built. `app` can hold several workspaces, each a `claude`
 //! orchestrator on a PTY with the subagent column replaying its subagents' transcripts live, and a
-//! sidebar listing the tracker's projects and tasks, where `N` creates a task. Nothing opens a second
-//! workspace yet.
+//! sidebar listing the tracker's projects and tasks, where `N` creates a task and `Enter` opens one
+//! in worktrees of its own.
 
 mod app;
-#[allow(dead_code)]
-// Nothing uses it until a task can be opened (milestone 2).
 mod brief;
 mod cli;
 mod clipboard;
@@ -16,7 +14,6 @@ mod clipboard;
 mod config;
 mod form;
 mod form_view;
-#[allow(dead_code)] // Nothing uses it until tasks can be opened (milestone 2, step 8).
 mod git;
 mod input;
 mod keys;
@@ -32,6 +29,7 @@ mod sidebar;
 mod sidebar_view;
 mod subagent;
 mod subagent_view;
+mod task_lock;
 mod term;
 #[allow(dead_code, unused_imports)]
 // Editing waits for the panes that change tasks (milestone 3 on).
@@ -83,8 +81,9 @@ fn main() -> anyhow::Result<()> {
     let (cols, rows) = terminal::size().context("reading the terminal size")?;
     let command_override = std::env::var(session::COMMAND_ENV).ok();
 
-    let loaded = match config::data_dir() {
-        Some(dir) => config::load(&dir),
+    let data = config::data_dir();
+    let loaded = match &data {
+        Some(dir) => config::load(dir),
         None => config::Loaded {
             config: Config::default(),
             warnings: vec!["No data folder: using the default settings".to_string()],
@@ -99,6 +98,7 @@ fn main() -> anyhow::Result<()> {
         launch,
         command_override.as_deref(),
         loaded.config,
+        data.as_deref(),
     )?;
     app.show_warnings(loaded.warnings, Instant::now());
     app.watch_tracker(tracker_dir);

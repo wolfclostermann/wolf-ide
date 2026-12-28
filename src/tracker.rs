@@ -26,7 +26,7 @@ use uuid::Uuid;
 
 pub use create::{Created, is_reserved};
 pub use edit::{Edit, Outcome, apply};
-pub use parse::{Doc, Progress, Repo, expand_path};
+pub use parse::{Doc, Progress, Repo, expand_path, is_usable_id};
 pub use save::{Failed, NewTask, Saved, Target, same_title, save};
 
 const PROJECT_FILE: &str = "PROJECT.md";
@@ -65,6 +65,26 @@ pub struct Task {
     /// The TASK.md path.
     pub path: PathBuf,
     pub doc: Doc,
+}
+
+/// `project` and `task` as their files are now, since a poll may be 2 s old. A file that can't be
+/// read, or no longer has the same id (it may be in the middle of a save), keeps what was last
+/// read. `None` if the task's file isn't there any more.
+pub fn reread(project: &Project, task: &Task) -> Option<(Project, Task)> {
+    let (mut project, mut task) = (project.clone(), task.clone());
+    let now = |path: &Path, last: &Doc| match fs::read(path) {
+        Ok(bytes) => {
+            let doc = Doc::parse(&bytes);
+            Some(if doc.id == last.id { doc } else { last.clone() })
+        }
+        Err(e) if is_absent(&e) => None,
+        Err(_) => Some(last.clone()),
+    };
+    task.doc = now(&task.path, &task.doc)?;
+    if let Some(doc) = now(&project.path, &project.doc) {
+        project.doc = doc;
+    }
+    Some((project, task))
 }
 
 /// A file's length and modification time.

@@ -111,6 +111,11 @@ pub fn cwd_slug(cwd: &Path) -> String {
 
 /// `~/.claude/projects`, or `$CLAUDE_CONFIG_DIR/projects` when that is set.
 pub fn claude_projects_root() -> Option<PathBuf> {
+    #[cfg(test)]
+    if let Some(dir) = tests::PROJECTS.take() {
+        tests::PROJECTS.set(Some(dir.clone()));
+        return Some(dir);
+    }
     let config = match std::env::var_os("CLAUDE_CONFIG_DIR") {
         Some(dir) if !dir.is_empty() => PathBuf::from(dir),
         _ => directories::BaseDirs::new()?.home_dir().join(".claude"),
@@ -129,6 +134,20 @@ pub fn subagents_dir(cwd: &Path, session_id: &str) -> Option<PathBuf> {
     Some(projects_dir_for(cwd)?.join(session_id).join("subagents"))
 }
 
+/// Whether Claude has a transcript of the session, in any project: without one it can't be resumed.
+pub fn has_transcript(session_id: &str) -> bool {
+    claude_projects_root().is_some_and(|root| has_transcript_in(&root, session_id))
+}
+
+fn has_transcript_in(root: &Path, session_id: &str) -> bool {
+    let name = format!("{session_id}.jsonl");
+    fs::read_dir(root).is_ok_and(|folders| {
+        folders
+            .flatten()
+            .any(|folder| folder.path().join(&name).is_file())
+    })
+}
+
 /// Finds `<projects>/<any>/<session-id>/` by scanning the project folders (one listing, one
 /// `stat` per folder): the fallback when [`cwd_slug`] can't predict the folder name.
 pub fn find_session_dir(session_id: &str) -> Option<PathBuf> {
@@ -144,8 +163,14 @@ fn find_session_dir_in(root: &Path, session_id: &str) -> Option<PathBuf> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    thread_local! {
+        /// Stands in for Claude's projects folder on the thread of a test that sets it.
+        pub(crate) static PROJECTS: std::cell::Cell<Option<PathBuf>> =
+            const { std::cell::Cell::new(None) };
+    }
 
     fn claude() -> Vec<String> {
         vec![CLAUDE.to_string()]
@@ -249,6 +274,10 @@ mod tests {
             Some(root.join("some-slug").join("sess-1"))
         );
         assert_eq!(find_session_dir_in(&root, "nope"), None);
+        // The folder holds only the subagents; the transcript is a file beside it.
+        assert!(!has_transcript_in(&root, "sess-1"));
+        fs::write(root.join("some-slug").join("sess-1.jsonl"), "").unwrap();
+        assert!(has_transcript_in(&root, "sess-1"));
         let _ = fs::remove_dir_all(&root);
     }
 }
