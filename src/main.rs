@@ -18,6 +18,9 @@ mod session_hook;
 mod subagent;
 mod subagent_view;
 mod term;
+#[allow(dead_code, unused_imports)]
+// Nothing uses it until the sidebar and task form (milestone 2).
+mod tracker;
 mod transcript;
 mod ui;
 mod version;
