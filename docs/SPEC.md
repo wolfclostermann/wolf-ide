@@ -319,6 +319,25 @@ Config sections: top level (`projects_root`, `scan_depth`, `command`, `restore_p
 `scrollback`, default 10 000 lines), `[keys]`, `[layout]`, `[worktrees]` (`root`, `branch_prefix` = `wolf/`),
 `[tracker]` (`dir`, `brief_agents`), `[subagents]` (§5.4).
 
+**`config.toml`** (`config`):
+
+| Section | Key = default |
+| --- | --- |
+| top level | `projects_root = '~/Projects'`, `scan_depth = 3`, `command = "claude"`, `restore_panes = true`, `scrollback = 10000` |
+| `[keys]` | `mode_toggle = "double-ctrl"`, `double_tap_ms = 350`, `command_key = "ctrl-a"` |
+| `[layout]` (cells) | `min_pane_width = 80`, `min_pane_height = 12`, `sidebar_width = 24`, `collapse_empty_workspaces = true` |
+| `[worktrees]` | `root` (§3.2), `branch_prefix = "wolf/"` |
+| `[tracker]` | `dir` (§3.1), `brief_agents = true` |
+| `[subagents]` | §5.4; `collapse_finished_after` in seconds, `default_mode` `"full"` or `"messages"` |
+
+- A missing file is written with every setting commented out, so later defaults still apply. It
+  is put in place without ever replacing a file, and an existing one is only read.
+- What can't be used keeps its default and gives a warning naming the key: a wrong type or value,
+  an unknown key. A file that isn't valid TOML or UTF-8 gives all the defaults.
+- `command` is a string, split at spaces, or a list of strings. `projects_root`, `tracker.dir`
+  and `worktrees.root` must be full paths once a leading `~` is expanded.
+- Key names (`mode_toggle`, `command_key`) are checked by what binds them, not on loading.
+
 ### 3.4 Several instances
 
 Several `wi` instances may run at once and share one tracker. None is in charge, and any of them can
@@ -379,6 +398,24 @@ Each open task has its **own workspace** (`1`–`9` switch tasks) in the task la
   spawned them.
 - Panes not tied to a task (ad-hoc agents) use clanker-wrangler's plain auto-tiling workspaces.
 
+**Several workspaces** (milestone 2, step 4; `app::workspace`). `App` holds a list of `Workspace`s
+and which one is shown. For now each holds one orchestrator with its session, subagent column,
+selection and scrollback; the mode and the notices are the app's.
+
+- A workspace that isn't shown keeps running: its output is parsed, its exit noticed, and its
+  session and subagents followed (§5.1). Its output doesn't redraw the screen.
+- **Sizes:** a PTY in the background is resized when it is next shown, just before that frame is
+  drawn, not while the window changes. Claude redraws its whole screen on every resize, and dragging
+  a window edge gives many. The cost is one such redraw after switching, inside the resize grace
+  window, so it doesn't count as work.
+- **Opening** one puts it after the others and shows it. If the command can't be started, or the
+  folder doesn't exist (`portable-pty` would silently use the home folder), nothing changes.
+- **Closing** one kills its process off the UI thread; the numbers of those after it move down. If
+  it was shown, the one after it is shown, else the one before. The last one can't be closed: what
+  `wi` shows without any is **open**. Nothing in the UI opens or closes one yet.
+- A process that exits by itself leaves its pane, showing `exited`.
+- **Quitting** kills all of them at once and waits at most 2 s in total.
+
 ### 4.3 Sidebar
 
 Projects, each unfolding to its tasks; then ad-hoc **Agents**. Task markers: `●` an agent is
@@ -403,6 +440,12 @@ project: the form then asks which repos belong to it.
 | `b` | Open the build log for the latest run |
 
 Final key choices are settled when implementing; avoid clashing with clanker-wrangler's.
+
+**`1`–`9`** show the workspace at that position (§4.2); a number without one does nothing. `wi` stays
+in COMMAND, as with `s` and `f`. Each workspace keeps its scrollback position, subagent focus and
+pane modes, and its finished selection. A drag in progress ends: its selection is dropped without
+copying, a program that was sent the press is sent the release, and the rest of the drag is ignored
+in the workspace now shown.
 
 Key encoding beyond clanker-wrangler §4.4 (settled in milestone 1):
 
@@ -504,7 +547,7 @@ scrolled Claude Code's prompt history instead of the pane.
   nothing. The highlight stays until the next click or input to the pane. A missed release (button
   let go outside the window) ends the selection at the next plain move or press. **While the button
   is down the pane holds still**, so output can't change what is being selected: the main pane shows
-  its screen as it was at the press (`App::frozen_screen`), and for a drag in a subagent pane the
+  its screen as it was at the press (`Workspace::frozen_screen`), and for a drag in a subagent pane the
   column isn't polled. Both catch up at the release.
 - **Feedback.** A **notice** is a message in the bottom status line for 5 s; a newer one replaces
   it. It and its expiry are part of the frame key, so showing and clearing each redraw. Copying a
@@ -515,10 +558,13 @@ scrolled Claude Code's prompt history instead of the pane.
 - **OSC 52 from panes** (clanker-wrangler §3.3): vt100 0.16's `copy_to_clipboard` callback collects
   a program's clipboard writes; each tick forwards them to the real terminal, after checking the
   selector (`cpqs0-7`) and data (base64 characters only) so a pane can't smuggle other sequences
-  out. Clipboard reads (`OSC 52 ; ?`) are not answered.
+  out. Clipboard reads (`OSC 52 ; ?`) are not answered. Only the workspace shown may write: writes from
+  one in the background are dropped, not kept for later, because the user would find their clipboard
+  replaced by something they can't see. What it wrote before the switch still counts. (This differs
+  from clanker-wrangler, which forwards every pane's.)
 - Code: `mouse` (coordinates, encoding, alternate-scroll arrows, scroll clamping), `selection`
   (range, text extraction), `clipboard` (base64, OSC 52), `app::mouse` (the routing decision,
-  pure and tested, and carrying it out).
+  pure and tested), `app::workspace` (carrying it out).
 
 ---
 
@@ -545,6 +591,10 @@ An idle poll costs one `stat` per transcript and meta file plus one for the fold
 listed only when its mtime changes (and every 10th poll as a fallback). A transcript that shrinks,
 vanishes or whose first bytes change was replaced: its pane is cleared and it is read again from
 the start. No threads.
+
+A workspace in the background (§4.2) is polled every 2 s even while it works, as nobody sees its
+column, and at once when it is shown, so the first frame is up to date. That keeps the cost of
+several workspaces near that of one. `/clear` and `/resume` (§7.3) are noticed with the same poll.
 Hooks (`SubagentStart`, `SubagentStop`, `PostToolUse`) may be added later for anything polling
 can't see.
 
