@@ -21,7 +21,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use uuid::Uuid;
 
-pub use create::Created;
+pub use create::{Created, is_reserved};
 pub use edit::{Edit, Outcome, apply};
 pub use parse::{Doc, Progress, Repo, expand_path};
 
