@@ -8,6 +8,7 @@ use ratatui::crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::{Position, Rect};
 
 use super::{App, Mode};
+use crate::form::Choice;
 use crate::mouse::WHEEL_LINES;
 use crate::sidebar::{Kind, Open, Sidebar};
 use crate::term::Status;
@@ -18,7 +19,7 @@ use crate::ui;
 impl App {
     /// Where everything goes on a screen of `area`, as things are now.
     pub fn areas(&self, area: Rect) -> ui::Areas {
-        let over = self.sidebar_focused && self.mode == Mode::Command;
+        let over = self.sidebar_focused && self.mode == Mode::Command && self.form().is_none();
         ui::layout_with_sidebar(area, self.config.layout.sidebar_width, over)
     }
 
@@ -57,6 +58,11 @@ impl App {
     pub(super) fn refresh_sidebar(&mut self) {
         if let Some(projects) = self.tracker.as_ref().and_then(Watch::take) {
             self.sidebar.set_projects(projects);
+            if let Some(state) = &mut self.form {
+                state
+                    .form
+                    .set_projects(Choice::all(self.sidebar.projects()));
+            }
         }
         let open = self
             .workspaces

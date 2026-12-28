@@ -13,6 +13,7 @@ use ratatui::widgets::{Block, Paragraph};
 use tui_term::widget::{Cursor, PseudoTerminal};
 
 use crate::app::{App, Mode};
+use crate::form_view;
 use crate::mouse;
 use crate::selection::Selection;
 use crate::sidebar_view;
@@ -21,6 +22,8 @@ use crate::term::{Size, Status};
 
 /// The fewest columns the panes keep beside the sidebar (SPEC §4.3).
 const MIN_PANES_WIDTH: u16 = 80;
+/// The narrowest window where the session id is drawn over the end of the COMMAND hints.
+const SESSION_WIDTH: u16 = 104;
 
 /// The screen regions of the task layout.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -43,6 +46,14 @@ impl Areas {
         Size {
             rows: inner.height,
             cols: inner.width,
+        }
+    }
+
+    /// The main pane and the subagent column together.
+    pub fn panes(&self) -> Rect {
+        Rect {
+            width: self.subagents.right().saturating_sub(self.main.x),
+            ..self.main
         }
     }
 
@@ -111,7 +122,8 @@ pub fn draw(frame: &mut Frame, app: &App, areas: &Areas, now: SystemTime) {
     }
     let at = Instant::now();
     draw_status_line(frame, app, areas.status, at);
-    if let Some((area, selection)) = app.shown().selection()
+    if app.form().is_none()
+        && let Some((area, selection)) = app.shown().selection()
         // Not over the preview, which covers the main pane's cells.
         && !(preview.is_some() && area.intersects(areas.main))
     {
@@ -130,6 +142,9 @@ pub fn draw(frame: &mut Frame, app: &App, areas: &Areas, now: SystemTime) {
         app.sidebar_focused(),
         command,
     );
+    if let Some(form) = app.form() {
+        form_view::draw(frame, form, areas.panes());
+    }
 }
 
 /// Show the selected cells of `area` in reverse video.
@@ -234,17 +249,25 @@ fn draw_status_line(frame: &mut Frame, app: &App, area: Rect, now: Instant) {
         Mode::Command => (
             Span::styled(" COMMAND ", Style::new().black().on_yellow()),
             if tap {
-                "  q quit · i/Esc/Ctrl Ctrl insert · hjkl move · ^d/^u g/G scroll · s/S subagent · f full/messages · Ctrl-a send Ctrl-a"
+                "  q quit · N new task · i/Esc/Ctrl Ctrl insert · hjkl move · ^d/^u g/G scroll · s/S subagent · f full/messages · Ctrl-a send Ctrl-a"
             } else {
-                "  q quit · i/Esc insert · hjkl move · ^d/^u g/G scroll · s/S subagent · f full/messages · Ctrl-a send Ctrl-a"
+                "  q quit · N new task · i/Esc insert · hjkl move · ^d/^u g/G scroll · s/S subagent · f full/messages · Ctrl-a send Ctrl-a"
             },
         ),
     };
     let keys = match app.mode() {
         Mode::Command if app.sidebar_focused() => {
-            "  q quit · i/Esc insert · hjkl move · ⏎ show/fold · ^d/^u g/G jump"
+            "  q quit · N new task · ⏎ show/fold · i/Esc insert · hjkl move · ^d/^u g/G jump"
         }
         _ => keys,
+    };
+    let (mode, keys) = if app.form().is_some() {
+        (
+            Span::styled(" NEW TASK ", Style::new().black().on_yellow()),
+            "  Tab next · Shift+Tab back · Ctrl-s create · Esc cancel",
+        )
+    } else {
+        (mode, keys)
     };
     let mode = mode.add_modifier(Modifier::BOLD);
     // A notice takes the place of the hints and the session id: after them it would be cut off.
@@ -264,7 +287,10 @@ fn draw_status_line(frame: &mut Frame, app: &App, area: Rect, now: Instant) {
         .dark_gray()
         .right_aligned();
     frame.render_widget(Paragraph::new(left), area);
-    frame.render_widget(Paragraph::new(right), area);
+    // In a narrow window the hints need the room more (SPEC §4.4).
+    if app.mode() == Mode::Insert || area.width >= SESSION_WIDTH {
+        frame.render_widget(Paragraph::new(right), area);
+    }
 }
 
 #[cfg(test)]

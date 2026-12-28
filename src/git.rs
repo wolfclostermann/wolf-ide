@@ -290,7 +290,7 @@ fn branch_part(slug: &str) -> String {
 
 /// Whether `name` can be one folder, on every OS. Names come from files edited by hand, and must
 /// not lead out of the task's folder.
-fn is_folder_name(name: &str) -> bool {
+pub fn is_folder_name(name: &str) -> bool {
     let stem = name.split('.').next().unwrap_or_default();
     !name.is_empty()
         && !name.contains(|c: char| c.is_control() || "<>:\"/\\|?*".contains(c))

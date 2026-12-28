@@ -123,6 +123,37 @@ impl Sidebar {
         self.seq
     }
 
+    pub fn projects(&self) -> &[Project] {
+        &self.projects
+    }
+
+    /// The project selected, or that of the selected task.
+    pub fn selected_project(&self) -> Option<&Project> {
+        match self.selected_row()?.entry.as_ref()? {
+            Entry::Project(key) => self.projects.iter().find(|p| p.path == key.path),
+            Entry::Task(_) => self.selected_task().map(|(p, _)| p),
+            Entry::Agent(_) => None,
+        }
+    }
+
+    /// Select the task with `id`, unfolding its project.
+    pub fn select_task(&mut self, id: &str) {
+        let of = |t: &Task| t.doc.id.as_deref() == Some(id);
+        let Some(project) = self.projects.iter().find(|p| p.tasks.iter().any(of)) else {
+            return;
+        };
+        let path = project.path.clone();
+        self.folded.retain(|k| k.path != path);
+        self.rebuild();
+        let row = self
+            .rows
+            .iter()
+            .position(|r| matches!(&r.entry, Some(Entry::Task(k)) if k.id.as_deref() == Some(id)));
+        if let Some(row) = row {
+            self.select(row);
+        }
+    }
+
     /// The selected task with its project, for the preview.
     pub fn selected_task(&self) -> Option<(&Project, &Task)> {
         let Some(Entry::Task(key)) = &self.selected_row()?.entry else {
