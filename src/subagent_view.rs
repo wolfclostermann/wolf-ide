@@ -20,7 +20,8 @@ const MIN_PANE_HEIGHT: u16 = 4;
 /// Indent of a pane's body under its `● ` bullet.
 const BODY_INDENT: usize = 2;
 
-pub fn draw(frame: &mut Frame, column: &Column, area: Rect, now: SystemTime) {
+/// `command`: in COMMAND mode, when the focused subagent gets the keys.
+pub fn draw(frame: &mut Frame, column: &Column, area: Rect, now: SystemTime, command: bool) {
     let layout = column.layout(now);
     if layout.panes.is_empty() && layout.rows.is_empty() {
         let block = Block::bordered()
@@ -40,7 +41,7 @@ pub fn draw(frame: &mut Frame, column: &Column, area: Rect, now: SystemTime) {
         frame.render_widget(block, area);
     }
     for (slot, &pane_area) in layout.panes.iter().zip(&geometry.panes) {
-        draw_pane(frame, slot, pane_area, now);
+        draw_pane(frame, slot, pane_area, now, command);
     }
     for (slot, &row) in layout.rows.iter().zip(&geometry.rows) {
         frame.render_widget(Paragraph::new(row_line(slot, row.width as usize, now)), row);
@@ -189,7 +190,7 @@ fn identity(agent: &Subagent) -> String {
     parts.join(" · ")
 }
 
-fn draw_pane(frame: &mut Frame, slot: &Slot, area: Rect, now: SystemTime) {
+fn draw_pane(frame: &mut Frame, slot: &Slot, area: Rect, now: SystemTime, command: bool) {
     let agent = slot.agent;
     let status = agent.status();
     let inner = Block::bordered().inner(area);
@@ -216,14 +217,16 @@ fn draw_pane(frame: &mut Frame, slot: &Slot, area: Rect, now: SystemTime) {
         left.push(' ');
     }
 
-    let border = if slot.focused {
-        Style::new().fg(Color::Magenta).add_modifier(Modifier::BOLD)
+    let border = if slot.focused && command {
+        Style::new().fg(Color::Yellow).add_modifier(Modifier::BOLD)
     } else {
         dim()
     };
-    // The focused one's number is a badge in the border's colour.
-    let number_style = if slot.focused {
+    // The focused one's number is a badge, in the border's colour while it gets the keys.
+    let number_style = if slot.focused && command {
         border.add_modifier(Modifier::REVERSED)
+    } else if slot.focused {
+        Style::new().add_modifier(Modifier::BOLD | Modifier::REVERSED)
     } else {
         Style::new().add_modifier(Modifier::BOLD)
     };
@@ -610,7 +613,9 @@ mod tests {
 
     fn render_at(column: &Column, w: u16, h: u16, now: SystemTime) -> Vec<String> {
         let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
-        terminal.draw(|f| draw(f, column, f.area(), now)).unwrap();
+        terminal
+            .draw(|f| draw(f, column, f.area(), now, true))
+            .unwrap();
         let buf = terminal.backend().buffer();
         (0..h)
             .map(|y| {
@@ -697,7 +702,9 @@ mod tests {
         assert!(body.contains("     … +7 lines"));
         // The error result is drawn red.
         let mut terminal = Terminal::new(TestBackend::new(50, 12)).unwrap();
-        terminal.draw(|f| draw(f, &c, f.area(), t(50))).unwrap();
+        terminal
+            .draw(|f| draw(f, &c, f.area(), t(50), true))
+            .unwrap();
         let buf = terminal.backend().buffer();
         let y = out.iter().position(|l| l.contains("⎿ error")).unwrap() as u16;
         let x = out[y as usize].find("error").unwrap() as u16;
@@ -733,8 +740,10 @@ mod tests {
         assert!(!body.contains("Bash"));
         // The focused pane has the highlighted border.
         let mut terminal = Terminal::new(TestBackend::new(50, 10)).unwrap();
-        terminal.draw(|f| draw(f, &c, f.area(), t(10))).unwrap();
-        assert_eq!(terminal.backend().buffer()[(0, 0)].fg, Color::Magenta);
+        terminal
+            .draw(|f| draw(f, &c, f.area(), t(10), true))
+            .unwrap();
+        assert_eq!(terminal.backend().buffer()[(0, 0)].fg, Color::Yellow);
     }
 
     #[test]
@@ -798,12 +807,14 @@ mod tests {
         assert!(out[19].starts_with("▸ 2 builder"), "{}", show(&out));
 
         let mut terminal = Terminal::new(TestBackend::new(60, 20)).unwrap();
-        terminal.draw(|f| draw(f, &c, f.area(), t(110))).unwrap();
+        terminal
+            .draw(|f| draw(f, &c, f.area(), t(110), true))
+            .unwrap();
         let buf = terminal.backend().buffer();
         // " 1 " at the start of the focused title, reversed in the border's colour.
         for x in 1..4 {
             assert!(buf[(x, 0)].modifier.contains(Modifier::REVERSED), "{x}");
-            assert_eq!(buf[(x, 0)].fg, Color::Magenta);
+            assert_eq!(buf[(x, 0)].fg, Color::Yellow);
         }
         assert!(!buf[(4, 0)].modifier.contains(Modifier::REVERSED));
         let other = out.iter().position(|l| l.starts_with("┌ 3 ")).unwrap() as u16;
@@ -972,7 +983,9 @@ mod tests {
             last,
         );
         let mut terminal = Terminal::new(TestBackend::new(60, 40)).unwrap();
-        terminal.draw(|f| draw(f, &c, f.area(), last)).unwrap();
+        terminal
+            .draw(|f| draw(f, &c, f.area(), last, true))
+            .unwrap();
         let buf = terminal.backend().buffer();
         let out: Vec<String> = (0..40)
             .map(|y| (0..60).map(|x| buf[(x, y)].symbol()).collect::<String>())

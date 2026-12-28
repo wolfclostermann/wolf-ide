@@ -62,7 +62,8 @@ fn pane_block() -> Block<'static> {
 
 pub fn draw(frame: &mut Frame, app: &App, areas: &Areas, now: SystemTime) {
     draw_orchestrator(frame, app, areas.main);
-    subagent_view::draw(frame, app.shown().column(), areas.subagents, now);
+    let command = app.mode() == Mode::Command;
+    subagent_view::draw(frame, app.shown().column(), areas.subagents, now, command);
     let at = Instant::now();
     draw_status_line(frame, app, areas.status, at);
     if let Some((area, selection)) = app.shown().selection() {
@@ -141,8 +142,12 @@ fn draw_orchestrator(frame: &mut Frame, app: &App, area: Rect) {
         title.push(Span::raw(" "));
     }
 
+    // One border is coloured: the pane that gets the keys (SPEC §4.4 "Focus colours").
     let border = match app.mode() {
         Mode::Insert => Style::new().fg(Color::Cyan),
+        Mode::Command if app.shown().column().focused().is_some() => {
+            Style::new().fg(Color::DarkGray)
+        }
         Mode::Command => Style::new().fg(Color::Yellow),
     };
     let block = pane_block().title(Line::from(title)).border_style(border);

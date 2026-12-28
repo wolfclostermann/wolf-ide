@@ -454,7 +454,10 @@ and in INSERT they are typed as usual):
 | `Ctrl-d` / `Ctrl-u` | Scroll the focused pane half its height down / up |
 | `g` / `G` | The focused pane's top / back to following the latest output |
 
-- The **focused pane** is the subagent with the magenta border (§5.3), else the main pane. Clicking
+- **Focus colours:** in COMMAND the focused pane has a yellow border, be it the main pane or a
+  subagent; in INSERT the main pane, which gets the typing, has a cyan one. All other borders are
+  dim, so one pane at most stands out.
+- The **focused pane** is the focused subagent (§5.3), else the main pane. Clicking
   the main pane doesn't change which; `h` does.
 - `l` returns to the subagent focused last, else the first in column order. Past either end, and
   with no subagents, `h` and `l` do nothing. Each workspace remembers its own; `/clear` and
@@ -666,11 +669,12 @@ Details (decided when building it):
   renumbers no other. One whose parent isn't found counts as top level (and keeps its
   `spawnDepth` indent). A number doesn't depend on focus, activity or being a pane or a row; it
   changes only if an earlier-started top-level subagent is discovered later. `/clear` starts
-  again from 1. The focused pane's number is shown in reverse video, in the border's magenta.
+  again from 1. The focused pane's number is shown in reverse video,
+  yellow like its border in COMMAND and uncoloured in INSERT.
 - Drawing (`src/subagent_view.rs`): a pane shows the *end* of its content unless scrolled with
   the wheel (§4.4 "Mouse"); the
   title carries `number type · model · description` and, right-aligned, status and elapsed
-  (`0m41`, `1m20`, `1h05`); a focused pane has a magenta border. Rows read
+  (`0m41`, `1m20`, `1h05`); border colours are in §4.4 "Focus colours". Rows read
   `▸ number type · model · status · elapsed · description`, indented two cells per nesting level,
   below the panes. A nested pane's title has `↳` after the number. In a narrow column the
   description is cut first; the number stays. Polling is every 500 ms while a subagent runs or

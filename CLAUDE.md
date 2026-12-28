@@ -35,6 +35,11 @@ task. The orchestrating session plans, reviews and talks to the user.
 - Git operations follow clanker-wrangler §7 / SPEC §3.2: branch from the remote default, delete
   only provably merged branches, never touch dirty worktrees or remotes.
 
+## Shell
+
+- Never glob with an unquoted variable in bash (`rm $TMP/*.bak`). Quote every variable, and
+  delete only exact paths you created.
+
 ## Checks
 
 Run before every commit and report the result:
