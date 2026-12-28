@@ -10,6 +10,8 @@ mod clipboard;
 #[allow(dead_code)]
 // Some settings are read by nothing yet.
 mod config;
+#[allow(dead_code)] // Nothing uses it until tasks can be opened (milestone 2, step 8).
+mod git;
 mod input;
 mod keys;
 mod mouse;

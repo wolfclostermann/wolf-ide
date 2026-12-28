@@ -22,5 +22,9 @@ uuid = { version = "1.29.3", features = ["v4"] }
 vt100 = "0.16"
 
 [target.'cfg(windows)'.dependencies]
-# Console input and window (src/platform/{input,console}.rs). Already in the tree through portable-pty.
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging"] }
+# Console input and window, and ending a program with its children (src/platform/{input,console,process}.rs). Already in the tree through portable-pty.
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging"] }
+
+[target.'cfg(unix)'.dependencies]
+# Sessions and process groups (src/platform/process.rs). Already in the tree through portable-pty.
+libc = "0.2"

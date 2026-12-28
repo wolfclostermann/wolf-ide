@@ -169,7 +169,7 @@ fn numbered(base: &str, n: u32) -> String {
 }
 
 /// A Windows device name, which can't be a folder or, on some versions, a file with an extension.
-pub(super) fn is_reserved(slug: &str) -> bool {
+pub fn is_reserved(slug: &str) -> bool {
     matches!(slug, "con" | "prn" | "aux" | "nul")
         || ["com", "lpt"].iter().any(|p| {
             slug.strip_prefix(p)

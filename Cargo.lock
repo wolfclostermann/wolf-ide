@@ -1978,6 +1978,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "directories",
+ "libc",
  "portable-pty",
  "ratatui",
  "serde_json",
