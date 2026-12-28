@@ -35,7 +35,8 @@ There is no built-in code editor. Hand edits open in `$VISUAL` / `$EDITOR`.
 
 As clanker-wrangler §2: **Rust (edition 2024)**, `ratatui` + `crossterm`, `portable-pty`, `vt100`,
 `tui-term`, `pulldown-cmark`, `toml` / `toml_edit`, `serde_json`, `fuzzy-matcher`, `chrono`,
-`directories`, and on Windows `windows-sys` (console input, §2.1). Not needed: `ureq` (no Jira), `libc` (see below).
+`directories`; on Windows `windows-sys` (console input, §2.1; job objects, §3.2), and on Unix `libc`
+(sessions and process groups, §3.2, only in `platform::process`). Not needed: `ureq` (no Jira).
 
 ### 2.1 Platforms
 
@@ -262,6 +263,56 @@ All of a task's worktrees sit **together**, one per repo, named after the repo:
   branch only if provably merged (no commits ahead, squash-merged, or the head of a merged PR), as
   clanker-wrangler §7. Dirty worktrees, unmerged branches and remotes are left alone and listed.
 
+Details settled with `git` (milestone 2). Each repo is handled on its own: one that fails is reported
+with its reason, and the others go on.
+
+**Reuse.** What is at the worktree's path decides:
+
+- A worktree of this repo is used as it is, on whatever branch the user has switched it to. Nothing
+  is fetched.
+- Nothing, or an empty folder: a worktree is created. If git still has a record of a deleted worktree
+  there, the record is dropped first (`git worktree remove` without `--force`, for that path only).
+  It is kept, and the repo fails, if it is locked, or if it was on a commit that no branch has.
+- Anything else (files, another repo, a worktree git can't read) is left alone and the repo fails.
+
+**Branch names:**
+
+- A name is *taken* in a repo if the branch is checked out somewhere other than the task's own path
+  (a deleted worktree still on record elsewhere counts), or if another branch's name rules it out.
+- If the task's branch (or a `-2`, `-3` of it) is checked out in the **main checkout**, the repo
+  fails and the reason says to switch that to another branch first. A new branch would start
+  without the user's work.
+- The task's own branch without a worktree is not taken: it is picked up, with a notice. So is one
+  that exists only on `origin`, as last fetched; it then tracks that branch. New branches
+  have no upstream, so that a plain `git push` can't go to the default branch.
+- "Same name in every repo": a name taken in one repo is used in none of those that need a new
+  worktree. Worktrees that exist keep their branch, and a repo added to the task later takes the name
+  they are on, if that is the task's name or a `-2`, `-3` of it.
+- Characters a branch name can't have become `-` (only folders named by hand have any).
+- Renaming a task's folder changes its worktrees' path and branch name. The old ones stay, and a
+  notice names the old branch.
+
+**Start of a new branch:** `origin/HEAD`, else `main`, in `refs/remotes/origin/`, or if that is
+missing the local branch. Starting from anything but a fresh fetch gives a notice, also when there is no
+remote called `origin`. If there is no such branch, the repo fails; `wi` doesn't guess another name.
+
+**Main checkouts** are given by full path (or `~`) and must be the top folder of a git repo: a folder
+merely inside one (a versioned home folder, say) is refused.
+
+**Running git** (`platform::process`, `git::command`):
+
+- Git gets no terminal: a hidden console of its own on Windows, its own session on macOS. Prompts are
+  off for credentials, askpass programs and OpenSSH (`BatchMode`, added to the user's own SSH
+  command). What would have asked fails instead, and the reason is in the notice.
+- A time limit ends git and everything it started: a job object on Windows, the process group on
+  macOS. 15 s for fetching, 15 min for checking out, 30 s for anything else.
+- The user's git hooks run as usual. If one fails after the worktree was made, the worktree is
+  used, with a notice.
+- The work runs on background threads (`git::Job`), which the event loop polls. If `wi` quits
+  meanwhile, a git command under way still finishes, so no worktree is left half checked out; later steps
+  aren't started, and opening the task again does the rest.
+- Submodules are not initialised.
+
 ### 3.3 Data folder
 
 From `directories` (per OS). As clanker-wrangler §9: `config.toml`, `panes.json`,
@@ -309,7 +360,10 @@ open any project or task.
   `<data>/open/<task-id>.<instance-id>.lock`. Opening a task that another instance has locked shows
   a warning, and a second confirmation opens it anyway. The OS drops the lock when a process dies,
   so a file that can be locked is left over from a crash, and is deleted.
-- **Worktrees:** if creating one fails because it now exists, look again and reuse it.
+- **Worktrees:** an instance locks `wi-worktrees.lock` in the repo's git folder while it creates one, and
+  looks again once it has the lock. If creating one still fails because it now exists (made by
+  another program), it looks again and reuses it. A worktree that git is still filling is waited for,
+  for up to 30 s.
 
 ---
 
