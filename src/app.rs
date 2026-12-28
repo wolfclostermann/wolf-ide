@@ -905,6 +905,40 @@ mod tests {
         finish(app);
     }
 
+    /// Only the pane that gets the keys has a coloured border.
+    #[test]
+    fn the_coloured_border_follows_the_focus() {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+        use ratatui::style::{Color, Modifier};
+        let mut app = command_app();
+        add_agent(&mut app, "a", 0, 1);
+        let areas = ui::layout(Rect::new(0, 0, 100, 24));
+        let look = |app: &App| {
+            let mut terminal = Terminal::new(TestBackend::new(100, 24)).unwrap();
+            terminal
+                .draw(|f| ui::draw(f, app, &areas, SystemTime::now()))
+                .unwrap();
+            let buf = terminal.backend().buffer();
+            let (main, sub) = (areas.main, areas.subagents);
+            // The number is the subagent's title, right after its corner.
+            let badge = buf[(sub.x + 2, sub.y)]
+                .modifier
+                .contains(Modifier::REVERSED);
+            (buf[(main.x, main.y)].fg, buf[(sub.x, sub.y)].fg, badge)
+        };
+        assert_eq!(look(&app), (Color::Yellow, Color::DarkGray, false));
+        plain(&mut app, 'l');
+        assert_eq!(look(&app), (Color::DarkGray, Color::Yellow, true));
+        // Typing goes to the main pane; the subagent is still marked.
+        plain(&mut app, 'i');
+        assert_eq!(look(&app), (Color::Cyan, Color::DarkGray, true));
+        app.mode = Mode::Command;
+        plain(&mut app, 'h');
+        assert_eq!(look(&app), (Color::Yellow, Color::DarkGray, false));
+        finish(app);
+    }
+
     #[test]
     fn j_and_k_step_through_the_focused_column_rows_included() {
         let mut app = command_app();
