@@ -450,7 +450,7 @@ fn char_width(c: char) -> usize {
 }
 
 /// Cuts `s` to `w` cells, ending in `…` if anything was dropped. Control characters become spaces.
-fn fit(s: &str, w: usize) -> String {
+pub(crate) fn fit(s: &str, w: usize) -> String {
     let s: String = s
         .chars()
         .map(|c| if c.is_control() { ' ' } else { c })
@@ -477,7 +477,7 @@ fn fit(s: &str, w: usize) -> String {
 
 /// Word-wraps `text` to `w` cells, keeping its line breaks and each line's leading spaces
 /// (continuation rows repeat them); over-long words are split.
-fn wrap(text: &str, w: usize) -> Vec<String> {
+pub(crate) fn wrap(text: &str, w: usize) -> Vec<String> {
     let mut out = Vec::new();
     for raw in text.trim_end().lines() {
         let raw = raw.replace('\t', "    ");
