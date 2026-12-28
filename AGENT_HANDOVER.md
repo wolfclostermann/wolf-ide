@@ -165,7 +165,10 @@ fine, and `cargo run --bin wi` tests a branch without installing it.
      subagent defaults, and keep `WI_COMMAND` overriding `command`.
    - Step 5: run `Tracker::poll` off the UI thread (35 to 90 ms with 300 tasks in a debug build).
    - Step 8: showing a workspace by id is still missing, and what `wi` shows once the last
-     workspace is closed is an open question for the user.
+     workspace is closed is an open question for the user. For the brief: `Term::spawn` can't set
+     environment variables yet (`brief::ENV`), the pane key has to be shared with
+     `BriefFile::create`, `wi_run` is false until milestone 4, and the brief doesn't mention a
+     repo whose worktree failed. Several `git` notices at once need a way to be shown.
    - At 80 columns the session id covers the end of the status line, so notices can't be seen in
      COMMAND mode. Not fixed.
 

@@ -814,9 +814,11 @@ Settled for step 7 (`brief`):
   removed with the session files.
 - With `tracker.brief_agents = false` there is no brief; the start folder, `--add-dir` and the
   variable stay.
-- **Resume** passes the brief again. By `claude --help` (2.1.358, `--system-prompt-snapshot`, not
-  tested), the system prompt is recorded on a conversation's first request and the record is sent
-  until the conversation is compacted, so a changed brief takes effect only then.
+- **Resume** passes the brief again, but Claude goes on using the one the conversation started with
+  (checked with 2.1.358, `-p` mode). By `claude --help` (`--system-prompt-snapshot`) a changed brief
+  takes effect once the conversation is compacted (not tested).
+- A session can be resumed from another start folder (checked once, `-p` mode, from a subfolder of
+  the first), as happens when a task goes from one repo to several.
 
 ### 7.2 The brief
 
