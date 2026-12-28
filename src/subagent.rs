@@ -260,6 +260,8 @@ pub struct Column {
     config: Config,
     agents: Vec<Subagent>,
     focus: Option<String>,
+    /// The subagent focused last, which `l` returns to after `h`.
+    last_focus: Option<String>,
 }
 
 impl Column {
@@ -268,6 +270,7 @@ impl Column {
             config,
             agents: Vec::new(),
             focus: None,
+            last_focus: None,
         }
     }
 
@@ -476,6 +479,20 @@ impl Column {
     /// Focuses a subagent by id, or clears focus (e.g. when focus leaves the column).
     pub fn set_focus(&mut self, id: Option<&str>) {
         self.focus = id.filter(|id| self.get(id).is_some()).map(str::to_owned);
+        if self.focus.is_some() {
+            self.last_focus.clone_from(&self.focus);
+        }
+    }
+
+    /// `l`: focus the subagent focused last, else the first in column order.
+    pub fn focus_last(&mut self) {
+        match self.last_focus.clone().filter(|id| self.get(id).is_some()) {
+            Some(id) => self.set_focus(Some(&id)),
+            None => {
+                self.set_focus(None);
+                self.focus_next();
+            }
+        }
     }
 
     /// Scroll subagent `id`'s pane: its first shown line, or `None` to follow the tail.
@@ -509,7 +526,8 @@ impl Column {
             None if step > 0 => 0,
             None => n - 1,
         };
-        self.focus = Some(self.agents[order[next as usize]].id.clone());
+        let id = self.agents[order[next as usize]].id.clone();
+        self.set_focus(Some(&id));
     }
 
     /// `f`: toggles the focused pane between full and messages only.

@@ -371,6 +371,28 @@ project: the form then asks which repos belong to it.
 
 Final key choices are settled when implementing; avoid clashing with clanker-wrangler's.
 
+**Vim keys** in COMMAND mode (all of them leave `wi` in COMMAND; none is ever sent to a program,
+and in INSERT they are typed as usual):
+
+| Key | Action |
+| --- | --- |
+| `h` / `l` | Focus the pane to the left / right: main pane, subagent column. The sidebar joins them when it is built (§9, step 5 of milestone 2) |
+| `j` / `k` | Next / previous subagent while the column is focused, as `s` / `S`: column order, collapsed rows included, wrapping. Nothing while the main pane is focused. Sidebar entries come with the sidebar |
+| `Ctrl-d` / `Ctrl-u` | Scroll the focused pane half its height down / up |
+| `g` / `G` | The focused pane's top / back to following the latest output |
+
+- The **focused pane** is the subagent with the magenta border (§5.3), else the main pane. Clicking
+  the main pane doesn't change which; `h` does.
+- `l` returns to the subagent focused last, else the first in column order. Past either end, and
+  with no subagents, `h` and `l` do nothing. Each workspace remembers its own; `/clear` and
+  `/resume` forget it.
+- Scrolling is as with the wheel (below): the same positions and limits, and reaching the end
+  follows the latest output again. On the main pane's alternate screen, which has no scrollback,
+  these keys do nothing. While a selection is being dragged they do nothing either.
+- The letters count only without Ctrl or Alt, and `d` / `u` only with Ctrl alone (not AltGr).
+- The status line's COMMAND hints list mode keys, `hjkl` and scrolling first, since a narrow
+  window cuts the end.
+
 **`1`–`9`** show the workspace at that position (§4.2); a number without one does nothing. `wi` stays
 in COMMAND, as with `s` and `f`. Each workspace keeps its scrollback position, subagent focus and
 pane modes, and its finished selection. A drag in progress ends: its selection is dropped without
@@ -455,8 +477,9 @@ scrolled Claude Code's prompt history instead of the pane.
   - The **wheel** scrolls the pane's scrollback (vt100 `set_scrollback`), 3 lines a notch,
     clamped to what the scrollback holds; the title shows `scrolled ↑N` and the cursor is hidden.
     While scrolled back, output leaves the view where it is (vt100 moves the offset with it). The
-    view returns to live on any key or paste sent to the pane (not COMMAND-mode keys), on a mouse
-    event forwarded to the program, or by wheeling back down past the end.
+    view returns to live on any key or paste sent to the pane (not COMMAND-mode keys, though `G`
+    and `Ctrl-d` scroll there), on a mouse event forwarded to the program, or by wheeling back
+    down past the end.
   - On the **alternate screen** (e.g. `less`) the wheel sends 3 Up / Down arrows a notch, `SS3`
     in application cursor mode, as a terminal's alternate-scroll mode does.
 - **Subagent panes** (always `wi`'s, they have no program): the wheel over a full pane scrolls its

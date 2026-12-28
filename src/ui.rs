@@ -172,9 +172,9 @@ fn draw_status_line(frame: &mut Frame, app: &App, area: Rect, now: Instant) {
         Mode::Command => (
             Span::styled(" COMMAND ", Style::new().black().on_yellow()),
             if tap {
-                "  q quit · i/Esc/Ctrl Ctrl insert · s/S subagent · f full/messages · Ctrl-a send Ctrl-a"
+                "  q quit · i/Esc/Ctrl Ctrl insert · hjkl move · ^d/^u g/G scroll · s/S subagent · f full/messages · Ctrl-a send Ctrl-a"
             } else {
-                "  q quit · i/Esc insert · s/S subagent · f full/messages · Ctrl-a send Ctrl-a"
+                "  q quit · i/Esc insert · hjkl move · ^d/^u g/G scroll · s/S subagent · f full/messages · Ctrl-a send Ctrl-a"
             },
         ),
     };
