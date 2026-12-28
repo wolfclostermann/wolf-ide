@@ -137,6 +137,9 @@ background panic in a running `wi`.
 - `wi` refuses to run in a classic console window (SPEC §2.1), so test it in Windows Terminal.
 - There is no Python on this machine; use Perl (Git Bash) or PowerShell for scripts.
 - Nested subagent (spawnDepth > 1) parent linking is unverified against real data.
+- Closing a pane kills its program, not what that started: on Windows a child started at that very
+  moment can outlive it, with its hidden console (seen in tests with a script; not tried with
+  Claude). `platform::process` has a job object for git; panes don't use one.
 - With mouse capture on, Windows Terminal's own selection needs Shift.
 - CI's stable Rust can be newer than the local one, with new clippy lints: run `rustup update
   stable` before the checks. GitHub's macOS arm64 runners sometimes aren't available; re-run

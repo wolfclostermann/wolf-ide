@@ -72,12 +72,13 @@ impl Fixture {
         let var = brief::ENV.0;
         if cfg!(windows) {
             let starts = starts.display();
+            // It reads what is typed itself: a cmd.exe started for that could outlive it.
             // Counted by folders made, as %RANDOM% is the same for all scripts of one second.
             let script = format!(
                 "@echo off\r\nset N=0\r\n:next\r\nset /a N+=1 > nul\r\nset F={starts}\\%N%\r\n\
                  mkdir \"%F%\" 2> nul || goto next\r\n\
                  (echo args %*& echo env %{var}%& echo cwd %CD%& mode con) > \"%F%.tmp\"\r\n\
-                 ren \"%F%.tmp\" *.txt\r\ncmd.exe /d /q\r\n"
+                 ren \"%F%.tmp\" *.txt\r\n:read\r\nset /p L=\r\nif \"%L%\"==\"exit\" exit\r\ngoto read\r\n"
             );
             self.write("stub.cmd", &script);
             let script = self.path("stub.cmd").display().to_string();
