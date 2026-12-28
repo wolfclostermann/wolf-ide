@@ -58,15 +58,19 @@ pub fn override_command(command_override: Option<&str>) -> Option<Vec<String>> {
     (!argv.is_empty()).then_some(argv)
 }
 
-/// The orchestrator's argv: `claude [--add-dir <dir>]... [--append-system-prompt-file <file>]
+/// The orchestrator's argv: `<program> [--add-dir <dir>]... [--append-system-prompt-file <file>]
 /// (--session-id | --resume) <uuid> [--settings <file>]`.
-pub fn orchestrator_command(launch: &Launch, settings: Option<&Path>) -> Vec<String> {
+pub fn orchestrator_command(
+    program: &[String],
+    launch: &Launch,
+    settings: Option<&Path>,
+) -> Vec<String> {
     let id = if launch.resume {
         "--resume"
     } else {
         "--session-id"
     };
-    let mut argv = vec![CLAUDE.to_string()];
+    let mut argv = program.to_vec();
     // `--add-dir` takes every argument up to the next option, so an option must follow it.
     for dir in &launch.add_dirs {
         argv.push("--add-dir".to_string());
@@ -143,12 +147,16 @@ fn find_session_dir_in(root: &Path, session_id: &str) -> Option<PathBuf> {
 mod tests {
     use super::*;
 
+    fn claude() -> Vec<String> {
+        vec![CLAUDE.to_string()]
+    }
+
     #[test]
     fn claude_with_a_chosen_session_id() {
         let launch = Launch::new_session();
         assert_eq!(launch.session_id.get_version_num(), 4);
         assert_eq!(
-            orchestrator_command(&launch, None),
+            orchestrator_command(&claude(), &launch, None),
             ["claude", "--session-id", &launch.session_id.to_string()]
         );
     }
@@ -157,7 +165,7 @@ mod tests {
     fn claude_resuming_a_session_with_hook_settings() {
         let launch = Launch::resume(Uuid::new_v4());
         assert_eq!(
-            orchestrator_command(&launch, Some(Path::new("s.json"))),
+            orchestrator_command(&claude(), &launch, Some(Path::new("s.json"))),
             [
                 "claude",
                 "--resume",
@@ -174,7 +182,7 @@ mod tests {
         launch.add_dirs = vec!["/a b".into(), "/c".into()];
         launch.brief_file = Some("/k.brief.md".into());
         assert_eq!(
-            orchestrator_command(&launch, None),
+            orchestrator_command(&claude(), &launch, None),
             [
                 "claude",
                 "--add-dir",

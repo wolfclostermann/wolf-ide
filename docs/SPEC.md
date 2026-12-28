@@ -428,6 +428,32 @@ inference and attention as clanker-wrangler §4.3.
 Plain `wi` starts Claude in the current folder, as an ad-hoc agent listed under **Agents**, with the
 tasks in the sidebar beside it. `wi --resume <id>` does the same with an existing session.
 
+Settled when building it (`sidebar`, `sidebar_view`, `app::sidebar`; milestone 2, step 5):
+
+- **Rows:** each project (`▾` unfolded, `▸` folded) with its tasks under it, both in tracker order
+  (priority, then title), then the heading `Agents` and the open workspaces that are no task's,
+  named after their folder. A task or agent has `●` while its orchestrator is working, else `○`
+  (also a task that isn't open); the workspace in the main pane has `◀` after its name. `!` and
+  `✓ all done` wait for attention flags (milestone 5). Long names are cut with `…`. Projects start
+  unfolded, and folding lasts until `wi` quits.
+- **Selection:** follows its project or task by id (by file while it has none) through tracker
+  changes. If it goes, the one now at that place is selected; a task moved into a folded project
+  selects the project. The first time the sidebar is focused it selects the workspace shown.
+- **`⏎`:** folds or unfolds a project; shows an open agent or task and focuses the main pane;
+  on a task that isn't open it only says so (opening is step 8).
+- **Preview:** while the sidebar is focused in COMMAND and a task that isn't open is selected, the
+  main pane shows its title, project, priority, repos, progress and the text of TASK.md, cut at
+  the bottom (no scrolling, and no Markdown rendering beyond bold headings). The orchestrator
+  underneath keeps running and keeps its size.
+- **Width:** `layout.sidebar_width` (24). It has its own column while that leaves the panes at
+  least 80 columns (a window of 104 with the default). In a narrower one it is hidden, and drawn
+  over the left of the panes only while focused in COMMAND, so no PTY is resized by focusing it.
+- **Tracker:** `tracker.dir` is polled every 2 s on a thread of its own (`tracker::watch`); the
+  screen is redrawn when the rows or the preview change. A missing folder isn't created.
+- **Config:** `config.toml` is loaded at start, and its warnings show together as one notice.
+  `command` replaces `claude` (the session arguments are added to it); `WI_COMMAND` replaces the
+  whole command line.
+
 ### 4.4 Keys
 
 clanker-wrangler's keymap (INSERT / COMMAND modes, double-tap Ctrl or `Ctrl-a`, `n`, `!`, `x`,
@@ -449,25 +475,30 @@ and in INSERT they are typed as usual):
 
 | Key | Action |
 | --- | --- |
-| `h` / `l` | Focus the pane to the left / right: main pane, subagent column. The sidebar joins them when it is built (§9, step 5 of milestone 2) |
-| `j` / `k` | Next / previous subagent while the column is focused, as `s` / `S`: column order, collapsed rows included, wrapping. Nothing while the main pane is focused. Sidebar entries come with the sidebar |
-| `Ctrl-d` / `Ctrl-u` | Scroll the focused pane half its height down / up |
-| `g` / `G` | The focused pane's top / back to following the latest output |
+| `h` / `l` | Focus the pane to the left / right: sidebar, main pane, subagent column |
+| `j` / `k` | Next / previous within the focused column, wrapping: sidebar entries, or subagents as `s` / `S` (column order, collapsed rows included). Nothing while the main pane is focused |
+| `Ctrl-d` / `Ctrl-u` | Scroll the focused pane half its height down / up. In the sidebar, move the selection that far |
+| `g` / `G` | The focused pane's top / back to following the latest output. In the sidebar, the first / last entry |
+| `⏎` | In the sidebar, fold a project or show what is open (§4.3) |
 
-- **Focus colours:** in COMMAND the focused pane has a yellow border, be it the main pane or a
-  subagent; in INSERT the main pane, which gets the typing, has a cyan one. All other borders are
-  dim, so one pane at most stands out.
-- The **focused pane** is the focused subagent (§5.3), else the main pane. Clicking
-  the main pane doesn't change which; `h` does.
-- `l` returns to the subagent focused last, else the first in column order. Past either end, and
-  with no subagents, `h` and `l` do nothing. Each workspace remembers its own; `/clear` and
+- **Focus colours:** in COMMAND the focused pane has a yellow border, be it the sidebar, the main
+  pane or a subagent; in INSERT the main pane, which gets the typing, has a cyan one. All other
+  borders are dim, so one pane at most stands out. The sidebar's selected row is in reverse video
+  while it is focused, yellow in COMMAND.
+- The **focused pane** is the sidebar if focused, else the focused subagent (§5.3), else the main
+  pane. The sidebar stays focused through INSERT, where typing always goes to the main pane.
+  Focusing a subagent (`s`, `S`, a click), showing a workspace and clicking the main pane leave
+  the sidebar.
+- From the main pane `l` returns to the subagent focused last, else the first in column order;
+  from the sidebar it goes to the main pane. `h` in the sidebar, `l` in the column and `l` with
+  no subagents do nothing. Each workspace remembers its own; `/clear` and
   `/resume` forget it.
 - Scrolling is as with the wheel (below): the same positions and limits, and reaching the end
   follows the latest output again. On the main pane's alternate screen, which has no scrollback,
   these keys do nothing. While a selection is being dragged they do nothing either.
 - The letters count only without Ctrl or Alt, and `d` / `u` only with Ctrl alone (not AltGr).
 - The status line's COMMAND hints list mode keys, `hjkl` and scrolling first, since a narrow
-  window cuts the end.
+  window cuts the end. While the sidebar is focused they give `⏎ show/fold` and `g/G jump`.
 
 **`1`–`9`** show the workspace at that position (§4.2); a number without one does nothing. `wi` stays
 in COMMAND, as with `s` and `f`. Each workspace keeps its scrollback position, subagent focus and
@@ -564,6 +595,11 @@ scrolled Claude Code's prompt history instead of the pane.
   being read (an offset from the tail would); `None` follows the tail, and scrolling down to the
   end returns to it. The title shows `↑N`, the lines below the view. `f` resets it. A scrolled pane
   renders all of its content each frame, the tail-following one only its last screenful.
+- **Sidebar.** A left click focuses it and selects the row, and on a project also folds or
+  unfolds it. It leaves INSERT for COMMAND, so that keys go where the click did and nothing is
+  typed into a pane that the preview may cover. The wheel scrolls its rows, leaving the
+  selection. A click on the preview goes to the main pane and INSERT, and reaches nothing
+  underneath. A drag begun in a pane is finished there wherever it ends.
 - **Focus.** Clicking a subagent pane or row focuses it (`Column::set_focus`); a row then gets a
   pane (§5.3). Clicking the main pane in COMMAND mode returns to INSERT; the click is then handled
   as usual (forwarded, or starts a selection).
@@ -578,8 +614,8 @@ scrolled Claude Code's prompt history instead of the pane.
   is down the pane holds still**, so output can't change what is being selected: the main pane shows
   its screen as it was at the press (`Workspace::frozen_screen`), and for a drag in a subagent pane the
   column isn't polled. Both catch up at the release.
-- **Feedback.** A **notice** is a message in the bottom status line for 5 s; a newer one replaces
-  it. It and its expiry are part of the frame key, so showing and clearing each redraw. Copying a
+- **Feedback.** A **notice** is a message in the bottom status line for 5 s, in place of the key
+  hints and the session id; a newer one replaces it. It and its expiry are part of the frame key, so showing and clearing each redraw. Copying a
   non-empty selection shows `Copied N characters` (`Copied 1 character`; N counts characters, not
   bytes), and flashes the selected cells (reverse video, green) for 250 ms before they settle into
   the usual highlight; an empty copy shows nothing. A paste in COMMAND mode is still dropped, with
@@ -835,6 +871,9 @@ Rewritten from clanker-wrangler §6.2 for projects and tasks, same structure:
   (leave them alone).
 - **Delegation:** if the project has no agents of its own, use the shipped tiers (§7.4). `wi`
   doesn't look for agents: the brief states the condition.
+
+If some of a task's repos fail to get a worktree, the task opens with the others: a notice gives the
+reason, and the brief names the repos that are missing (decided with the user; built in step 8).
 
 The brief names the files and doesn't copy their summaries or notes. Each value from the tracker is
 kept to one line: line breaks and control characters become spaces.

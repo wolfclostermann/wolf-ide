@@ -12,6 +12,7 @@ use std::time::Duration;
 use toml::{Table, Value};
 use uuid::Uuid;
 
+use crate::session::CLAUDE;
 use crate::subagent::{self, PaneMode};
 use crate::tracker::expand_path;
 
@@ -83,7 +84,7 @@ impl Default for Config {
         Config {
             projects_root: expand_path(PROJECTS_ROOT),
             scan_depth: 3,
-            command: vec!["claude".to_string()],
+            command: vec![CLAUDE.to_string()],
             restore_panes: true,
             scrollback: 10_000,
             keys: Keys {

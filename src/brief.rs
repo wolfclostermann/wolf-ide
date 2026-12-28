@@ -267,7 +267,7 @@ impl Drop for BriefFile {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::session::{Launch, orchestrator_command};
+    use crate::session::{CLAUDE, Launch, orchestrator_command};
     use crate::tracker::Doc;
 
     /// A made-up tracker and worktree folder. Nothing is created there unless a test does it.
@@ -452,7 +452,7 @@ mod tests {
 
         let mut launch = Launch::new_session();
         launch.add_dirs = start.add_dirs;
-        let argv = orchestrator_command(&launch, None);
+        let argv = orchestrator_command(&[CLAUDE.to_string()], &launch, None);
         assert!(!argv.iter().any(|a| a.contains("Obey")), "{argv:?}");
     }
 
@@ -473,7 +473,7 @@ mod tests {
         let mut launch = Launch::new_session();
         launch.add_dirs = start.add_dirs.clone();
         launch.brief_file = Some(f.root.join("k.brief.md"));
-        let argv = orchestrator_command(&launch, None);
+        let argv = orchestrator_command(&[CLAUDE.to_string()], &launch, None);
         let dirs: Vec<PathBuf> = argv
             .windows(2)
             .filter(|w| w[0] == "--add-dir")
@@ -531,7 +531,10 @@ mod tests {
         launch.add_dirs = start.add_dirs;
         launch.brief_file = Some(f.root.join("sessions").join("key.brief.md"));
         println!("cwd: {}", start.cwd.display());
-        println!("{:#?}", orchestrator_command(&launch, None));
+        println!(
+            "{:#?}",
+            orchestrator_command(&[CLAUDE.to_string()], &launch, None)
+        );
         println!("{}", start.brief.unwrap());
     }
 }

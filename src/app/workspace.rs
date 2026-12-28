@@ -17,12 +17,13 @@ use ratatui::layout::Rect;
 use uuid::Uuid;
 
 use super::mouse::{self as routing, Action, PaneMouse, Target};
-use super::{FLASH, SCROLLBACK, poll_due};
+use super::{FLASH, poll_due};
+use crate::config::Config;
 use crate::mouse;
 use crate::selection::{self, Selection};
 use crate::session::{self, Launch};
 use crate::session_hook::{self, Report, SessionFile};
-use crate::subagent::{Column, Config as ColumnConfig, Status as AgentStatus};
+use crate::subagent::{Column, Status as AgentStatus};
 use crate::subagent_view::{self, Region};
 use crate::term::{Size, Status, Term};
 use crate::transcript::SessionWatcher;
@@ -31,7 +32,7 @@ use crate::ui;
 /// Tells workspaces apart for as long as `wi` runs. Their position in the list won't do: it moves
 /// when an earlier one closes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct WorkspaceId(pub(super) u64);
+pub struct WorkspaceId(pub(crate) u64);
 
 /// How the keys scroll the focused pane (SPEC §4.4 "Vim keys").
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -52,10 +53,14 @@ pub enum Effect {
     Copy(String),
 }
 
-/// One orchestrator and everything that is its own. The task it is for (tracker id, title, folder)
-/// joins these fields when the sidebar opens tasks (docs/plans/milestone-2.md, step 8).
+/// One orchestrator and everything that is its own.
 pub struct Workspace {
     id: WorkspaceId,
+    /// The folder it was started in, by its last part: what the sidebar calls it.
+    name: String,
+    /// The id of the tracker task it is for; `None` for an ad-hoc agent. Nothing opens a task
+    /// yet (docs/plans/milestone-2.md, step 8).
+    task: Option<String>,
     /// How the orchestrator was started; its session id follows `/clear` and `/resume`.
     launch: Launch,
     /// Where Claude reports session changes; `None` for another command, or if setting it up
@@ -89,6 +94,7 @@ impl Workspace {
         size: Size,
         launch: Launch,
         command_override: Option<&str>,
+        config: &Config,
     ) -> Result<(Workspace, Option<String>)> {
         // portable-pty would start the program in the home folder instead.
         ensure!(cwd.is_dir(), "{} is not a folder", cwd.display());
@@ -102,17 +108,24 @@ impl Workspace {
                 // Claude still works; only /clear and /resume go unnoticed.
                 Err(e) => warning = Some(format!("Can't follow /clear and /resume: {e:#}")),
             }
-            session::orchestrator_command(&launch, session_file.as_ref().map(SessionFile::settings))
+            let settings = session_file.as_ref().map(SessionFile::settings);
+            session::orchestrator_command(&config.command, &launch, settings)
         });
-        let term = Term::spawn(cwd, &command, size, SCROLLBACK)?;
+        let term = Term::spawn(cwd, &command, size, config.scrollback)?;
         let workspace = Workspace {
             id,
+            name: cwd
+                .file_name()
+                .unwrap_or(cwd.as_os_str())
+                .to_string_lossy()
+                .into_owned(),
+            task: None,
             launch,
             session_file,
             term,
             watcher,
             located: false,
-            column: Column::new(ColumnConfig::default()),
+            column: Column::new(config.subagents.clone()),
             column_seq: 0,
             last_poll: None,
             regions: Vec::new(),
@@ -126,6 +139,19 @@ impl Workspace {
 
     pub fn id(&self) -> WorkspaceId {
         self.id
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn task(&self) -> Option<&str> {
+        self.task.as_deref()
+    }
+
+    #[cfg(test)]
+    pub fn set_task(&mut self, task: &str) {
+        self.task = Some(task.to_string());
     }
 
     pub fn launch(&self) -> &Launch {
@@ -151,6 +177,12 @@ impl Workspace {
     /// The selection to highlight: the content area it lies in and the cells.
     pub fn selection(&self) -> Option<(Rect, Selection)> {
         self.mouse.selection()
+    }
+
+    /// Whether a button pressed on the program is still down: its drags and release are owed
+    /// to the program wherever they happen.
+    pub fn forwarding(&self) -> bool {
+        self.mouse.forwarding()
     }
 
     /// The screen to show instead of the orchestrator's live one, while a selection is dragged
@@ -181,7 +213,7 @@ impl Workspace {
         self.column_seq += 1;
     }
 
-    /// `h`: from the subagent column to the main pane. Nothing to the left of that yet.
+    /// `h`: from the subagent column to the main pane.
     pub fn focus_main(&mut self) {
         if self.column.focused().is_some() {
             self.change_column(|c| c.set_focus(None));
@@ -517,8 +549,15 @@ mod tests {
         let size = Size { rows: 37, cols: 78 };
         let program = crate::platform::shell::echoing_program().join(" ");
         let launch = Launch::new_session();
-        let (mut ws, warning) =
-            Workspace::open(WorkspaceId(0), &cwd, size, launch, Some(&program)).unwrap();
+        let (mut ws, warning) = Workspace::open(
+            WorkspaceId(0),
+            &cwd,
+            size,
+            launch,
+            Some(&program),
+            &Config::default(),
+        )
+        .unwrap();
         assert_eq!(warning, None);
         let report = |agent: &str| {
             let session_id = Uuid::new_v4();
@@ -574,8 +613,15 @@ mod tests {
         let size = Size { rows: 37, cols: 78 };
         let program = crate::platform::shell::echoing_program().join(" ");
         let launch = Launch::new_session();
-        let (mut ws, _) =
-            Workspace::open(WorkspaceId(0), &cwd, size, launch, Some(&program)).unwrap();
+        let (mut ws, _) = Workspace::open(
+            WorkspaceId(0),
+            &cwd,
+            size,
+            launch,
+            Some(&program),
+            &Config::default(),
+        )
+        .unwrap();
         let t0 = Instant::now();
         ws.poll_column(false, t0);
         assert_eq!(ws.last_poll, Some(t0));
