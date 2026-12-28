@@ -564,12 +564,21 @@ Details (decided when building it):
 - The focused subagent always has a pane, taking the place of the least recently active one
   (even a collapsed finished one expands while focused).
 - `s` / `S` step through the column order (panes and rows alike), wrapping.
+- Each subagent has a **number**, at the start of its pane title and of its row, so it can be
+  followed as panes and rows change places. Numbers follow the column order: top-level ones `1`,
+  `2`, `3`; nested ones `2.1`, `2.2`, `2.1.1` under their parent, so a nested one starting later
+  renumbers no other. One whose parent isn't found counts as top level (and keeps its
+  `spawnDepth` indent). A number doesn't depend on focus, activity or being a pane or a row; it
+  changes only if an earlier-started top-level subagent is discovered later. `/clear` starts
+  again from 1. The focused pane's number is shown in reverse video, in the border's magenta.
 - Drawing (`src/subagent_view.rs`): a pane shows the *end* of its content unless scrolled with
   the wheel (§4.4 "Mouse"); the
-  title carries `type · model · description` and, right-aligned, status and elapsed (`0m41`,
-  `1m20`, `1h05`); a focused pane has a magenta border. Rows read
-  `▸ type · model · status · elapsed · description`, indented two cells per nesting level, below
-  the panes. Polling is every 500 ms while a subagent runs or the orchestrator is working, else 2 s.
+  title carries `number type · model · description` and, right-aligned, status and elapsed
+  (`0m41`, `1m20`, `1h05`); a focused pane has a magenta border. Rows read
+  `▸ number type · model · status · elapsed · description`, indented two cells per nesting level,
+  below the panes. A nested pane's title has `↳` after the number. In a narrow column the
+  description is cut first; the number stays. Polling is every 500 ms while a subagent runs or
+  the orchestrator is working, else 2 s.
 
 ### 5.4 Config
 
