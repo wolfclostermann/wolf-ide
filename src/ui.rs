@@ -1,6 +1,6 @@
-//! Drawing everything: the task layout (SPEC §4.2) of the
-//! workspace shown, with its orchestrator in the main area and its subagent column on the right, and
-//! the bottom status line.
+//! Drawing everything: the task layout (SPEC §4.2): the sidebar on the left, the shown
+//! workspace's orchestrator in the main area and its subagent column on the right, and the bottom
+//! status line.
 
 use std::time::{Instant, SystemTime};
 
@@ -15,12 +15,19 @@ use tui_term::widget::{Cursor, PseudoTerminal};
 use crate::app::{App, Mode};
 use crate::mouse;
 use crate::selection::Selection;
+use crate::sidebar_view;
 use crate::subagent_view;
 use crate::term::{Size, Status};
 
-/// The screen regions of the task layout (milestone 1: no sidebar yet).
+/// The fewest columns the panes keep beside the sidebar (SPEC §4.3).
+const MIN_PANES_WIDTH: u16 = 80;
+
+/// The screen regions of the task layout.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Areas {
+    /// The sidebar, border included; empty when it isn't shown. In a narrow window it lies over
+    /// the left of the panes.
+    pub sidebar: Rect,
     /// The orchestrator pane, border included.
     pub main: Rect,
     /// The subagent column.
@@ -45,15 +52,42 @@ impl Areas {
     }
 }
 
+/// The layout without a sidebar.
+#[cfg(test)]
 pub fn layout(area: Rect) -> Areas {
+    layout_with_sidebar(area, 0, false)
+}
+
+/// The layout with a sidebar `width` cells wide. It has its own column while that leaves the
+/// panes [`MIN_PANES_WIDTH`]; in a narrower window it is only there `over` them, so that no PTY
+/// is resized when it comes and goes.
+pub fn layout_with_sidebar(area: Rect, width: u16, over: bool) -> Areas {
     let [body, status] = Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(area);
+    let width = width.min(body.width);
+    let beside = body.width - width >= MIN_PANES_WIDTH;
+    let sidebar = Rect {
+        width: if beside || over { width } else { 0 },
+        ..body
+    };
+    let taken = if beside { width } else { 0 };
+    let panes = Rect {
+        x: body.x + taken,
+        width: body.width - taken,
+        ..body
+    };
     let [main, subagents] =
-        Layout::horizontal([Constraint::Fill(2), Constraint::Fill(1)]).areas(body);
+        Layout::horizontal([Constraint::Fill(2), Constraint::Fill(1)]).areas(panes);
     Areas {
+        sidebar,
         main,
         subagents,
         status,
     }
+}
+
+/// Where the sidebar's rows go: inside its border.
+pub fn sidebar_inner(sidebar: Rect) -> Rect {
+    pane_block().inner(sidebar)
 }
 
 fn pane_block() -> Block<'static> {
@@ -64,15 +98,38 @@ pub fn draw(frame: &mut Frame, app: &App, areas: &Areas, now: SystemTime) {
     draw_orchestrator(frame, app, areas.main);
     let command = app.mode() == Mode::Command;
     subagent_view::draw(frame, app.shown().column(), areas.subagents, now, command);
+    let preview = app.preview();
+    if let Some((project, task)) = preview {
+        // Beside the sidebar, where that lies over the pane.
+        let left = areas.sidebar.right().max(areas.main.x);
+        let area = Rect {
+            x: left,
+            width: areas.main.right().saturating_sub(left),
+            ..areas.main
+        };
+        sidebar_view::draw_preview(frame, project, task, area);
+    }
     let at = Instant::now();
     draw_status_line(frame, app, areas.status, at);
-    if let Some((area, selection)) = app.shown().selection() {
+    if let Some((area, selection)) = app.shown().selection()
+        // Not over the preview, which covers the main pane's cells.
+        && !(preview.is_some() && area.intersects(areas.main))
+    {
         if app.shown().flashing(at) {
             flash(frame.buffer_mut(), area, &selection);
         } else {
             highlight(frame.buffer_mut(), area, &selection);
         }
     }
+    // Last, as it may lie over the panes.
+    sidebar_view::draw(
+        frame,
+        app.sidebar(),
+        areas.sidebar,
+        app.shown().id(),
+        app.sidebar_focused(),
+        command,
+    );
 }
 
 /// Show the selected cells of `area` in reverse video.
@@ -145,7 +202,7 @@ fn draw_orchestrator(frame: &mut Frame, app: &App, area: Rect) {
     // One border is coloured: the pane that gets the keys (SPEC §4.4 "Focus colours").
     let border = match app.mode() {
         Mode::Insert => Style::new().fg(Color::Cyan),
-        Mode::Command if app.shown().column().focused().is_some() => {
+        Mode::Command if app.sidebar_focused() || app.shown().column().focused().is_some() => {
             Style::new().fg(Color::DarkGray)
         }
         Mode::Command => Style::new().fg(Color::Yellow),
@@ -183,6 +240,12 @@ fn draw_status_line(frame: &mut Frame, app: &App, area: Rect, now: Instant) {
             },
         ),
     };
+    let keys = match app.mode() {
+        Mode::Command if app.sidebar_focused() => {
+            "  q quit · i/Esc insert · hjkl move · ⏎ show/fold · ^d/^u g/G jump"
+        }
+        _ => keys,
+    };
     let mut left = vec![mode.add_modifier(Modifier::BOLD), Span::raw(keys)];
     if let Some(notice) = app.notice(now) {
         left.push(Span::raw("  "));
@@ -198,4 +261,31 @@ fn draw_status_line(frame: &mut Frame, app: &App, area: Rect, now: Instant) {
         .right_aligned();
     frame.render_widget(Paragraph::new(left), area);
     frame.render_widget(Paragraph::new(right), area);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The sidebar has its own column while the panes keep 80 (SPEC §4.3); else it is only ever
+    /// drawn over them.
+    #[test]
+    fn the_sidebar_gives_way_in_a_narrow_window() {
+        let at = |width, over| layout_with_sidebar(Rect::new(0, 0, width, 30), 24, over);
+        let wide = at(104, false);
+        assert_eq!(wide.sidebar, Rect::new(0, 0, 24, 29));
+        assert_eq!((wide.main.x, wide.subagents.right()), (24, 104));
+        assert_eq!(at(104, true), wide);
+
+        let narrow = at(103, false);
+        assert!(narrow.sidebar.is_empty());
+        assert_eq!(narrow, layout(Rect::new(0, 0, 103, 30)));
+        let over = at(103, true);
+        assert_eq!(over.sidebar, Rect::new(0, 0, 24, 29));
+        assert_eq!((over.main, over.subagents), (narrow.main, narrow.subagents));
+
+        // Narrower than the sidebar itself.
+        assert_eq!(at(10, true).sidebar.width, 10);
+        assert_eq!(at(0, true).sidebar.width, 0);
+    }
 }

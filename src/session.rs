@@ -51,18 +51,19 @@ pub fn override_command(command_override: Option<&str>) -> Option<Vec<String>> {
     (!argv.is_empty()).then_some(argv)
 }
 
-/// The orchestrator's argv: `claude (--session-id | --resume) <uuid> [--settings <file>]`.
-pub fn orchestrator_command(launch: &Launch, settings: Option<&Path>) -> Vec<String> {
+/// The orchestrator's argv: `<program> (--session-id | --resume) <uuid> [--settings <file>]`.
+pub fn orchestrator_command(
+    program: &[String],
+    launch: &Launch,
+    settings: Option<&Path>,
+) -> Vec<String> {
     let id = if launch.resume {
         "--resume"
     } else {
         "--session-id"
     };
-    let mut argv = vec![
-        CLAUDE.to_string(),
-        id.to_string(),
-        launch.session_id.to_string(),
-    ];
+    let mut argv = program.to_vec();
+    argv.extend([id.to_string(), launch.session_id.to_string()]);
     if let Some(file) = settings {
         argv.push("--settings".to_string());
         argv.push(file.to_string_lossy().into_owned());
@@ -128,12 +129,16 @@ fn find_session_dir_in(root: &Path, session_id: &str) -> Option<PathBuf> {
 mod tests {
     use super::*;
 
+    fn claude() -> Vec<String> {
+        vec![CLAUDE.to_string()]
+    }
+
     #[test]
     fn claude_with_a_chosen_session_id() {
         let launch = Launch::new_session();
         assert_eq!(launch.session_id.get_version_num(), 4);
         assert_eq!(
-            orchestrator_command(&launch, None),
+            orchestrator_command(&claude(), &launch, None),
             ["claude", "--session-id", &launch.session_id.to_string()]
         );
     }
@@ -142,7 +147,7 @@ mod tests {
     fn claude_resuming_a_session_with_hook_settings() {
         let launch = Launch::resume(Uuid::new_v4());
         assert_eq!(
-            orchestrator_command(&launch, Some(Path::new("s.json"))),
+            orchestrator_command(&claude(), &launch, Some(Path::new("s.json"))),
             [
                 "claude",
                 "--resume",

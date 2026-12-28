@@ -3,6 +3,7 @@
 //! to one orchestrator is in [`workspace`].
 
 mod mouse;
+mod sidebar;
 mod workspace;
 
 use std::io::Write;
@@ -19,19 +20,21 @@ use ratatui::crossterm::event::{
 use ratatui::layout::Rect;
 
 use crate::clipboard;
+use crate::config::Config;
 use crate::input::{self, BareModifiers};
 use crate::keys;
 use crate::notice::{self, Notices};
 use crate::panics;
 use crate::session::Launch;
+use crate::sidebar::Sidebar;
+use crate::subagent::Column;
 use crate::term::Status;
+use crate::tracker::watch::Watch;
 use crate::ui;
 
 use workspace::{Effect, Scroll};
 pub use workspace::{Workspace, WorkspaceId};
 
-/// Lines of scrollback kept per pane (the config's `scrollback` default, SPEC §3.3).
-pub const SCROLLBACK: usize = 10_000;
 /// How long to wait for input before the next tick.
 const EVENT_POLL: Duration = Duration::from_millis(50);
 /// How long a copied selection flashes (SPEC §4.4 "Feedback").
@@ -75,6 +78,9 @@ pub struct FrameKey {
     /// Which status-line notice is showing (`None`: none), so one appearing, being replaced and
     /// expiring each redraw.
     pub notice: Option<u64>,
+    /// Bumped when the sidebar's rows, selection, scrolling or preview change.
+    pub sidebar_seq: u64,
+    pub sidebar_focused: bool,
 }
 
 /// How often to poll the subagent transcripts: fast while a subagent or the orchestrator is
@@ -112,6 +118,11 @@ pub struct App {
     bare_modifiers: BareModifiers,
     /// The notice that double-tap Ctrl is unavailable has been shown (it is shown once).
     double_tap_notice_shown: bool,
+    config: Config,
+    sidebar: Sidebar,
+    /// The sidebar is the focused pane. Then no subagent of the shown workspace is.
+    sidebar_focused: bool,
+    tracker: Option<Watch>,
 }
 
 impl App {
@@ -122,6 +133,7 @@ impl App {
         screen: Rect,
         launch: Launch,
         command_override: Option<&str>,
+        config: Config,
     ) -> Result<App> {
         let mut app = App {
             workspaces: Vec::new(),
@@ -130,13 +142,17 @@ impl App {
             closing: Vec::new(),
             mode: Mode::Insert,
             quit: false,
-            areas: ui::layout(screen),
+            areas: ui::layout_with_sidebar(screen, config.layout.sidebar_width, false),
             ignore_drag: false,
             to_terminal: Vec::new(),
             notices: Notices::default(),
-            double_tap: keys::DoubleTap::default(),
+            double_tap: keys::DoubleTap::new(config.keys.double_tap_window),
             bare_modifiers: BareModifiers::Unknown,
             double_tap_notice_shown: false,
+            config,
+            sidebar: Sidebar::default(),
+            sidebar_focused: false,
+            tracker: None,
         };
         app.open(cwd, launch, command_override)?;
         Ok(app)
@@ -152,13 +168,16 @@ impl App {
     ) -> Result<WorkspaceId> {
         let id = WorkspaceId(self.next_id);
         let size = self.areas.main_term_size();
-        let (workspace, warning) = Workspace::open(id, cwd, size, launch, command_override)?;
+        let (workspace, warning) =
+            Workspace::open(id, cwd, size, launch, command_override, &self.config)?;
         self.next_id += 1;
         if !self.workspaces.is_empty() {
             self.leave_shown();
         }
         self.workspaces.push(workspace);
         self.shown = self.workspaces.len() - 1;
+        self.sidebar_focused = false;
+        self.refresh_sidebar();
         if let Some(warning) = warning {
             self.notices.show(warning, Instant::now());
         }
@@ -203,7 +222,9 @@ impl App {
         }
         if was_shown {
             self.shown_mut().on_shown();
+            self.sidebar_focused = false;
         }
+        self.refresh_sidebar();
         true
     }
 
@@ -242,6 +263,7 @@ impl App {
         }
         self.forward_clipboard();
         self.closing.retain(|reaper| !reaper.is_finished());
+        self.refresh_sidebar();
         if let Some(thread) = panics::take_new() {
             self.notices.show(
                 format!("Internal error in {thread}: a pane may be stuck, details on quit"),
@@ -262,6 +284,15 @@ impl App {
     /// Bytes to write to the real terminal, outside the drawn frame.
     pub fn take_terminal_output(&mut self) -> Vec<u8> {
         std::mem::take(&mut self.to_terminal)
+    }
+
+    /// Show what went wrong while starting, keeping a notice already there.
+    pub fn show_warnings(&mut self, mut warnings: Vec<String>, now: Instant) {
+        if warnings.is_empty() {
+            return;
+        }
+        warnings.extend(self.notices.text(now).map(str::to_string));
+        self.notices.show(warnings.join(" · "), now);
     }
 
     /// The status-line notice to show at `now`.
@@ -317,6 +348,8 @@ impl App {
             mode: self.mode,
             double_tap: self.double_tap_enabled(),
             notice: self.notices.key(now),
+            sidebar_seq: self.sidebar.seq(),
+            sidebar_focused: self.sidebar_focused,
         }
     }
 
@@ -324,6 +357,9 @@ impl App {
     /// everything, for the mouse.
     pub fn layout_frame(&mut self, areas: &ui::Areas, now: SystemTime) {
         self.areas = *areas;
+        // Its rows are inside a border, and as high as the panes, also while it isn't shown.
+        let rows = areas.main.height.saturating_sub(2);
+        self.sidebar.set_height(usize::from(rows));
         self.shown_mut().layout_frame(areas, now);
     }
 
@@ -346,7 +382,7 @@ impl App {
                 if self.double_tap_enabled() && self.double_tap.key(&key, now) {
                     self.toggle_mode();
                 } else if keys::is_press(&key) {
-                    self.handle_key(key);
+                    self.handle_key(key, now);
                 }
             }
             Event::Paste(text) if self.mode == Mode::Insert => {
@@ -367,10 +403,20 @@ impl App {
             MouseEventKind::Down(_) | MouseEventKind::Moved => self.ignore_drag = false,
             _ => {}
         }
+        if self.mouse_in_sidebar(&ev, now) {
+            return;
+        }
         let areas = self.areas;
-        for effect in self.shown_mut().handle_mouse(&ev, &areas, now) {
+        self.pass_to_workspace(&ev, &areas, now);
+    }
+
+    fn pass_to_workspace(&mut self, ev: &MouseEvent, areas: &ui::Areas, now: Instant) {
+        for effect in self.shown_mut().handle_mouse(ev, areas, now) {
             match effect {
-                Effect::Insert => self.mode = Mode::Insert,
+                Effect::Insert => {
+                    self.mode = Mode::Insert;
+                    self.sidebar_focused = false;
+                }
                 Effect::Copy(text) => {
                     self.to_terminal.extend(clipboard::osc52(&text));
                     if let Some(message) = notice::copied(&text) {
@@ -379,9 +425,13 @@ impl App {
                 }
             }
         }
+        // A click on a subagent took the focus.
+        if self.shown().column().focused().is_some() {
+            self.sidebar_focused = false;
+        }
     }
 
-    fn handle_key(&mut self, key: KeyEvent) {
+    fn handle_key(&mut self, key: KeyEvent, now: Instant) {
         match self.mode {
             Mode::Insert => {
                 if keys::is_command_key(&key) {
@@ -407,25 +457,65 @@ impl App {
                 let plain = key.modifiers.difference(KeyModifiers::SHIFT).is_empty();
                 let ctrl = key.modifiers.difference(KeyModifiers::SHIFT) == KeyModifiers::CONTROL;
                 match key.code {
-                    KeyCode::Char('h') if plain => self.shown_mut().focus_main(),
-                    KeyCode::Char('l') if plain => self.shown_mut().focus_column(),
-                    KeyCode::Char('j') if plain => self.shown_mut().step_in_column(true),
-                    KeyCode::Char('k') if plain => self.shown_mut().step_in_column(false),
+                    KeyCode::Char('q') => self.quit = true,
+                    KeyCode::Char('i') | KeyCode::Esc => self.mode = Mode::Insert,
+                    KeyCode::Enter if self.sidebar_focused => self.activate(now),
+                    KeyCode::Char('h') if plain && !self.sidebar_focused => {
+                        if self.shown().column().focused().is_some() {
+                            self.shown_mut().focus_main();
+                        } else {
+                            self.focus_sidebar();
+                        }
+                    }
+                    KeyCode::Char('l') if plain => {
+                        if self.sidebar_focused {
+                            self.sidebar_focused = false;
+                        } else {
+                            self.shown_mut().focus_column();
+                        }
+                    }
+                    KeyCode::Char(c @ ('j' | 'k')) if plain => {
+                        if self.sidebar_focused {
+                            self.sidebar.step(c == 'j');
+                        } else {
+                            self.shown_mut().step_in_column(c == 'j');
+                        }
+                    }
+                    KeyCode::Char('d' | 'D') if ctrl && self.sidebar_focused => {
+                        self.sidebar.half_page(true);
+                    }
+                    KeyCode::Char('u' | 'U') if ctrl && self.sidebar_focused => {
+                        self.sidebar.half_page(false);
+                    }
+                    KeyCode::Char('g') if plain && self.sidebar_focused => self.sidebar.first(),
+                    KeyCode::Char('G') if plain && self.sidebar_focused => self.sidebar.last(),
                     KeyCode::Char('d' | 'D') if ctrl => self.scroll_focused(Scroll::HalfDown),
                     KeyCode::Char('u' | 'U') if ctrl => self.scroll_focused(Scroll::HalfUp),
                     KeyCode::Char('g') if plain => self.scroll_focused(Scroll::Top),
                     KeyCode::Char('G') if plain => self.scroll_focused(Scroll::Follow),
-                    KeyCode::Char('q') => self.quit = true,
-                    KeyCode::Char('i') | KeyCode::Esc => self.mode = Mode::Insert,
-                    KeyCode::Char('s') => self.shown_mut().change_column(|c| c.focus_next()),
-                    KeyCode::Char('S') => self.shown_mut().change_column(|c| c.focus_prev()),
+                    KeyCode::Char('s') => self.step_subagent(Column::focus_next),
+                    KeyCode::Char('S') => self.step_subagent(Column::focus_prev),
                     KeyCode::Char('f') => {
                         self.shown_mut().change_column(|c| c.toggle_focused_mode());
                     }
-                    KeyCode::Char(n @ '1'..='9') => self.show(n as usize - '1' as usize),
+                    KeyCode::Char(n @ '1'..='9') => {
+                        let index = n as usize - '1' as usize;
+                        if index < self.workspaces.len() {
+                            self.show(index);
+                            self.sidebar_focused = false;
+                        }
+                    }
                     _ => {}
                 }
             }
+        }
+    }
+
+    /// `s` / `S`: focus a subagent, from wherever the focus is.
+    fn step_subagent(&mut self, step: fn(&mut Column)) {
+        self.shown_mut().change_column(step);
+        if self.shown().column().focused().is_some() {
+            self.sidebar_focused = false;
         }
     }
 
@@ -436,10 +526,11 @@ impl App {
             .scroll_focused(scroll, &areas, SystemTime::now());
     }
 
-    /// Kill every orchestrator, all at once. The returned handles, including those of workspaces
+    /// Kill every orchestrator, all at once, and stop following the tracker. The returned handles, including those of workspaces
     /// closed just before, finish once their process is gone.
     pub fn close(self) -> Vec<JoinHandle<()>> {
         let mut closing = self.closing;
+        closing.extend(self.tracker.map(Watch::stop));
         closing.extend(self.workspaces.into_iter().filter_map(Workspace::close));
         closing
     }
@@ -488,7 +579,7 @@ where
         let key = app.frame_key();
         if needs_draw(&key, last_key.as_ref(), last_draw.elapsed(), forced) {
             terminal.draw(|frame| {
-                let areas = ui::layout(frame.area());
+                let areas = app.areas(frame.area());
                 let now = SystemTime::now();
                 app.layout_frame(&areas, now);
                 ui::draw(frame, app, &areas, now);
@@ -543,6 +634,8 @@ mod tests {
             notice: None,
             flash: false,
             double_tap: true,
+            sidebar_seq: 0,
+            sidebar_focused: false,
         }
     }
 
@@ -556,7 +649,14 @@ mod tests {
         let cwd = std::env::current_dir().unwrap();
         let screen = Rect::new(0, 0, 120, 40);
         let program = crate::platform::shell::echoing_program().join(" ");
-        let mut app = App::new(&cwd, screen, Launch::new_session(), Some(&program)).unwrap();
+        let mut app = App::new(
+            &cwd,
+            screen,
+            Launch::new_session(),
+            Some(&program),
+            Config::default(),
+        )
+        .unwrap();
         app.layout_frame(&ui::layout(screen), SystemTime::now());
         {
             let mut parser = app.shown().term().parser();
@@ -609,7 +709,14 @@ mod tests {
         let cwd = std::env::current_dir().unwrap();
         let screen = Rect::new(0, 0, 120, 40);
         let program = crate::platform::shell::echoing_program().join(" ");
-        let mut app = App::new(&cwd, screen, Launch::new_session(), Some(&program)).unwrap();
+        let mut app = App::new(
+            &cwd,
+            screen,
+            Launch::new_session(),
+            Some(&program),
+            Config::default(),
+        )
+        .unwrap();
         app.layout_frame(&ui::layout(screen), SystemTime::now());
         app
     }
@@ -882,7 +989,6 @@ mod tests {
         let mut app = command_app();
         let seq = app.shown().column_seq();
         plain(&mut app, 'l');
-        plain(&mut app, 'h');
         assert_eq!(focused(&app), None);
         assert_eq!(app.shown().column_seq(), seq, "nothing to redraw");
 
@@ -896,9 +1002,11 @@ mod tests {
         assert_eq!(focused(&app).as_deref(), Some("b"), "nothing further right");
         plain(&mut app, 'h');
         assert_eq!(focused(&app), None);
-        let seq = app.shown().column_seq();
         plain(&mut app, 'h');
-        assert_eq!(app.shown().column_seq(), seq, "nothing further left");
+        assert!(app.sidebar_focused(), "further left is the sidebar");
+        plain(&mut app, 'l');
+        assert!(!app.sidebar_focused());
+        assert_eq!(focused(&app), None, "back to the main pane first");
         plain(&mut app, 'l');
         assert_eq!(focused(&app).as_deref(), Some("b"), "the one focused last");
         assert_eq!(app.mode, Mode::Command);
@@ -1423,6 +1531,10 @@ mod tests {
                 app.tick();
                 let after = app.frame_key_at(now);
                 if own(app) != before.0 || (after.output_seq, after.status) != before.0 {
+                    return false;
+                }
+                // The background one starting to work does redraw: its sidebar marker.
+                if after.sidebar_seq != before.1.sidebar_seq {
                     return false;
                 }
                 assert_eq!(after, before.1);

@@ -93,6 +93,11 @@ impl State {
         self.drag.as_ref().map(|d| (d.area, d.selection))
     }
 
+    /// Whether a button pressed on the program is still down.
+    pub fn forwarding(&self) -> bool {
+        self.forwarding != 0
+    }
+
     /// The pane a selection is being dragged in: what it shows stays still until the release.
     pub fn selecting(&self) -> Option<&Target> {
         self.drag

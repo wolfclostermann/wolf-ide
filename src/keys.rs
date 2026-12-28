@@ -34,13 +34,20 @@ pub const DOUBLE_TAP_WINDOW: Duration = Duration::from_millis(350);
 
 /// Detects a double tap of a bare Ctrl key (SPEC §4.4 "Double-tap Ctrl"): two press-release
 /// pairs of the same Ctrl key, from the first press to the second release within
-/// [`DOUBLE_TAP_WINDOW`], with no other key pressed in between and no other modifier held.
+/// the window ([`DOUBLE_TAP_WINDOW`] unless configured), with no other key pressed in between and no other modifier held.
 ///
 /// Feed it every key event, releases and repeats included, with [`DoubleTap::key`], and call
 /// [`DoubleTap::interrupt`] for other input that breaks a tap (a paste, a click).
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct DoubleTap {
     state: Tap,
+    window: Duration,
+}
+
+impl Default for DoubleTap {
+    fn default() -> Self {
+        DoubleTap::new(DOUBLE_TAP_WINDOW)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -75,9 +82,16 @@ fn bare_ctrl(key: &KeyEvent) -> Option<ModifierKeyCode> {
 }
 
 impl DoubleTap {
+    pub fn new(window: Duration) -> DoubleTap {
+        DoubleTap {
+            state: Tap::default(),
+            window,
+        }
+    }
+
     /// Feed a key event that arrived at `now`. Returns true when it completes a double tap.
     pub fn key(&mut self, key: &KeyEvent, now: Instant) -> bool {
-        let within = |start: Instant| now.saturating_duration_since(start) <= DOUBLE_TAP_WINDOW;
+        let within = |start: Instant| now.saturating_duration_since(start) <= self.window;
         self.state = match (bare_ctrl(key), key.kind, self.state) {
             // A press with only Ctrl held (Shift held, then Ctrl, doesn't count).
             (Some(c), KeyEventKind::Press, state) if key.modifiers == KeyModifiers::CONTROL => {
@@ -542,6 +556,25 @@ mod tests {
             (at[2], ctrl_down(code)),
             (at[3], ctrl_up(code)),
         ]
+    }
+
+    #[test]
+    fn the_window_is_the_one_given() {
+        use KeyEventKind::{Press, Release};
+        let taps = [(0, Press), (50, Release), (400, Press), (450, Release)];
+        let fires = |mut tap: DoubleTap| {
+            let t0 = Instant::now();
+            taps.iter().any(|&(ms, kind)| {
+                let key = KeyEvent::new_with_kind(
+                    KeyCode::Modifier(ModifierKeyCode::LeftControl),
+                    KeyModifiers::CONTROL,
+                    kind,
+                );
+                tap.key(&key, t0 + Duration::from_millis(ms))
+            })
+        };
+        assert!(!fires(DoubleTap::default()));
+        assert!(fires(DoubleTap::new(Duration::from_millis(500))));
     }
 
     #[test]

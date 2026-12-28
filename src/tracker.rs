@@ -11,6 +11,7 @@
 mod create;
 mod edit;
 mod parse;
+pub mod watch;
 
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap, HashSet};

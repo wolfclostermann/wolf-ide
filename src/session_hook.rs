@@ -181,7 +181,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("wi test hook {}", Uuid::new_v4()));
         let mut s = SessionFile::create(&dir, Uuid::new_v4(), &exe).unwrap();
         let launch = Launch::new_session();
-        let command = orchestrator_command(&launch, Some(s.settings()));
+        let command = orchestrator_command(&["claude".to_string()], &launch, Some(s.settings()));
         let size = Size {
             rows: 40,
             cols: 120,

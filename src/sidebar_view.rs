@@ -1,0 +1,266 @@
+//! Drawing the sidebar and the preview of the selected task (SPEC §4.3).
+
+use ratatui::Frame;
+use ratatui::layout::Rect;
+use ratatui::style::{Color, Modifier, Style, Stylize};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, Clear, Paragraph};
+
+use crate::app::WorkspaceId;
+use crate::sidebar::{Kind, Row, Sidebar};
+use crate::subagent_view::{fit, wrap};
+use crate::tracker::{Project, Task};
+
+fn dim() -> Style {
+    Style::new().fg(Color::DarkGray)
+}
+
+/// Draw the sidebar. `focused` says it gets the keys, in COMMAND or (`command` false) once back
+/// in it; `shown` is the workspace in the main pane.
+pub fn draw(
+    frame: &mut Frame,
+    sidebar: &Sidebar,
+    area: Rect,
+    shown: WorkspaceId,
+    focused: bool,
+    command: bool,
+) {
+    if area.is_empty() {
+        return;
+    }
+    // In a narrow window it lies over the panes.
+    frame.render_widget(Clear, area);
+    let border = if focused && command {
+        Style::new().fg(Color::Yellow)
+    } else {
+        dim()
+    };
+    let block = Block::bordered().title(" sidebar ").border_style(border);
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    let width = usize::from(inner.width);
+    let rows = sidebar.rows().iter().enumerate().skip(sidebar.top());
+    for ((i, row), y) in rows.zip(inner.top()..inner.bottom()) {
+        let mut line = row_line(row, row.workspace == Some(shown), width);
+        if focused && sidebar.selected() == Some(i) {
+            let mut style = Style::new().add_modifier(Modifier::REVERSED);
+            if command {
+                style = style.fg(Color::Yellow);
+            }
+            let used = line.width();
+            line.push_span(" ".repeat(width.saturating_sub(used)));
+            for span in &mut line.spans {
+                span.style = style;
+            }
+        }
+        frame.render_widget(line, Rect::new(inner.x, y, inner.width, 1));
+    }
+}
+
+fn row_line(row: &Row, shown: bool, width: usize) -> Line<'static> {
+    let status = || {
+        if row.working {
+            Span::styled("● ", Style::new().fg(Color::Green))
+        } else {
+            Span::styled("○ ", dim())
+        }
+    };
+    let (lead, style) = match row.kind {
+        Kind::Project { folded } => (
+            vec![Span::raw(if folded { "▸ " } else { "▾ " })],
+            Style::new().add_modifier(Modifier::BOLD),
+        ),
+        Kind::Task | Kind::Agent => (vec![Span::raw("  "), status()], Style::new()),
+        Kind::Heading => (Vec::new(), dim().add_modifier(Modifier::BOLD)),
+    };
+    let mut line = Line::from(lead);
+    let mark = if shown { " ◀" } else { "" };
+    let room = width.saturating_sub(line.width() + Span::raw(mark).width());
+    line.push_span(Span::styled(fit(&row.title, room), style));
+    line.push_span(Span::raw(mark));
+    line
+}
+
+/// Draw the preview of `task` in `area`, over the main pane.
+pub fn draw_preview(frame: &mut Frame, project: &Project, task: &Task, area: Rect) {
+    frame.render_widget(Clear, area);
+    let block = Block::bordered()
+        .title(Line::from(" preview "))
+        .border_style(dim());
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    let lines = preview_lines(
+        project,
+        task,
+        usize::from(inner.width),
+        usize::from(inner.height),
+    );
+    frame.render_widget(Paragraph::new(lines), inner);
+}
+
+/// The task's title, what its front matter says, then its text: the first `height` lines of it,
+/// `width` cells wide.
+fn preview_lines(
+    project: &Project,
+    task: &Task,
+    width: usize,
+    height: usize,
+) -> Vec<Line<'static>> {
+    let doc = &task.doc;
+    let mut facts = vec![project.doc.title.clone()];
+    if let Some(priority) = doc.priority {
+        facts.push(format!("priority {priority}"));
+    }
+    if !doc.repos.is_empty() {
+        let names: Vec<_> = doc.repos.iter().map(|r| r.name.as_str()).collect();
+        facts.push(format!("repos {}", names.join(", ")));
+    }
+    if doc.progress.total > 0 {
+        facts.push(format!("{}/{} done", doc.progress.done, doc.progress.total));
+    }
+    let mut lines: Vec<Line> = wrap(&doc.title, width)
+        .into_iter()
+        .map(|l| Line::from(l.bold()))
+        .collect();
+    lines.extend(
+        wrap(&facts.join(" · "), width)
+            .into_iter()
+            .map(|l| Line::styled(l, dim())),
+    );
+    lines.push(Line::default());
+
+    let mut title_seen = false;
+    let mut blank = true;
+    for raw in doc.body.lines() {
+        if lines.len() >= height {
+            break;
+        }
+        // The title is at the top already.
+        if !title_seen && raw.starts_with("# ") {
+            title_seen = true;
+            continue;
+        }
+        let was_blank = std::mem::replace(&mut blank, raw.trim().is_empty());
+        if blank {
+            if !was_blank {
+                lines.push(Line::default());
+            }
+            continue;
+        }
+        let heading = raw.starts_with('#');
+        lines.extend(wrap(raw, width).into_iter().map(|l| {
+            if heading {
+                Line::from(l.bold())
+            } else {
+                Line::from(l)
+            }
+        }));
+    }
+    lines.truncate(height);
+    lines
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sidebar::Open;
+    use crate::sidebar::tests::project;
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    fn screen(terminal: &Terminal<TestBackend>) -> Vec<String> {
+        let buf = terminal.backend().buffer();
+        (0..buf.area.height)
+            .map(|y| {
+                let line: String = (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect();
+                line.trim_end().to_string()
+            })
+            .collect()
+    }
+
+    fn sample() -> Sidebar {
+        let mut sidebar = Sidebar::default();
+        sidebar.set_height(8);
+        sidebar.set_projects(vec![
+            project(
+                "Kroak Time",
+                &[("Add the export of every report", "a"), ("Fix sync", "b")],
+            ),
+            project("wolf-ide", &[("Sidebar", "c")]),
+        ]);
+        sidebar.set_open(vec![
+            Open {
+                id: WorkspaceId(0),
+                name: "wolf-ide".into(),
+                task: None,
+                working: true,
+            },
+            Open {
+                id: WorkspaceId(1),
+                name: "scratch".into(),
+                task: None,
+                working: false,
+            },
+        ]);
+        sidebar
+    }
+
+    #[test]
+    fn rows_show_folding_status_the_shown_workspace_and_clip_long_titles() {
+        let mut sidebar = sample();
+        sidebar.select(3);
+        sidebar.toggle_fold();
+        let mut terminal = Terminal::new(TestBackend::new(24, 10)).unwrap();
+        terminal
+            .draw(|f| draw(f, &sidebar, f.area(), WorkspaceId(0), true, true))
+            .unwrap();
+        assert_eq!(
+            screen(&terminal),
+            [
+                "┌ sidebar ─────────────┐",
+                "│▾ Kroak Time          │",
+                "│  ○ Add the export of…│",
+                "│  ○ Fix sync          │",
+                "│▸ wolf-ide            │",
+                "│Agents                │",
+                "│  ● wolf-ide ◀        │",
+                "│  ○ scratch           │",
+                "│                      │",
+                "└──────────────────────┘",
+            ]
+        );
+        // The selection is reversed across the row, yellow in COMMAND.
+        let buf = terminal.backend().buffer();
+        for x in [1, 22] {
+            assert!(buf[(x, 4)].modifier.contains(Modifier::REVERSED));
+            assert_eq!(buf[(x, 4)].fg, Color::Yellow);
+        }
+        assert_eq!(buf[(0, 0)].fg, Color::Yellow);
+    }
+
+    #[test]
+    fn a_preview_shows_the_task_and_stops_at_the_bottom() {
+        let mut p = project("Kroak", &[("Export", "a")]);
+        let task = &mut p.tasks[0];
+        task.doc.priority = Some(2);
+        task.doc.body = "# Export\n\n\n## Summary\nWrite the reports out.\n\n## Notes\nx\n".into();
+        let lines: Vec<String> = preview_lines(&p, &p.tasks[0], 40, 20)
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                "Export",
+                "Kroak · priority 2",
+                "",
+                "## Summary",
+                "Write the reports out.",
+                "",
+                "## Notes",
+                "x",
+            ]
+        );
+        assert_eq!(preview_lines(&p, &p.tasks[0], 40, 4).len(), 4);
+    }
+}

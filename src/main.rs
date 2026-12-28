@@ -1,14 +1,14 @@
 //! `wi`: wolf-ide, a terminal UI for running Claude Code sessions per project and task.
 //!
 //! Milestone 2 (docs/SPEC.md §9) is being built. `app` can hold several workspaces, each a `claude`
-//! orchestrator on a PTY with the subagent column replaying its subagents' transcripts live, but
-//! nothing opens a second one yet.
+//! orchestrator on a PTY with the subagent column replaying its subagents' transcripts live, and a
+//! sidebar listing the tracker's projects and tasks. Nothing opens a second workspace yet.
 
 mod app;
 mod cli;
 mod clipboard;
 #[allow(dead_code)]
-// Nothing loads it until a task can be opened (milestone 2).
+// Some settings are read by nothing yet.
 mod config;
 mod input;
 mod keys;
@@ -19,11 +19,13 @@ mod platform;
 mod selection;
 mod session;
 mod session_hook;
+mod sidebar;
+mod sidebar_view;
 mod subagent;
 mod subagent_view;
 mod term;
 #[allow(dead_code, unused_imports)]
-// Nothing uses it until the sidebar and task form (milestone 2).
+// Editing and creating wait for the task form (milestone 2).
 mod tracker;
 mod transcript;
 mod ui;
@@ -35,6 +37,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
+use config::Config;
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use ratatui::crossterm::event::{DisableBracketedPaste, EnableBracketedPaste};
@@ -71,13 +74,25 @@ fn main() -> anyhow::Result<()> {
     let (cols, rows) = terminal::size().context("reading the terminal size")?;
     let command_override = std::env::var(session::COMMAND_ENV).ok();
 
+    let loaded = match config::data_dir() {
+        Some(dir) => config::load(&dir),
+        None => config::Loaded {
+            config: Config::default(),
+            warnings: vec!["No data folder: using the default settings".to_string()],
+        },
+    };
+    let tracker_dir = loaded.config.tracker.dir.clone();
+
     // Spawn before taking over the terminal so a failure prints normally.
     let mut app = app::App::new(
         &cwd,
         Rect::new(0, 0, cols, rows),
         launch,
         command_override.as_deref(),
+        loaded.config,
     )?;
+    app.show_warnings(loaded.warnings, Instant::now());
+    app.watch_tracker(tracker_dir);
 
     panics::install(restore_terminal);
     let result = in_terminal(
