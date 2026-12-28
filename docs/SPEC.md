@@ -387,6 +387,21 @@ As clanker-wrangler §4.1 (agent, shell, editor, viewer; no settings pane in the
 | **Subagent** | A read-only replay of one subagent's transcript (§5) |
 | **Build** | The task's `wi run` output and run history (§6) |
 
+**Viewer, shell and editor panes** (agreed with the user on 2026-12-28; milestone 3, not built yet):
+
+- **Viewer (`v`):** the selected task's TASK.md or project's PROJECT.md, whether or not the task is
+  open. It fills the main pane, renders the Markdown, scrolls with the usual keys and the wheel and
+  follows changes to the file; `v` or `Esc` closes it. If the folder holds other Markdown files, `v`
+  lists them first, with TASK.md (or PROJECT.md) at the top. From an open task's own panes, `v` opens
+  the file as a pane beside Claude.
+- **Shell (`!`):** in the focused pane's folder. On a selected task that isn't open it only says so.
+- **Editor (`e`):** the file being viewed, or the selected task's or project's file. The program is the
+  `editor` setting, else `$VISUAL`, else `$EDITOR`, else `edit` on Windows and `vi` on macOS.
+- A shell or editor pane closes when its program ends. Claude's stays, showing `exited`.
+- **`x`** closes the focused pane, along with what its program started. On Claude's pane it closes the
+  whole session, and asks for a second `x` first.
+- Each task has one orchestrator for now: starting another agent (`n`) is milestone 5.
+
 ### 4.2 Task layout
 
 Each open task has its **own workspace** (`1`–`9` switch tasks) in the task layout:
@@ -409,6 +424,13 @@ Each open task has its **own workspace** (`1`–`9` switch tasks) in the task la
 - With a second orchestrator, its subagents join the same column, tagged with which orchestrator
   spawned them.
 - Panes not tied to a task (ad-hoc agents) use clanker-wrangler's plain auto-tiling workspaces.
+
+**Tiling the main area** (agreed with the user on 2026-12-28; milestone 3, not built yet). A workspace is a
+task, so its panes never move to another one, unlike clanker-wrangler's. One pane fills the area; more
+are tiled in at most two rows, none smaller than `min_pane_width` × `min_pane_height`. When another
+doesn't fit, the one focused longest ago collapses to a one-line row at the bottom, and opens again when
+focused. `h` `j` `k` `l` go to the pane in that direction, and on from the main area to the sidebar and the
+subagent column. INSERT types into the focused pane. `z` zooms the focused pane and back.
 
 **Several workspaces** (milestone 2, step 4; `app::workspace`). `App` holds a list of `Workspace`s
 and which one is shown. For now each holds one orchestrator with its session, subagent column,

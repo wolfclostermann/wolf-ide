@@ -4,10 +4,9 @@
 
 - **Agent:** Claude Code (Opus 5.6)
 - **Timestamp:** 2026-12-28
-- **Branch:** `m2/open-task`, on top of `m2/new-task`.
-- **Status:** milestone 1 is merged. Milestone 2 (`docs/plans/milestone-2.md`) is built: steps 0
-  to 5 and 7 are merged, 6 (new-task form, `m2/new-task`) and 8 (opening a task, `m2/open-task`)
-  aren't yet. The hand tests of step 8 are left (Next actions, 4).
+- **Branch:** `main`.
+- **Status:** milestones 1 and 2 are merged. Milestone 3 (shell, viewer and editor panes) has an
+  agreed plan, `docs/plans/milestone-3.md`; steps 0 and 1 are being built.
 
 ## Objective
 
@@ -150,8 +149,8 @@ background panic in a running `wi`.
 The user runs real work in `wi`, several instances at once. How they will share the tracker is
 settled in SPEC §3.4.
 
-**Installed binary** (`~/.cargo/bin`): `wi.exe` is `755d10b` (PR 4). `wi-next.exe` is the older
-`686a845` and can be deleted. `cargo install` can't replace a running `wi.exe`; `cargo build` is
+**Installed binary** (`~/.cargo/bin`): `wi.exe` is `755d10b` (PR 4). `wi-next.exe` is
+`ef4b671` (milestone 2 complete). `cargo install` can't replace a running `wi.exe`; `cargo build` is
 fine, and `cargo run --bin wi` tests a branch without installing it.
 
 1. **Following session changes:** done (`/clear`, `/resume`, `wi --resume <id>`).
@@ -162,11 +161,11 @@ fine, and `cargo run --bin wi` tests a branch without installing it.
    keys) because crossterm 0.29 doesn't parse "associated text", so they are opt-in
    (`WI_KITTY_KEYBOARD=1`, SPEC §2.1). Options: keep opt-in (recommended to the user, no answer yet),
    accept the loss, or read Unix input ourselves.
-4. **Milestone 2:** merge step 6, then 8. Hand tests, with real Claude in Windows Terminal:
+4. **Milestone 2:** done. The user confirmed that `/exit` and then `⏎` resumes the conversation. Hand
+   tests not reported on yet, with real Claude in Windows Terminal:
    - Two `wi` instances on one tracker: opening the same task in both (warning, second `⏎`), and a
      task created in one showing in the other.
    - Two tasks on the same repo at once, each on its own branch.
-   - `/exit` in a task's Claude, then `⏎` on the task: the conversation goes on.
    - The trust prompt on the first start of a task with several repos (SPEC §7.1).
    - `config` is loaded at start. Not read by anything yet: `restore_panes`,
      `[keys]` names and the `[layout]` settings other than `sidebar_width`.
@@ -179,5 +178,6 @@ fine, and `cargo run --bin wi` tests a branch without installing it.
      when the user is in INSERT; what `⏎` does when Claude has exited; how notices queue.
    - The tests of `app::open_task` run real git and a script in place of Claude. The data folder
      can't be redirected on Windows, so running the `wi` binary uses the real one.
+5. **Milestone 3:** `docs/plans/milestone-3.md`, starting with steps 0 and 1.
 
 Branch new work from `main`.
