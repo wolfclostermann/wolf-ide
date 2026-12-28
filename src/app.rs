@@ -13,7 +13,9 @@ use std::time::{Duration, Instant, SystemTime};
 use anyhow::Result;
 use ratatui::Terminal;
 use ratatui::backend::Backend;
-use ratatui::crossterm::event::{Event, KeyCode, KeyEvent, MouseEvent, MouseEventKind};
+use ratatui::crossterm::event::{
+    Event, KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind,
+};
 use ratatui::layout::Rect;
 
 use crate::clipboard;
@@ -25,7 +27,7 @@ use crate::session::Launch;
 use crate::term::Status;
 use crate::ui;
 
-use workspace::Effect;
+use workspace::{Effect, Scroll};
 pub use workspace::{Workspace, WorkspaceId};
 
 /// Lines of scrollback kept per pane (the config's `scrollback` default, SPEC §3.3).
@@ -401,7 +403,18 @@ impl App {
                     self.mode = Mode::Insert;
                     return;
                 }
+                // The vim keys are exact about modifiers: `d` alone or Ctrl+H does nothing.
+                let plain = key.modifiers.difference(KeyModifiers::SHIFT).is_empty();
+                let ctrl = key.modifiers.difference(KeyModifiers::SHIFT) == KeyModifiers::CONTROL;
                 match key.code {
+                    KeyCode::Char('h') if plain => self.shown_mut().focus_main(),
+                    KeyCode::Char('l') if plain => self.shown_mut().focus_column(),
+                    KeyCode::Char('j') if plain => self.shown_mut().step_in_column(true),
+                    KeyCode::Char('k') if plain => self.shown_mut().step_in_column(false),
+                    KeyCode::Char('d' | 'D') if ctrl => self.scroll_focused(Scroll::HalfDown),
+                    KeyCode::Char('u' | 'U') if ctrl => self.scroll_focused(Scroll::HalfUp),
+                    KeyCode::Char('g') if plain => self.scroll_focused(Scroll::Top),
+                    KeyCode::Char('G') if plain => self.scroll_focused(Scroll::Follow),
                     KeyCode::Char('q') => self.quit = true,
                     KeyCode::Char('i') | KeyCode::Esc => self.mode = Mode::Insert,
                     KeyCode::Char('s') => self.shown_mut().change_column(|c| c.focus_next()),
@@ -414,6 +427,13 @@ impl App {
                 }
             }
         }
+    }
+
+    /// Scroll the shown workspace's focused pane, where it was last drawn.
+    fn scroll_focused(&mut self, scroll: Scroll) {
+        let areas = self.areas;
+        self.shown_mut()
+            .scroll_focused(scroll, &areas, SystemTime::now());
     }
 
     /// Kill every orchestrator, all at once. The returned handles, including those of workspaces
@@ -806,6 +826,289 @@ mod tests {
         assert!(!app.shown().flashing(t0));
         finish(app);
     }
+    // --- Vim keys ------------------------------------------------------------------------------
+
+    /// Give the shown workspace a running subagent that started `at` seconds ago-ish, with
+    /// `lines` messages.
+    fn add_agent(app: &mut App, id: &str, at: u64, lines: usize) {
+        use crate::transcript::{Event as Line, Record, Update};
+        let start = SystemTime::now() - Duration::from_secs(1000 - at);
+        let records = (0..lines)
+            .map(|i| Record {
+                at: Some(start),
+                event: Line::Text {
+                    text: format!("message {i}"),
+                },
+            })
+            .collect();
+        app.shown_mut().change_column(|c| {
+            c.apply(
+                vec![Update::Records {
+                    agent_id: id.into(),
+                    records,
+                }],
+                SystemTime::now(),
+            );
+        });
+    }
+
+    /// An app in COMMAND mode, once the program's start-up output is in: later output would
+    /// move a scrolled view.
+    fn command_app() -> App {
+        let mut app = test_app();
+        app.shown().term().write(b"ready\r".to_vec());
+        wait_until(&mut app, "the program", |app| {
+            shows(app.shown().term(), "ready")
+        });
+        std::thread::sleep(Duration::from_millis(200));
+        app.mode = Mode::Command;
+        app
+    }
+
+    fn focused(app: &App) -> Option<String> {
+        app.shown().column().focused().map(str::to_owned)
+    }
+
+    fn plain(app: &mut App, c: char) {
+        press(app, c, KeyModifiers::NONE);
+    }
+
+    fn ctrl(app: &mut App, c: char) {
+        press(app, c, KeyModifiers::CONTROL);
+    }
+
+    #[test]
+    fn h_and_l_move_between_the_main_pane_and_the_column() {
+        let mut app = command_app();
+        let seq = app.shown().column_seq();
+        plain(&mut app, 'l');
+        plain(&mut app, 'h');
+        assert_eq!(focused(&app), None);
+        assert_eq!(app.shown().column_seq(), seq, "nothing to redraw");
+
+        for (id, at) in [("a", 0), ("b", 1), ("c", 2)] {
+            add_agent(&mut app, id, at, 1);
+        }
+        plain(&mut app, 'l');
+        assert_eq!(focused(&app).as_deref(), Some("a"), "the first in order");
+        plain(&mut app, 's');
+        plain(&mut app, 'l');
+        assert_eq!(focused(&app).as_deref(), Some("b"), "nothing further right");
+        plain(&mut app, 'h');
+        assert_eq!(focused(&app), None);
+        let seq = app.shown().column_seq();
+        plain(&mut app, 'h');
+        assert_eq!(app.shown().column_seq(), seq, "nothing further left");
+        plain(&mut app, 'l');
+        assert_eq!(focused(&app).as_deref(), Some("b"), "the one focused last");
+        assert_eq!(app.mode, Mode::Command);
+        finish(app);
+    }
+
+    #[test]
+    fn j_and_k_step_through_the_focused_column_rows_included() {
+        let mut app = command_app();
+        // Four: one of them is a collapsed row.
+        for (id, at) in [("a", 0), ("b", 1), ("c", 2), ("d", 3)] {
+            add_agent(&mut app, id, at, 1);
+        }
+        plain(&mut app, 'j');
+        plain(&mut app, 'k');
+        assert_eq!(focused(&app), None, "the main pane is focused");
+        plain(&mut app, 'l');
+        for (key, expected) in [
+            ('j', "b"),
+            ('j', "c"),
+            ('j', "d"),
+            ('j', "a"),
+            ('k', "d"),
+            ('k', "c"),
+        ] {
+            plain(&mut app, key);
+            assert_eq!(focused(&app).as_deref(), Some(expected), "{key}");
+        }
+        assert_eq!(app.mode, Mode::Command);
+        finish(app);
+    }
+
+    #[test]
+    fn scroll_keys_move_the_main_scrollback() {
+        let mut app = command_app();
+        // A subagent that isn't focused is left alone.
+        add_agent(&mut app, "a", 0, 100);
+        feed_lines(app.shown().term());
+        let half = usize::from(app.areas.main_inner().height / 2);
+        let seq = app.shown().view_seq();
+        ctrl(&mut app, 'u');
+        assert_eq!(scrollback(&app), half);
+        assert!(app.shown().view_seq() > seq, "redraws");
+        ctrl(&mut app, 'u');
+        ctrl(&mut app, 'd');
+        assert_eq!(scrollback(&app), half);
+        ctrl(&mut app, 'd');
+        assert_eq!(scrollback(&app), 0, "following again");
+        let seq = app.shown().view_seq();
+        ctrl(&mut app, 'd');
+        plain(&mut app, 'G');
+        assert_eq!((scrollback(&app), app.shown().view_seq()), (0, seq));
+
+        plain(&mut app, 'g');
+        assert!(scrollback(&app) > half * 2);
+        assert!(shows(app.shown().term(), "line 0"), "the very top");
+        press(&mut app, 'G', KeyModifiers::SHIFT);
+        assert_eq!(scrollback(&app), 0);
+        assert_eq!(app.shown().column().get("a").unwrap().scroll, None);
+        assert_eq!(app.mode, Mode::Command);
+        finish(app);
+    }
+
+    #[test]
+    fn scroll_keys_move_the_focused_subagent_pane() {
+        let mut app = command_app();
+        add_agent(&mut app, "a", 0, 200);
+        feed_lines(app.shown().term());
+        plain(&mut app, 'l');
+        let areas = app.areas;
+        let inner =
+            crate::subagent_view::regions(app.shown().column(), areas.subagents, SystemTime::now())
+                [0]
+            .inner();
+        let half = usize::from(inner.height / 2);
+        let end = 200 - usize::from(inner.height);
+        let top = |app: &App| app.shown().column().get("a").unwrap().scroll;
+
+        ctrl(&mut app, 'u');
+        assert_eq!(top(&app), Some(end - half));
+        ctrl(&mut app, 'u');
+        assert_eq!(top(&app), Some(end - 2 * half));
+        ctrl(&mut app, 'd');
+        ctrl(&mut app, 'd');
+        assert_eq!(top(&app), None, "reaching the end follows again");
+        plain(&mut app, 'g');
+        assert_eq!(top(&app), Some(0));
+        ctrl(&mut app, 'u');
+        assert_eq!(top(&app), Some(0));
+        ctrl(&mut app, 'd');
+        assert_eq!(top(&app), Some(half));
+        plain(&mut app, 'G');
+        assert_eq!(top(&app), None);
+        assert_eq!(scrollback(&app), 0, "the main pane stayed");
+        assert_eq!(app.mode, Mode::Command);
+        finish(app);
+    }
+
+    #[test]
+    fn scroll_keys_do_nothing_on_the_alternate_screen() {
+        let mut app = command_app();
+        app.shown()
+            .term()
+            .parser()
+            .process(b"\x1b[?1049h\x1b[Hfull screen");
+        let before = app.shown().term().parser().screen().contents();
+        let seq = app.shown().view_seq();
+        ctrl(&mut app, 'u');
+        ctrl(&mut app, 'd');
+        plain(&mut app, 'g');
+        plain(&mut app, 'G');
+        // An echoing program would show anything written to it.
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(app.shown().term().parser().screen().contents(), before);
+        assert_eq!(app.shown().view_seq(), seq);
+        finish(app);
+    }
+
+    #[test]
+    fn a_pane_being_selected_in_holds_still() {
+        let mut app = command_app();
+        feed_lines(app.shown().term());
+        // A click in the main pane returns to INSERT, so back to COMMAND mid-drag.
+        app.handle_event(mouse_event(MouseEventKind::Down(LEFT), 1, 1));
+        app.mode = Mode::Command;
+        ctrl(&mut app, 'u');
+        plain(&mut app, 'g');
+        assert_eq!(scrollback(&app), 0);
+        finish(app);
+    }
+
+    #[test]
+    fn near_misses_do_nothing() {
+        let mut app = command_app();
+        for (id, at) in [("a", 0), ("b", 1)] {
+            add_agent(&mut app, id, at, 100);
+        }
+        feed_lines(app.shown().term());
+        app.shown().term().scroll(5);
+        for focus in [None, Some("a")] {
+            app.shown_mut().change_column(|c| c.set_focus(focus));
+            let before = (focused(&app), scrollback(&app), app.shown().column_seq());
+            plain(&mut app, 'd');
+            plain(&mut app, 'u');
+            for c in ['h', 'j', 'k', 'l', 'g'] {
+                ctrl(&mut app, c);
+            }
+            for c in ['h', 'j', 'k', 'l', 'g', 'G', 'd', 'u'] {
+                press(&mut app, c, KeyModifiers::ALT);
+            }
+            // AltGr arrives as Ctrl+Alt.
+            for c in ['d', 'u'] {
+                press(&mut app, c, KeyModifiers::CONTROL | KeyModifiers::ALT);
+            }
+            assert_eq!(
+                (focused(&app), scrollback(&app), app.shown().column_seq()),
+                before
+            );
+            assert_eq!(app.shown().column().get("a").unwrap().scroll, None);
+            assert_eq!(app.mode, Mode::Command);
+        }
+        finish(app);
+    }
+
+    #[test]
+    fn insert_mode_passes_the_vim_keys_to_the_pane() {
+        let mut app = test_app();
+        add_agent(&mut app, "a", 0, 100);
+        for c in "hjklgGdu".chars() {
+            plain(&mut app, c);
+        }
+        wait_until(&mut app, "the typed keys", |app| {
+            shows(app.shown().term(), "hjklgGdu")
+        });
+        feed_lines(app.shown().term());
+        for c in ['h', 'j', 'k', 'l', 'g', 'u', 'd'] {
+            app.shown().term().scroll(5);
+            ctrl(&mut app, c);
+            // Only a key sent to the pane ends scrollback.
+            assert_eq!(scrollback(&app), 0, "Ctrl-{c}");
+        }
+        assert_eq!(focused(&app), None);
+        assert_eq!(app.mode, Mode::Insert);
+        finish(app);
+    }
+
+    /// At 80 columns the session id covers the end of the status line: the mode, moving and
+    /// scrolling come before it.
+    #[test]
+    fn the_command_hints_that_matter_fit_in_80_columns() {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+        let mut app = command_app();
+        app.set_bare_modifiers(BareModifiers::NotReported("test"), Instant::now());
+        let screen = Rect::new(0, 0, 80, 24);
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal
+            .draw(|f| ui::draw(f, &app, &ui::layout(screen), SystemTime::now()))
+            .unwrap();
+        let buf = terminal.backend().buffer();
+        let line: String = (0..80).map(|x| buf[(x, 23)].symbol()).collect();
+        assert!(
+            line.starts_with(
+                " COMMAND   q quit · i/Esc insert · hjkl move · ^d/^u g/G scrollsession "
+            ),
+            "{line}"
+        );
+        finish(app);
+    }
+
     #[test]
     fn polls_fast_when_busy_and_slow_when_idle() {
         let ms = Duration::from_millis;

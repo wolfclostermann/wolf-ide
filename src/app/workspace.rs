@@ -33,6 +33,16 @@ use crate::ui;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct WorkspaceId(pub(super) u64);
 
+/// How the keys scroll the focused pane (SPEC §4.4 "Vim keys").
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Scroll {
+    HalfUp,
+    HalfDown,
+    Top,
+    /// Back to following the latest output.
+    Follow,
+}
+
 /// What a mouse event in a workspace asks of the app.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Effect {
@@ -169,6 +179,94 @@ impl Workspace {
     pub fn change_column(&mut self, change: impl FnOnce(&mut Column)) {
         change(&mut self.column);
         self.column_seq += 1;
+    }
+
+    /// `h`: from the subagent column to the main pane. Nothing to the left of that yet.
+    pub fn focus_main(&mut self) {
+        if self.column.focused().is_some() {
+            self.change_column(|c| c.set_focus(None));
+        }
+    }
+
+    /// `l`: from the main pane into the subagent column, if it has anything in it.
+    pub fn focus_column(&mut self) {
+        if self.column.focused().is_none() && !self.column.agents().is_empty() {
+            self.change_column(Column::focus_last);
+        }
+    }
+
+    /// `j` / `k`: the next or previous subagent, while the column is focused.
+    pub fn step_in_column(&mut self, forward: bool) {
+        if self.column.focused().is_some() {
+            self.change_column(if forward {
+                Column::focus_next
+            } else {
+                Column::focus_prev
+            });
+        }
+    }
+
+    /// `Ctrl-d`, `Ctrl-u`, `g`, `G`: scroll the focused pane, with the panes in `areas` at
+    /// `now`. Nothing is ever sent to the program.
+    pub fn scroll_focused(&mut self, scroll: Scroll, areas: &ui::Areas, now: SystemTime) {
+        // A pane holds still while a selection is dragged, as it does for the wheel.
+        if self.mouse.selecting().is_some() {
+            return;
+        }
+        let half = |height: u16| (height as isize / 2).max(1);
+        let Some(id) = self.column.focused().map(str::to_owned) else {
+            // The alternate screen has no scrollback.
+            if self.term.parser().screen().alternate_screen() {
+                return;
+            }
+            let half = half(areas.main_inner().height);
+            let offset = |term: &Term| term.parser().screen().scrollback();
+            let before = offset(&self.term);
+            match scroll {
+                Scroll::HalfUp => self.term.scroll(half),
+                Scroll::HalfDown => self.term.scroll(-half),
+                Scroll::Top => self.term.scroll(isize::MAX),
+                Scroll::Follow => {
+                    self.term.scroll_to_live();
+                }
+            }
+            if offset(&self.term) != before {
+                self.view_seq += 1;
+            }
+            return;
+        };
+        // Laid out afresh: focus may have moved since the last frame was drawn.
+        let Some(inner) = subagent_view::regions(&self.column, areas.subagents, now)
+            .iter()
+            .find(|r| r.id == id && r.pane)
+            .map(Region::inner)
+            .filter(|inner| !inner.is_empty())
+        else {
+            return;
+        };
+        match scroll {
+            Scroll::HalfUp => self.scroll_subagent(&id, -half(inner.height), inner),
+            Scroll::HalfDown => self.scroll_subagent(&id, half(inner.height), inner),
+            Scroll::Top => self.scroll_subagent(&id, isize::MIN, inner),
+            Scroll::Follow => {
+                if self.column.get(&id).is_some_and(|a| a.scroll.is_some()) {
+                    self.change_column(|c| c.set_scroll(&id, None));
+                }
+            }
+        }
+    }
+
+    /// Scroll subagent `id`'s pane, whose content area is `inner`, by `delta` lines (negative:
+    /// up), clamped to its content.
+    fn scroll_subagent(&mut self, id: &str, delta: isize, inner: Rect) {
+        let Some(agent) = self.column.get(id) else {
+            return;
+        };
+        let total = subagent_view::content_len(agent, inner.width);
+        let top = mouse::scroll_top(agent.scroll, delta, total, inner.height as usize);
+        if top != agent.scroll {
+            self.change_column(|c| c.set_scroll(id, top));
+        }
     }
 
     /// Per-loop housekeeping, `shown` or not: notice the orchestrator exiting, and poll the
@@ -339,12 +437,7 @@ impl Workspace {
             }
             Action::ScrollSubagent { id, delta } => {
                 let inner = self.regions.iter().find(|r| r.id == id)?.inner();
-                let agent = self.column.get(&id)?;
-                let total = subagent_view::content_len(agent, inner.width);
-                let top = mouse::scroll_top(agent.scroll, delta, total, inner.height as usize);
-                if top != agent.scroll {
-                    self.change_column(|c| c.set_scroll(&id, top));
-                }
+                self.scroll_subagent(&id, delta, inner);
             }
             Action::Insert => return Some(Effect::Insert),
             Action::Focus(id) => self.change_column(|c| c.set_focus(Some(&id))),
@@ -448,6 +541,9 @@ mod tests {
         ws.follow_session(&first);
         ws.poll_column(true, t0);
         assert_eq!(ids(&ws), ["one"]);
+        ws.focus_column();
+        assert_eq!(ws.column.focused(), Some("one"));
+        ws.focus_main();
 
         // The same session again (a compaction) changes nothing.
         let seq = ws.column_seq;
@@ -460,6 +556,10 @@ mod tests {
         assert!(ids(&ws).is_empty() && ws.column_seq > seq, "redraws");
         ws.poll_column(true, t0 + POLL_SLOW);
         assert_eq!(ids(&ws), ["two"]);
+        // The subagent focused last is forgotten with the old session.
+        assert_eq!(ws.column.focused(), None);
+        ws.focus_column();
+        assert_eq!(ws.column.focused(), Some("two"));
         if let Some(h) = ws.close() {
             h.join().unwrap();
         }

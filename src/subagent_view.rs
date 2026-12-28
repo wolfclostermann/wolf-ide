@@ -207,17 +207,29 @@ fn draw_pane(frame: &mut Frame, slot: &Slot, area: Rect, now: SystemTime) {
     }
     let inner_w = area.width.saturating_sub(2) as usize;
     let nest = if slot.depth > 0 { "↳ " } else { "" };
-    // The status keeps its place; the identity gives way.
-    let left_w = inner_w.saturating_sub(width(&right) + 3);
-    let left = fit(&format!("{nest}{}", identity(agent)), left_w);
+    let number = format!(" {} ", slot.number);
+    // The number keeps its place at the start, then the status; the identity gives way. In a
+    // pane too narrow for both, the status is what gets cut off.
+    let left_w = inner_w.saturating_sub(width(&number) + width(&right) + 2);
+    let mut left = fit(&format!("{nest}{}", identity(agent)), left_w);
+    if !left.is_empty() {
+        left.push(' ');
+    }
 
     let border = if slot.focused {
         Style::new().fg(Color::Magenta).add_modifier(Modifier::BOLD)
     } else {
         dim()
     };
+    // The focused one's number is a badge in the border's colour.
+    let number_style = if slot.focused {
+        border.add_modifier(Modifier::REVERSED)
+    } else {
+        Style::new().add_modifier(Modifier::BOLD)
+    };
     let title = Line::from(vec![
-        Span::raw(format!(" {left} ")),
+        Span::styled(number, number_style),
+        Span::raw(left),
         Span::styled(format!("{right} "), status_style(status)),
     ]);
     let block = Block::bordered().title(title).border_style(border);
@@ -257,7 +269,7 @@ pub fn shown_text(agent: &Subagent, inner: Rect) -> Vec<String> {
         .collect()
 }
 
-/// `▸ type · model · status · elapsed · description`, indented by nesting depth.
+/// `▸ number type · model · status · elapsed · description`, indented by nesting depth.
 fn row_line(slot: &Slot, w: usize, now: SystemTime) -> Line<'static> {
     let agent = slot.agent;
     let status = agent.status();
@@ -276,11 +288,9 @@ fn row_line(slot: &Slot, w: usize, now: SystemTime) -> Line<'static> {
     if !meta.description.is_empty() {
         parts.push(meta.description.clone());
     }
-    let text = format!(
-        "{}▸ {}",
-        "  ".repeat(slot.depth),
-        fit(&parts.join(" · "), w.saturating_sub(2 + 2 * slot.depth))
-    );
+    let lead = format!("{}▸ {} ", "  ".repeat(slot.depth), slot.number);
+    let rest = fit(&parts.join(" · "), w.saturating_sub(width(&lead)));
+    let text = lead + &rest;
     let mut style = status_style(status);
     if slot.focused {
         style = style.add_modifier(Modifier::REVERSED | Modifier::BOLD);
@@ -646,7 +656,7 @@ mod tests {
         );
         let out = render(&c, 60, 14, 80);
         println!("{}", show(&out));
-        assert!(out[0].starts_with("┌ architect · opus · Design the parser"));
+        assert!(out[0].starts_with("┌ 1 architect · opus · Design the parser"));
         assert!(out[0].contains("running 1m20"), "{}", show(&out));
         let body = show(&out);
         assert!(body.contains("❯ Fix the parser."));
@@ -749,10 +759,11 @@ mod tests {
         println!("{}", show(&out));
         let rows: Vec<&String> = out.iter().filter(|l| l.contains('▸')).collect();
         assert_eq!(rows.len(), 2, "{}", show(&out));
-        assert!(rows[0].starts_with("▸ builder · opus · "), "{}", rows[0]);
+        assert!(rows[0].starts_with("▸ 1 builder · opus · "), "{}", rows[0]);
         assert!(rows[0].ends_with("task a"));
+        // Its parent isn't known: indented, but numbered as top level.
         assert!(
-            rows[1].starts_with("  ▸ builder"),
+            rows[1].starts_with("  ▸ 2 builder"),
             "nested row indented: {}",
             rows[1]
         );
@@ -760,6 +771,62 @@ mod tests {
         let last_pane = out.iter().rposition(|l| l.starts_with('└')).unwrap();
         let first_row = out.iter().position(|l| l.contains('▸')).unwrap();
         assert!(last_pane < first_row);
+    }
+
+    #[test]
+    fn a_number_shows_in_the_title_and_the_row_and_stands_out_when_focused() {
+        let mut updates = Vec::new();
+        for (id, start) in [("a", 0), ("b", 100), ("c", 101), ("d", 102)] {
+            updates.push(agent(id, "builder", &format!("task {id}"), 1, false));
+            updates.push(records(id, vec![rec(start, user("go"))]));
+        }
+        let mut c = column(updates, 110);
+        let title = |out: &[String], n: &str| {
+            let start = format!("┌ {n} builder · opus · task ");
+            out.iter().any(|l| l.starts_with(&start))
+        };
+        let out = render(&c, 60, 20, 110);
+        println!("{}", show(&out));
+        assert!(out[19].starts_with("▸ 1 builder"), "{}", show(&out));
+        assert!(title(&out, "2") && title(&out, "3") && title(&out, "4"));
+
+        // Focused: the row's subagent moves up under the same number, and another drops.
+        c.set_focus(Some("a"));
+        let out = render(&c, 60, 20, 110);
+        println!("{}", show(&out));
+        assert!(title(&out, "1"), "{}", show(&out));
+        assert!(out[19].starts_with("▸ 2 builder"), "{}", show(&out));
+
+        let mut terminal = Terminal::new(TestBackend::new(60, 20)).unwrap();
+        terminal.draw(|f| draw(f, &c, f.area(), t(110))).unwrap();
+        let buf = terminal.backend().buffer();
+        // " 1 " at the start of the focused title, reversed in the border's colour.
+        for x in 1..4 {
+            assert!(buf[(x, 0)].modifier.contains(Modifier::REVERSED), "{x}");
+            assert_eq!(buf[(x, 0)].fg, Color::Magenta);
+        }
+        assert!(!buf[(4, 0)].modifier.contains(Modifier::REVERSED));
+        let other = out.iter().position(|l| l.starts_with("┌ 3 ")).unwrap() as u16;
+        assert!(!buf[(2, other)].modifier.contains(Modifier::REVERSED));
+    }
+
+    #[test]
+    fn a_narrow_column_clips_the_description_and_keeps_the_number() {
+        let mut updates = Vec::new();
+        for (id, start) in [("a", 0), ("b", 100), ("c", 101), ("d", 102)] {
+            updates.push(agent(id, "builder", "a long description", 1, false));
+            updates.push(records(id, vec![rec(start, user("go"))]));
+        }
+        let c = column(updates, 110);
+        for w in [40, 24, 16, 8, 5] {
+            let out = render(&c, w, 20, 110);
+            println!("{}", show(&out));
+            assert!(out[0].starts_with("┌ 2"), "width {w}: {}", show(&out));
+            assert!(out[19].starts_with("▸ 1"), "width {w}: {}", show(&out));
+        }
+        let out = render(&c, 40, 20, 110);
+        assert!(out[0].contains("opus · a… "), "{}", show(&out));
+        assert!(out[0].contains("running 0m10"), "{}", show(&out));
     }
 
     #[test]
@@ -847,7 +914,7 @@ mod tests {
         assert_eq!(panes[0].area.y, 2);
         assert_eq!(panes[0].inner(), Block::bordered().inner(panes[0].area));
         let out = render(&c, 50, 22, 110);
-        assert!(out[21].contains("▸ builder"), "{}", show(&out));
+        assert!(out[21].contains("▸ 1 builder"), "{}", show(&out));
         // Panes tile the space above the rows.
         assert_eq!(panes[2].area.bottom(), 21);
     }

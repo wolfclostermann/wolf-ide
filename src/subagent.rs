@@ -224,12 +224,26 @@ impl Subagent {
 }
 
 /// A subagent's place in the column.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct Slot<'a> {
     pub agent: &'a Subagent,
     /// Nesting level for indentation: 0 for the orchestrator's own subagents.
     pub depth: usize,
+    /// What the user knows it by, see [`Placed::number`].
+    pub number: String,
     pub focused: bool,
+}
+
+/// A subagent's position in the column order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Placed {
+    /// Index into [`Column::agents`].
+    pub index: usize,
+    /// Nesting level for indentation.
+    pub depth: usize,
+    /// `1`, `2`, … for top-level subagents in column order; nested ones `2.1`, `2.1.1` under
+    /// their parent. One whose parent isn't found counts as top level, whatever its indent.
+    pub number: String,
 }
 
 /// What to draw: full panes top to bottom, then one-line rows at the bottom of the column. Both
@@ -246,6 +260,8 @@ pub struct Column {
     config: Config,
     agents: Vec<Subagent>,
     focus: Option<String>,
+    /// The subagent focused last, which `l` returns to after `h`.
+    last_focus: Option<String>,
 }
 
 impl Column {
@@ -254,6 +270,7 @@ impl Column {
             config,
             agents: Vec::new(),
             focus: None,
+            last_focus: None,
         }
     }
 
@@ -327,8 +344,9 @@ impl Column {
     }
 
     /// Column order: top-level subagents by start time, each followed by its nested ones
-    /// (depth-first). Returns `(index into agents(), depth)`.
-    pub fn order(&self) -> Vec<(usize, usize)> {
+    /// (depth-first). The numbers depend only on this order and the parent links, not on focus,
+    /// activity or whether one is shown as a pane or a row.
+    pub fn order(&self) -> Vec<Placed> {
         let key = |i: &usize| {
             (
                 self.agents[*i].started.is_none(),
@@ -349,8 +367,14 @@ impl Column {
 
         let mut out = Vec::with_capacity(self.agents.len());
         let mut seen = HashSet::new();
-        let mut stack: Vec<(usize, usize)> = roots.into_iter().rev().map(|i| (i, 0)).collect();
-        while let Some((i, tree_depth)) = stack.pop() {
+        let mut top_level = roots.len();
+        let mut stack: Vec<(usize, usize, String)> = roots
+            .into_iter()
+            .enumerate()
+            .rev()
+            .map(|(n, i)| (i, 0, (n + 1).to_string()))
+            .collect();
+        while let Some((i, tree_depth, number)) = stack.pop() {
             if !seen.insert(i) {
                 continue;
             }
@@ -360,17 +384,32 @@ impl Column {
             } else {
                 self.agents[i].meta.spawn_depth.saturating_sub(1) as usize
             };
-            out.push((i, depth));
             let mut children: Vec<usize> = (0..self.agents.len())
                 .filter(|&c| parents[c] == Some(i))
                 .collect();
             children.sort_by_key(key);
-            stack.extend(children.into_iter().rev().map(|c| (c, depth + 1)));
+            stack.extend(
+                children
+                    .into_iter()
+                    .enumerate()
+                    .rev()
+                    .map(|(n, c)| (c, depth + 1, format!("{number}.{}", n + 1))),
+            );
+            out.push(Placed {
+                index: i,
+                depth,
+                number,
+            });
         }
         // A parent cycle (malformed data) leaves agents unvisited: show them anyway.
         for (i, agent) in self.agents.iter().enumerate() {
             if !seen.contains(&i) {
-                out.push((i, agent.meta.spawn_depth.saturating_sub(1) as usize));
+                top_level += 1;
+                out.push(Placed {
+                    index: i,
+                    depth: agent.meta.spawn_depth.saturating_sub(1) as usize,
+                    number: top_level.to_string(),
+                });
             }
         }
         out
@@ -406,10 +445,16 @@ impl Column {
 
         let mut layout = Layout::default();
         let focused = self.focused_index();
-        for (i, depth) in self.order() {
+        for Placed {
+            index: i,
+            depth,
+            number,
+        } in self.order()
+        {
             let slot = Slot {
                 agent: &self.agents[i],
                 depth,
+                number,
                 focused: focused == Some(i),
             };
             if candidates.contains(&i) {
@@ -434,6 +479,20 @@ impl Column {
     /// Focuses a subagent by id, or clears focus (e.g. when focus leaves the column).
     pub fn set_focus(&mut self, id: Option<&str>) {
         self.focus = id.filter(|id| self.get(id).is_some()).map(str::to_owned);
+        if self.focus.is_some() {
+            self.last_focus.clone_from(&self.focus);
+        }
+    }
+
+    /// `l`: focus the subagent focused last, else the first in column order.
+    pub fn focus_last(&mut self) {
+        match self.last_focus.clone().filter(|id| self.get(id).is_some()) {
+            Some(id) => self.set_focus(Some(&id)),
+            None => {
+                self.set_focus(None);
+                self.focus_next();
+            }
+        }
     }
 
     /// Scroll subagent `id`'s pane: its first shown line, or `None` to follow the tail.
@@ -454,7 +513,7 @@ impl Column {
     }
 
     fn step_focus(&mut self, step: isize) {
-        let order: Vec<usize> = self.order().into_iter().map(|(i, _)| i).collect();
+        let order: Vec<usize> = self.order().into_iter().map(|p| p.index).collect();
         if order.is_empty() {
             return;
         }
@@ -467,7 +526,8 @@ impl Column {
             None if step > 0 => 0,
             None => n - 1,
         };
-        self.focus = Some(self.agents[order[next as usize]].id.clone());
+        let id = self.agents[order[next as usize]].id.clone();
+        self.set_focus(Some(&id));
     }
 
     /// `f`: toggles the focused pane between full and messages only.
@@ -846,6 +906,101 @@ mod tests {
                 ("o".into(), 1)
             ]
         );
+        // The orphan is numbered as a top-level one.
+        assert_eq!(numbers(&col), ["1=p", "1.1=n", "2=q", "3=o"]);
+    }
+
+    /// `number=id` in column order.
+    fn numbers(col: &Column) -> Vec<String> {
+        col.order()
+            .into_iter()
+            .map(|p| format!("{}={}", p.number, col.agents()[p.index].id))
+            .collect()
+    }
+
+    /// The number each pane and row of the layout carries.
+    fn slot_numbers(col: &Column, now: u64) -> Vec<String> {
+        let l = col.layout(t(now));
+        let mut out: Vec<String> = l
+            .panes
+            .iter()
+            .chain(&l.rows)
+            .map(|s| format!("{}={}", s.number, s.agent.id))
+            .collect();
+        out.sort();
+        out
+    }
+
+    #[test]
+    fn numbers_follow_start_order_whatever_is_focused_or_active() {
+        let mut col = Column::default();
+        // Discovered out of start order.
+        for (id, start, last) in [("c", 2, 40), ("a", 0, 50), ("d", 3, 30), ("b", 1, 10)] {
+            col.apply(active(id, start, last), t(0));
+        }
+        let all = ["1=a", "2=b", "3=c", "4=d"];
+        assert_eq!(numbers(&col), all);
+        assert_eq!(ids(&col.layout(t(60)).rows), ["b"]);
+        assert_eq!(slot_numbers(&col, 60), all);
+
+        // A row moves up into a pane and back.
+        col.set_focus(Some("b"));
+        assert_eq!(ids(&col.layout(t(60)).rows), ["d"]);
+        assert_eq!(slot_numbers(&col, 60), all);
+        col.set_focus(None);
+        assert_eq!(slot_numbers(&col, 60), all);
+
+        // Activity, finishing and collapsing leave them too.
+        col.apply(vec![records("b", vec![rec(70, text("…"))])], t(0));
+        col.apply(vec![meta("a", true, 1, "x")], t(0));
+        assert_eq!(slot_numbers(&col, 1000), all);
+
+        // Stepping visits them in order.
+        for n in ["a", "b", "c", "d", "a"] {
+            col.focus_next();
+            assert_eq!(col.focused(), Some(n));
+        }
+    }
+
+    #[test]
+    fn nested_numbers_hang_off_their_parent() {
+        let spawn = |col: &mut Column, parent: &str, child: &str, at: u64| {
+            let call = Event::ToolCall {
+                id: format!("toolu_{child}"),
+                name: "Agent".into(),
+                target: "dig".into(),
+            };
+            col.apply(vec![records(parent, vec![rec(at, call)])], t(0));
+            col.apply(active(child, at, at), t(0));
+        };
+        let mut col = Column::default();
+        col.apply(active("p", 0, 5), t(0));
+        col.apply(active("q", 1, 6), t(0));
+        spawn(&mut col, "q", "n", 10);
+        assert_eq!(numbers(&col), ["1=p", "2=q", "2.1=n"]);
+        // Later nested ones don't renumber the others, also under an earlier parent.
+        spawn(&mut col, "q", "m", 11);
+        spawn(&mut col, "n", "deep", 12);
+        spawn(&mut col, "p", "late", 13);
+        assert_eq!(
+            numbers(&col),
+            ["1=p", "1.1=late", "2=q", "2.1=n", "2.1.1=deep", "2.2=m"]
+        );
+    }
+
+    #[test]
+    fn a_parent_cycle_is_still_numbered() {
+        let mut col = Column::default();
+        for (id, other, at) in [("a", "b", 1), ("b", "a", 2)] {
+            col.apply(active(id, at, at), t(0));
+            let call = Event::ToolCall {
+                id: format!("toolu_{other}"),
+                name: "Agent".into(),
+                target: "loop".into(),
+            };
+            col.apply(vec![records(id, vec![rec(at, call)])], t(0));
+        }
+        assert_eq!(numbers(&col), ["1=a", "2=b"]);
     }
 
     #[test]
