@@ -615,7 +615,11 @@ milestone 2, step 6).
   Tabs become four spaces and other control characters are dropped.
 - **Project:** the text names an existing project if it is its title (ignoring case and extra
   spaces) or its folder name; anything else is a new project.
-- **Repos of an existing project:** those in its PROJECT.md, none picked at first.
+- **Repos of an existing project:** those in its PROJECT.md. An only repo is picked already; of
+  several, none is. What is picked or dropped by hand stays so: on coming back to the project,
+  after a failed save and when the tracker is read again. A repo not touched by hand is picked
+  exactly while it is the only one, so it follows PROJECT.md gaining or losing repos. A repo that
+  picked itself is nothing to discard on `Esc`; dropping it is.
 - **Repos of a new project:** git repos below `projects_root`, down to `scan_depth` levels, found
   on a thread while the form is usable. Links and junctions aren't followed; nothing is searched
   inside a repo, in a folder starting with `.`, or in `target`, `node_modules`, `venv` or
