@@ -1,11 +1,11 @@
 # Milestone 3 plan: viewer, shell and editor panes
 
-**Status: proposed on 2026-12-28, not agreed yet.** `docs/SPEC.md` is the source of truth; once agreed,
-the decisions below are recorded there.
+**Status: agreed with the user on 2026-12-28.** `docs/SPEC.md` is the source of truth; the decisions below
+are recorded there (§4.1, §4.2).
 
 **Goal:** read and edit a task's file, and run commands in its worktree, without leaving `wi`.
 
-## Proposed decisions
+## Decisions
 
 1. **`v` reads the selected task's TASK.md**, or a project's PROJECT.md, whether or not the task is
    open. It fills the main pane, renders the Markdown, scrolls with the usual keys and the wheel,

@@ -5,8 +5,8 @@
 - **Agent:** Claude Code (Opus 5.6)
 - **Timestamp:** 2026-12-28
 - **Branch:** `main`.
-- **Status:** milestones 1 and 2 are merged. Milestone 3 (shell, viewer and editor panes) has a proposed
-  plan, `docs/plans/milestone-3.md`, which the user has not agreed yet.
+- **Status:** milestones 1 and 2 are merged. Milestone 3 (shell, viewer and editor panes) has an
+  agreed plan, `docs/plans/milestone-3.md`; steps 0 and 1 are being built.
 
 ## Objective
 
@@ -178,7 +178,6 @@ fine, and `cargo run --bin wi` tests a branch without installing it.
      when the user is in INSERT; what `⏎` does when Claude has exited; how notices queue.
    - The tests of `app::open_task` run real git and a script in place of Claude. The data folder
      can't be redirected on Windows, so running the `wi` binary uses the real one.
-5. **Milestone 3:** agree the plan with the user, record its decisions in the SPEC, then start with steps
-   0 and 1.
+5. **Milestone 3:** `docs/plans/milestone-3.md`, starting with steps 0 and 1.
 
 Branch new work from `main`.
