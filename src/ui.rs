@@ -246,15 +246,19 @@ fn draw_status_line(frame: &mut Frame, app: &App, area: Rect, now: Instant) {
         }
         _ => keys,
     };
-    let mut left = vec![mode.add_modifier(Modifier::BOLD), Span::raw(keys)];
+    let mode = mode.add_modifier(Modifier::BOLD);
+    // A notice takes the place of the hints and the session id: after them it would be cut off.
     if let Some(notice) = app.notice(now) {
-        left.push(Span::raw("  "));
-        left.push(Span::styled(
-            notice.to_string(),
-            Style::new().fg(Color::Green).add_modifier(Modifier::BOLD),
-        ));
+        let style = Style::new().fg(Color::Green).add_modifier(Modifier::BOLD);
+        let line = Line::from(vec![
+            mode,
+            Span::raw("  "),
+            Span::styled(notice.to_string(), style),
+        ]);
+        frame.render_widget(Paragraph::new(line), area);
+        return;
     }
-    let left = Line::from(left);
+    let left = Line::from(vec![mode, Span::raw(keys)]);
     let session = app.shown().launch().session_id.to_string();
     let right = Line::from(format!("session {} ", &session[..8]))
         .dark_gray()

@@ -526,8 +526,8 @@ impl App {
             .scroll_focused(scroll, &areas, SystemTime::now());
     }
 
-    /// Kill every orchestrator, all at once, and stop following the tracker. The returned handles, including those of workspaces
-    /// closed just before, finish once their process is gone.
+    /// Kill every orchestrator, all at once, and stop following the tracker. The returned handles,
+    /// including those of workspaces closed just before, finish once their process is gone.
     pub fn close(self) -> Vec<JoinHandle<()>> {
         let mut closing = self.closing;
         closing.extend(self.tracker.map(Watch::stop));
@@ -1227,6 +1227,27 @@ mod tests {
         finish(app);
     }
 
+    /// A notice is readable in a narrow window, in place of the hints.
+    #[test]
+    fn a_notice_replaces_the_command_hints() {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+        let mut app = command_app();
+        let now = Instant::now();
+        app.notices.show("Something you should know about", now);
+        let mut terminal = Terminal::new(TestBackend::new(60, 24)).unwrap();
+        terminal
+            .draw(|f| ui::draw(f, &app, &ui::layout(f.area()), SystemTime::now()))
+            .unwrap();
+        let buf = terminal.backend().buffer();
+        let line: String = (0..60).map(|x| buf[(x, 23)].symbol()).collect();
+        assert_eq!(
+            line.trim_end(),
+            " COMMAND   Something you should know about"
+        );
+        finish(app);
+    }
+
     /// At 80 columns the session id covers the end of the status line: the mode, moving and
     /// scrolling come before it.
     #[test]
@@ -1235,6 +1256,8 @@ mod tests {
         use ratatui::backend::TestBackend;
         let mut app = command_app();
         app.set_bare_modifiers(BareModifiers::NotReported("test"), Instant::now());
+        // That shows a notice, which would take the place of the hints.
+        app.notices = Notices::default();
         let screen = Rect::new(0, 0, 80, 24);
         let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
         terminal

@@ -4,10 +4,11 @@
 
 - **Agent:** Claude Code (Opus 5.6)
 - **Timestamp:** 2026-12-28
-- **Branch:** `m2/vim-keys`, off `main`.
+- **Branch:** `m2/sidebar`, off `main`.
 - **Status:** milestone 1 is merged. Milestone 2 (`docs/plans/milestone-2.md`): steps 0, 1
-  (`config`), 2 (`tracker`) and 4 (several sessions, hand-tested) are merged; 4b (vim keys, plus
-  numbered subagents) is on this branch awaiting a hand test; 3 (`git`) is being built on `m2/git`.
+  (`config`), 2 (`tracker`), 3 (`git`), 4 (several sessions) and 4b (vim keys, numbered
+  subagents, focus colours) are merged; 5 (sidebar) is on this branch awaiting a hand test; 7
+  (brief) is on `m2/brief`, reviewed (https://github.com/wolfclostermann/wolf-ide/pull/12).
 
 ## Objective
 
@@ -159,14 +160,11 @@ fine, and `cargo run --bin wi` tests a branch without installing it.
    keys) because crossterm 0.29 doesn't parse "associated text", so they are opt-in
    (`WI_KITTY_KEYBOARD=1`, SPEC §2.1). Options: keep opt-in (recommended to the user, no answer yet),
    accept the loss, or read Unix input ourselves.
-4. **Milestone 2:** review and merge 4b and 3, then steps 5, 6 and 7, then 8 (`delegate` skill).
-   - `config` and `tracker` aren't used by anything yet. Whoever wires `config` in must also show
-     its warnings, replace the hard-coded `app::SCROLLBACK`, `keys::DOUBLE_TAP_WINDOW` and
-     subagent defaults, and keep `WI_COMMAND` overriding `command`.
-   - Step 5: run `Tracker::poll` off the UI thread (35 to 90 ms with 300 tasks in a debug build).
+4. **Milestone 2:** merge 5 and 7, then step 6 (new-task form), then 8 (`delegate` skill).
+   - `config` is loaded at start. Not read by anything yet: `projects_root`, `scan_depth`,
+     `restore_panes`, `[keys]` names, the `[layout]` settings other than `sidebar_width`,
+     `[worktrees]` and `brief_agents`.
    - Step 8: showing a workspace by id is still missing, and what `wi` shows once the last
      workspace is closed is an open question for the user.
-   - At 80 columns the session id covers the end of the status line, so notices can't be seen in
-     COMMAND mode. Not fixed.
 
 Branch new work from `main`.

@@ -614,8 +614,8 @@ scrolled Claude Code's prompt history instead of the pane.
   is down the pane holds still**, so output can't change what is being selected: the main pane shows
   its screen as it was at the press (`Workspace::frozen_screen`), and for a drag in a subagent pane the
   column isn't polled. Both catch up at the release.
-- **Feedback.** A **notice** is a message in the bottom status line for 5 s; a newer one replaces
-  it. It and its expiry are part of the frame key, so showing and clearing each redraw. Copying a
+- **Feedback.** A **notice** is a message in the bottom status line for 5 s, in place of the key
+  hints and the session id; a newer one replaces it. It and its expiry are part of the frame key, so showing and clearing each redraw. Copying a
   non-empty selection shows `Copied N characters` (`Copied 1 character`; N counts characters, not
   bytes), and flashes the selected cells (reverse video, green) for 250 ms before they settle into
   the usual highlight; an empty copy shows nothing. A paste in COMMAND mode is still dropped, with

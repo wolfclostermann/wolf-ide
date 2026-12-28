@@ -34,7 +34,8 @@ pub const DOUBLE_TAP_WINDOW: Duration = Duration::from_millis(350);
 
 /// Detects a double tap of a bare Ctrl key (SPEC §4.4 "Double-tap Ctrl"): two press-release
 /// pairs of the same Ctrl key, from the first press to the second release within
-/// the window ([`DOUBLE_TAP_WINDOW`] unless configured), with no other key pressed in between and no other modifier held.
+/// the window ([`DOUBLE_TAP_WINDOW`] unless configured), with no other key pressed in between and
+/// no other modifier held.
 ///
 /// Feed it every key event, releases and repeats included, with [`DoubleTap::key`], and call
 /// [`DoubleTap::interrupt`] for other input that breaks a tap (a paste, a click).
