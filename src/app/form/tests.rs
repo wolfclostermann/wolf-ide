@@ -153,8 +153,9 @@ fn every_key_paste_and_click_goes_to_the_form_and_none_to_the_pane() {
     let temp = Temp::new();
     let mut app = app_with_pond(&temp);
     app.set_bare_modifiers(BareModifiers::Reported, Instant::now());
-    // Let the program's start-up output settle.
-    wait(&mut app, |app| app.shown().term().output_seq() > 0);
+    // The pane shows what reaches the program. Not every one prints something at its start.
+    app.shown().term().write(b"reached".to_vec());
+    wait(&mut app, |app| pane(app).contains("reached"));
     std::thread::sleep(Duration::from_millis(500));
     let before = pane(&app);
     new_form(&mut app);
