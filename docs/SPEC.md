@@ -804,6 +804,20 @@ The brief goes in with `--append-system-prompt-file`, so its length and quoting 
 command line. The flag works but `claude --help` doesn't list it as an option. An interactive start
 in a new folder may show Claude's trust prompt (not tested); `wi` leaves that to the user.
 
+Settled for step 7 (`brief`):
+
+- **No repos:** it starts in the task's tracker folder, with no `--add-dir`.
+- **One or several** is counted by the worktrees there are.
+- Arguments are a list, `--add-dir <dir>` once per folder, followed by another option, since
+  `--add-dir` takes every argument up to the next one. A folder that isn't a full path is refused.
+- The brief is `<data>/sessions/<pane-key>.brief.md`, written by temporary file and rename and
+  removed with the session files.
+- With `tracker.brief_agents = false` there is no brief; the start folder, `--add-dir` and the
+  variable stay.
+- **Resume** passes the brief again. By `claude --help` (2.1.358, `--system-prompt-snapshot`, not
+  tested), the system prompt is recorded on a conversation's first request and the record is sent
+  until the conversation is compacted, so a changed brief takes effect only then.
+
 ### 7.2 The brief
 
 Rewritten from clanker-wrangler §6.2 for projects and tasks, same structure:
@@ -812,11 +826,16 @@ Rewritten from clanker-wrangler §6.2 for projects and tasks, same structure:
   format; don't edit `id:` or `priority:`; don't move folders; suggest archiving when Progress is
   all ticked; durable artefacts made in a task folder move to a permanent home.
 - **Builds:** run every build and test through `wi run -- <cmd>`, and tell every subagent you
-  spawn to do the same.
+  spawn to do the same. Left out until `wi run` exists (milestone 4).
 - **This session:** which project and task, its `TASK.md`; keep **Progress** ticked as subagents
-  finish and add notes; the task's repos are the sibling folders of the cwd; other tasks in the
-  project that touch the same repos (leave them alone).
-- **Delegation:** if the project has no agents of its own, use the shipped tiers (§7.4).
+  finish and add notes; the task's repos, each with its path and branch, side by side in one folder
+  (work there, not in the main checkouts); other tasks in the project that touch the same repos
+  (leave them alone).
+- **Delegation:** if the project has no agents of its own, use the shipped tiers (§7.4). `wi`
+  doesn't look for agents: the brief states the condition.
+
+The brief names the files and doesn't copy their summaries or notes. Each value from the tracker is
+kept to one line: line breaks and control characters become spaces.
 
 ### 7.3 Sessions and resume
 

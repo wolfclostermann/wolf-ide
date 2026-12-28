@@ -5,6 +5,9 @@
 //! nothing opens a second one yet.
 
 mod app;
+#[allow(dead_code)]
+// Nothing uses it until a task can be opened (milestone 2).
+mod brief;
 mod cli;
 mod clipboard;
 #[allow(dead_code)]
