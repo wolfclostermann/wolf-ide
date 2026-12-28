@@ -52,7 +52,15 @@ fn app(temp: &Temp) -> App {
     };
     let cwd = std::env::current_dir().unwrap();
     let program = shell::echoing_program().join(" ");
-    let mut app = App::new(&cwd, WIDE, Launch::new_session(), Some(&program), config).unwrap();
+    let mut app = App::new(
+        &cwd,
+        WIDE,
+        Launch::new_session(),
+        Some(&program),
+        config,
+        None,
+    )
+    .unwrap();
     app.watch_tracker(temp.0.join("tracker"));
     draw(&mut app, WIDE);
     app

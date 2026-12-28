@@ -11,13 +11,14 @@ use std::path::Path;
 use std::thread::JoinHandle;
 use std::time::{Instant, SystemTime};
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, anyhow, ensure};
 use ratatui::crossterm::event::{KeyModifiers, MouseEvent, MouseEventKind};
 use ratatui::layout::Rect;
 use uuid::Uuid;
 
 use super::mouse::{self as routing, Action, PaneMouse, Target};
 use super::{FLASH, poll_due};
+use crate::brief::{self, BriefFile};
 use crate::config::Config;
 use crate::mouse;
 use crate::selection::{self, Selection};
@@ -25,6 +26,7 @@ use crate::session::{self, Launch};
 use crate::session_hook::{self, Report, SessionFile};
 use crate::subagent::{Column, Status as AgentStatus};
 use crate::subagent_view::{self, Region};
+use crate::task_lock::TaskLock;
 use crate::term::{Size, Status, Term};
 use crate::transcript::SessionWatcher;
 use crate::ui;
@@ -53,19 +55,46 @@ pub enum Effect {
     Copy(String),
 }
 
+/// What a workspace starts with.
+pub struct Start<'a> {
+    pub cwd: &'a Path,
+    pub size: Size,
+    pub launch: Launch,
+    pub command_override: Option<&'a str>,
+    pub config: &'a Config,
+    /// `wi`'s data folder, if there is one.
+    pub data: Option<&'a Path>,
+    /// `None` for an ad-hoc agent.
+    pub task: Option<ForTask>,
+}
+
+/// The task a workspace is for.
+pub struct ForTask {
+    pub id: String,
+    pub title: String,
+    pub brief: Option<String>,
+}
+
 /// One orchestrator and everything that is its own.
 pub struct Workspace {
     id: WorkspaceId,
-    /// The folder it was started in, by its last part: what the sidebar calls it.
+    /// What the sidebar calls it when it isn't listed as a task: the folder it was started in, by
+    /// its last part, or the task's title at the time.
     name: String,
-    /// The id of the tracker task it is for; `None` for an ad-hoc agent. Nothing opens a task
-    /// yet (docs/plans/milestone-2.md, step 8).
+    /// The id of the tracker task it is for, which stays the same while its title and folder may
+    /// change; `None` for an ad-hoc agent.
     task: Option<String>,
+    /// Tells other instances that the task is open here (SPEC §3.4).
+    lock: Option<TaskLock>,
+    /// Removed with the workspace.
+    _brief: Option<BriefFile>,
     /// How the orchestrator was started; its session id follows `/clear` and `/resume`.
     launch: Launch,
     /// Where Claude reports session changes; `None` for another command, or if setting it up
     /// failed.
     session_file: Option<SessionFile>,
+    /// Claude has reported its session, so it really started.
+    reported: bool,
     term: Term,
     /// Watches the session's `subagents/` folder; `None` if the projects root is unknown.
     watcher: Option<SessionWatcher>,
@@ -86,42 +115,65 @@ pub struct Workspace {
 }
 
 impl Workspace {
-    /// Start an orchestrator in `cwd` on a terminal of `size`. Also returns a warning to show if
-    /// it runs with something missing.
-    pub fn open(
-        id: WorkspaceId,
-        cwd: &Path,
-        size: Size,
-        launch: Launch,
-        command_override: Option<&str>,
-        config: &Config,
-    ) -> Result<(Workspace, Option<String>)> {
+    /// Start an orchestrator. Also returns a warning to show if it runs with something missing.
+    pub fn open(id: WorkspaceId, start: Start) -> Result<(Workspace, Option<String>)> {
+        let Start {
+            cwd,
+            size,
+            mut launch,
+            command_override,
+            config,
+            data,
+            task,
+        } = start;
         // portable-pty would start the program in the home folder instead.
         ensure!(cwd.is_dir(), "{} is not a folder", cwd.display());
         let watcher =
             session::subagents_dir(cwd, &launch.session_id.to_string()).map(SessionWatcher::new);
         let mut warning = None;
         let mut session_file = None;
-        let command = session::override_command(command_override).unwrap_or_else(|| {
-            match create_session_file() {
-                Ok(file) => session_file = Some(file),
-                // Claude still works; only /clear and /resume go unnoticed.
-                Err(e) => warning = Some(format!("Can't follow /clear and /resume: {e:#}")),
+        let mut brief = None;
+        let command = match session::override_command(command_override) {
+            Some(command) => command,
+            None => {
+                let sessions = data.map(|dir| dir.join(session_hook::DIR));
+                let sessions = sessions.as_deref().context("no data folder");
+                // The pane's key: its files are named after it.
+                let key = Uuid::new_v4();
+                if let Some(text) = task.as_ref().and_then(|t| t.brief.as_deref()) {
+                    let file = sessions
+                        .as_ref()
+                        .map_err(|e| anyhow!("{e}"))
+                        .and_then(|dir| BriefFile::create(dir, key, text))
+                        .context("its brief can't be written")?;
+                    launch.brief_file = Some(file.path().to_path_buf());
+                    brief = Some(file);
+                }
+                match sessions.and_then(|dir| create_session_file(dir, key)) {
+                    Ok(file) => session_file = Some(file),
+                    // Claude still works; only /clear and /resume go unnoticed.
+                    Err(e) => warning = Some(format!("Can't follow /clear and /resume: {e:#}")),
+                }
+                let settings = session_file.as_ref().map(SessionFile::settings);
+                session::orchestrator_command(&config.command, &launch, settings)
             }
-            let settings = session_file.as_ref().map(SessionFile::settings);
-            session::orchestrator_command(&config.command, &launch, settings)
-        });
-        let term = Term::spawn(cwd, &command, size, config.scrollback)?;
+        };
+        let env: &[_] = if task.is_some() { &[brief::ENV] } else { &[] };
+        let term = Term::spawn(cwd, &command, env, size, config.scrollback)?;
+        let folder = || {
+            let name = cwd.file_name().unwrap_or(cwd.as_os_str());
+            name.to_string_lossy().into_owned()
+        };
+        let (task, title) = task.map(|t| (t.id, t.title)).unzip();
         let workspace = Workspace {
             id,
-            name: cwd
-                .file_name()
-                .unwrap_or(cwd.as_os_str())
-                .to_string_lossy()
-                .into_owned(),
-            task: None,
+            name: title.filter(|t| !t.is_empty()).unwrap_or_else(folder),
+            task,
+            lock: None,
+            _brief: brief,
             launch,
             session_file,
+            reported: false,
             term,
             watcher,
             located: false,
@@ -152,6 +204,22 @@ impl Workspace {
     #[cfg(test)]
     pub fn set_task(&mut self, task: &str) {
         self.task = Some(task.to_string());
+    }
+
+    /// The lock on its task: the one it is given is kept until its orchestrator is gone.
+    pub fn lock_mut(&mut self) -> &mut Option<TaskLock> {
+        &mut self.lock
+    }
+
+    /// The session to go on with once the orchestrator has exited; `None` if there is nothing to
+    /// resume, or if resuming it was tried and Claude didn't start.
+    pub fn session_to_resume(&mut self) -> Option<Uuid> {
+        self.poll_session_file();
+        if self.launch.resume && !self.reported {
+            return None;
+        }
+        let id = self.launch.session_id;
+        session::has_transcript(&id.to_string()).then_some(id)
     }
 
     pub fn launch(&self) -> &Launch {
@@ -320,14 +388,19 @@ impl Workspace {
             return;
         }
         self.last_poll = Some(now);
-        if let Some(report) = self.session_file.as_mut().and_then(SessionFile::poll) {
-            self.follow_session(&report);
-        }
+        self.poll_session_file();
         self.locate_session();
         if let Some(watcher) = &mut self.watcher
             && self.column.sync(watcher, SystemTime::now())
         {
             self.column_seq += 1;
+        }
+    }
+
+    fn poll_session_file(&mut self) {
+        if let Some(report) = self.session_file.as_mut().and_then(SessionFile::poll) {
+            self.reported = true;
+            self.follow_session(&report);
         }
     }
 
@@ -514,9 +587,10 @@ impl Workspace {
         )
     }
 
-    /// Kill the orchestrator off the UI thread; the returned handle finishes once it is gone.
+    /// Kill the orchestrator off the UI thread; the returned handle finishes once it is gone. Only
+    /// then may another instance have the task.
     pub fn close(self) -> Option<JoinHandle<()>> {
-        self.term.close()
+        self.term.close(self.lock)
     }
 
     /// Follow `file` as if Claude had been started with it.
@@ -526,11 +600,10 @@ impl Workspace {
     }
 }
 
-/// The session file for a new pane, with this program as the hook.
-fn create_session_file() -> Result<SessionFile> {
-    let dir = session_hook::sessions_dir().context("no data folder")?;
+/// The session file for the new pane `key` in `dir`, with this program as the hook.
+fn create_session_file(dir: &Path, key: Uuid) -> Result<SessionFile> {
     let exe = std::env::current_exe().context("finding wi itself")?;
-    SessionFile::create(&dir, Uuid::new_v4(), &exe)
+    SessionFile::create(dir, key, &exe)
 }
 
 #[cfg(test)]
@@ -540,6 +613,18 @@ mod tests {
     use super::super::POLL_SLOW;
     use super::*;
 
+    fn start<'a>(cwd: &'a Path, size: Size, program: &'a str, config: &'a Config) -> Start<'a> {
+        Start {
+            cwd,
+            size,
+            launch: Launch::new_session(),
+            command_override: Some(program),
+            config,
+            data: None,
+            task: None,
+        }
+    }
+
     /// After `/clear` the column shows the new session's subagents, not the old one's, and the
     /// status line its id (SPEC §7.3).
     #[test]
@@ -548,16 +633,9 @@ mod tests {
         let cwd = std::env::current_dir().unwrap();
         let size = Size { rows: 37, cols: 78 };
         let program = crate::platform::shell::echoing_program().join(" ");
-        let launch = Launch::new_session();
-        let (mut ws, warning) = Workspace::open(
-            WorkspaceId(0),
-            &cwd,
-            size,
-            launch,
-            Some(&program),
-            &Config::default(),
-        )
-        .unwrap();
+        let config = Config::default();
+        let (mut ws, warning) =
+            Workspace::open(WorkspaceId(0), start(&cwd, size, &program, &config)).unwrap();
         assert_eq!(warning, None);
         let report = |agent: &str| {
             let session_id = Uuid::new_v4();
@@ -612,16 +690,9 @@ mod tests {
         let cwd = std::env::current_dir().unwrap();
         let size = Size { rows: 37, cols: 78 };
         let program = crate::platform::shell::echoing_program().join(" ");
-        let launch = Launch::new_session();
-        let (mut ws, _) = Workspace::open(
-            WorkspaceId(0),
-            &cwd,
-            size,
-            launch,
-            Some(&program),
-            &Config::default(),
-        )
-        .unwrap();
+        let config = Config::default();
+        let (mut ws, _) =
+            Workspace::open(WorkspaceId(0), start(&cwd, size, &program, &config)).unwrap();
         let t0 = Instant::now();
         ws.poll_column(false, t0);
         assert_eq!(ws.last_poll, Some(t0));

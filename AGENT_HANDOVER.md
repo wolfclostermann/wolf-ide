@@ -4,11 +4,10 @@
 
 - **Agent:** Claude Code (Opus 5.6)
 - **Timestamp:** 2026-12-28
-- **Branch:** `main`.
-- **Status:** milestone 1 is merged. Milestone 2 (`docs/plans/milestone-2.md`): steps 0, 1
-  (`config`), 2 (`tracker`), 3 (`git`), 4 (several sessions) and 4b (vim keys, numbered
-  subagents, focus colours), 5 (sidebar, hand-tested) and 7 (brief) are merged. 6 (new-task form)
-  and 8 (opening a task) are left.
+- **Branch:** `m2/open-task`, on top of `m2/new-task`.
+- **Status:** milestone 1 is merged. Milestone 2 (`docs/plans/milestone-2.md`) is built: steps 0
+  to 5 and 7 are merged, 6 (new-task form, `m2/new-task`) and 8 (opening a task, `m2/open-task`)
+  aren't yet. The hand tests of step 8 are left (Next actions, 4).
 
 ## Objective
 
@@ -138,6 +137,9 @@ background panic in a running `wi`.
 - `wi` refuses to run in a classic console window (SPEC §2.1), so test it in Windows Terminal.
 - There is no Python on this machine; use Perl (Git Bash) or PowerShell for scripts.
 - Nested subagent (spawnDepth > 1) parent linking is unverified against real data.
+- Closing a pane kills its program, not what that started: on Windows a child started at that very
+  moment can outlive it, with its hidden console (seen in tests with a script; not tried with
+  Claude). `platform::process` has a job object for git; panes don't use one.
 - With mouse capture on, Windows Terminal's own selection needs Shift.
 - CI's stable Rust can be newer than the local one, with new clippy lints: run `rustup update
   stable` before the checks. GitHub's macOS arm64 runners sometimes aren't available; re-run
@@ -160,14 +162,22 @@ fine, and `cargo run --bin wi` tests a branch without installing it.
    keys) because crossterm 0.29 doesn't parse "associated text", so they are opt-in
    (`WI_KITTY_KEYBOARD=1`, SPEC §2.1). Options: keep opt-in (recommended to the user, no answer yet),
    accept the loss, or read Unix input ourselves.
-4. **Milestone 2:** step 6 (new-task form), then 8 (`delegate` skill).
-   - `config` is loaded at start. Not read by anything yet: `projects_root`, `scan_depth`,
-     `restore_panes`, `[keys]` names, the `[layout]` settings other than `sidebar_width`,
-     `[worktrees]` and `brief_agents`.
-   - Step 8: showing a workspace by id is still missing, and what `wi` shows once the last
-     workspace is closed is an open question for the user. For the brief: `Term::spawn` can't set
-     environment variables yet (`brief::ENV`), the pane key has to be shared with
-     `BriefFile::create`, `wi_run` is false until milestone 4, and the brief
-     must name a repo whose worktree failed (SPEC §7.2). Several `git` notices at once need a way to be shown.
+4. **Milestone 2:** merge step 6, then 8. Hand tests, with real Claude in Windows Terminal:
+   - Two `wi` instances on one tracker: opening the same task in both (warning, second `⏎`), and a
+     task created in one showing in the other.
+   - Two tasks on the same repo at once, each on its own branch.
+   - `/exit` in a task's Claude, then `⏎` on the task: the conversation goes on.
+   - The trust prompt on the first start of a task with several repos (SPEC §7.1).
+   - `config` is loaded at start. Not read by anything yet: `restore_panes`,
+     `[keys]` names and the `[layout]` settings other than `sidebar_width`.
+   - Nothing closes a workspace yet (`App::close_workspace` is only used by tests), and it
+     refuses the last one. Decided: closing that leaves the sidebar and an empty main pane (SPEC
+     §4.2). Build that before closing gets a key.
+   - `brief::Input::wi_run` is false until milestone 4 (set in `app::open_task`).
+   - Choices in step 8 that the user hasn't confirmed (SPEC §4.3 "Opening a task", §3.4): not
+     opening without a brief; warning when the lock can't be checked; opening in the background
+     when the user is in INSERT; what `⏎` does when Claude has exited; how notices queue.
+   - The tests of `app::open_task` run real git and a script in place of Claude. The data folder
+     can't be redirected on Windows, so running the `wi` binary uses the real one.
 
 Branch new work from `main`.

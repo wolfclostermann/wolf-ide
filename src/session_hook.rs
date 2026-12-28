@@ -11,12 +11,10 @@ use anyhow::{Context, Result};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use crate::{cli, config};
+use crate::cli;
 
-/// `<data>/sessions`, in the per-OS data folder.
-pub fn sessions_dir() -> Option<PathBuf> {
-    Some(config::data_dir()?.join("sessions"))
-}
+/// The folder of the panes' session files and briefs, in the data folder.
+pub const DIR: &str = "sessions";
 
 /// The hook's side: store its input (`input`) in `file`. Written to a temporary file and renamed,
 /// so the reader never sees half of it. Prints nothing: Claude would take stdout as context.
@@ -186,7 +184,7 @@ mod tests {
             rows: 40,
             cols: 120,
         };
-        let term = Term::spawn(&cwd, &command, size, 0).unwrap();
+        let term = Term::spawn(&cwd, &command, &[], size, 0).unwrap();
         let mut wait = |what: &str| {
             let start = Instant::now();
             loop {
@@ -206,7 +204,7 @@ mod tests {
         std::thread::sleep(Duration::from_secs(1));
         term.write(b"\r".to_vec());
         assert_ne!(wait("clear").session_id, launch.session_id);
-        if let Some(h) = term.close() {
+        if let Some(h) = term.close(()) {
             h.join().unwrap();
         }
         drop(s);

@@ -75,6 +75,8 @@ impl App {
             })
             .collect();
         self.sidebar.set_open(open);
+        let opening = self.openings.iter().map(|o| o.task.clone()).collect();
+        self.sidebar.set_opening(opening);
     }
 
     /// `h` from the main pane, or a click: the sidebar gets the COMMAND keys.
@@ -92,13 +94,19 @@ impl App {
         };
         match (row.kind, row.workspace) {
             (Kind::Project { .. }, _) => self.sidebar.toggle_fold(),
-            (_, Some(id)) => {
-                if let Some(index) = self.workspaces.iter().position(|w| w.id() == id) {
+            (Kind::Task, None) => self.open_task(None, now),
+            (kind, Some(id)) => {
+                let Some(index) = self.workspaces.iter().position(|w| w.id() == id) else {
+                    return;
+                };
+                let exited = self.workspaces[index].term().status() == Status::Exited;
+                if kind == Kind::Task && exited {
+                    self.open_task(Some(id), now);
+                } else {
                     self.show(index);
                     self.sidebar_focused = false;
                 }
             }
-            (Kind::Task, None) => self.notices.show("Opening a task isn't built yet", now),
             _ => {}
         }
     }
@@ -190,8 +198,15 @@ mod tests {
     fn app_with(config: Config, screen: Rect) -> App {
         let cwd = std::env::current_dir().unwrap();
         let program = shell::echoing_program().join(" ");
-        let mut app =
-            App::new(&cwd, screen, Launch::new_session(), Some(&program), config).unwrap();
+        let mut app = App::new(
+            &cwd,
+            screen,
+            Launch::new_session(),
+            Some(&program),
+            config,
+            None,
+        )
+        .unwrap();
         draw(&mut app, screen);
         app
     }
@@ -368,7 +383,7 @@ mod tests {
     }
 
     #[test]
-    fn enter_folds_a_project_shows_what_is_open_and_says_what_it_cannot() {
+    fn enter_folds_a_project_and_shows_what_is_open() {
         let mut app = app();
         keys(&mut app, "hg");
         enter(&mut app);
@@ -377,10 +392,9 @@ mod tests {
         assert_eq!(app.sidebar.rows().len(), 7);
         keys(&mut app, "j");
         enter(&mut app);
-        assert_eq!(
-            app.notice(Instant::now()),
-            Some("Opening a task isn't built yet")
-        );
+        // These tasks have no files (`open_task` has the tests with some).
+        let notice = app.notice(Instant::now()).unwrap().to_string();
+        assert!(notice.contains("has gone or moved"), "{notice}");
         assert_eq!(app.workspaces.len(), 1);
         assert!(app.sidebar_focused());
 
@@ -592,14 +606,17 @@ mod tests {
     }
 
     #[test]
-    fn config_warnings_are_shown_beside_what_is_there() {
+    fn config_warnings_are_shown_after_what_is_there() {
         let mut app = app_with(Config::default(), WIDE);
         let now = Instant::now();
         app.show_warnings(vec![], now);
         assert_eq!(app.notice(now), None);
         app.notices.show("already", now);
         app.show_warnings(vec!["first".into(), "second".into()], now);
-        assert_eq!(app.notice(now), Some("first · second · already"));
+        for (i, text) in ["already", "first", "second"].into_iter().enumerate() {
+            let at = now + i as u32 * crate::notice::LIFETIME;
+            assert_eq!(app.notice(at), Some(text));
+        }
         finish(app);
     }
 

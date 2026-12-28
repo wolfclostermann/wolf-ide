@@ -143,7 +143,7 @@ impl App {
         }
     }
 
-    /// Select the new task in the sidebar, which previews it. Opening it is step 8.
+    /// Select the new task in the sidebar, which previews it. It isn't opened (SPEC §4.4).
     fn task_created(&mut self, id: &str, now: Instant) {
         self.mode = Mode::Command;
         self.focus_sidebar();

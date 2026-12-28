@@ -9,7 +9,7 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style, Stylize};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Paragraph};
+use ratatui::widgets::{Block, Clear, Paragraph};
 use tui_term::widget::{Cursor, PseudoTerminal};
 
 use crate::app::{App, Mode};
@@ -24,6 +24,8 @@ use crate::term::{Size, Status};
 const MIN_PANES_WIDTH: u16 = 80;
 /// The narrowest window where the session id is drawn over the end of the COMMAND hints.
 const SESSION_WIDTH: u16 = 104;
+/// The most rows a long notice takes.
+const NOTICE_ROWS: u16 = 8;
 
 /// The screen regions of the task layout.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -121,7 +123,6 @@ pub fn draw(frame: &mut Frame, app: &App, areas: &Areas, now: SystemTime) {
         sidebar_view::draw_preview(frame, project, task, area);
     }
     let at = Instant::now();
-    draw_status_line(frame, app, areas.status, at);
     if app.form().is_none()
         && let Some((area, selection)) = app.shown().selection()
         // Not over the preview, which covers the main pane's cells.
@@ -145,6 +146,8 @@ pub fn draw(frame: &mut Frame, app: &App, areas: &Areas, now: SystemTime) {
     if let Some(form) = app.form() {
         form_view::draw(frame, form, areas.panes());
     }
+    // Over everything, as a long notice takes some of the rows above.
+    draw_status_line(frame, app, areas.status, at);
 }
 
 /// Show the selected cells of `area` in reverse video.
@@ -257,7 +260,7 @@ fn draw_status_line(frame: &mut Frame, app: &App, area: Rect, now: Instant) {
     };
     let keys = match app.mode() {
         Mode::Command if app.sidebar_focused() => {
-            "  q quit · N new task · ⏎ show/fold · i/Esc insert · hjkl move · ^d/^u g/G jump"
+            "  q quit · N new task · ⏎ open/fold · i/Esc insert · hjkl move · ^d/^u g/G jump"
         }
         _ => keys,
     };
@@ -272,16 +275,15 @@ fn draw_status_line(frame: &mut Frame, app: &App, area: Rect, now: Instant) {
     let mode = mode.add_modifier(Modifier::BOLD);
     // A notice takes the place of the hints and the session id: after them it would be cut off.
     if let Some(notice) = app.notice(now) {
-        let style = Style::new().fg(Color::Green).add_modifier(Modifier::BOLD);
-        let line = Line::from(vec![
-            mode,
-            Span::raw("  "),
-            Span::styled(notice.to_string(), style),
-        ]);
-        frame.render_widget(Paragraph::new(line), area);
+        draw_notice(frame, notice, app.notices_waiting(now), mode, area);
         return;
     }
-    let left = Line::from(vec![mode, Span::raw(keys)]);
+    let mut left = Line::from(vec![mode]);
+    // For as long as it takes, which a notice wouldn't last.
+    if let Some(opening) = app.opening_text() {
+        left.push_span(format!("  {opening} ·").yellow());
+    }
+    left.push_span(keys);
     let session = app.shown().launch().session_id.to_string();
     let right = Line::from(format!("session {} ", &session[..8]))
         .dark_gray()
@@ -293,9 +295,75 @@ fn draw_status_line(frame: &mut Frame, app: &App, area: Rect, now: Instant) {
     }
 }
 
+/// A notice on the status line, `area`. One too long for it is wrapped, and takes the rows above
+/// too, over the panes: the end of a reason is often what matters.
+fn draw_notice(frame: &mut Frame, notice: &str, waiting: usize, mode: Span, area: Rect) {
+    let mut text = notice.to_string();
+    if waiting > 0 {
+        text.push_str(&format!(" (+{waiting} more)"));
+    }
+    let left = mode.width() as u16 + 2;
+    let width = area.width.saturating_sub(left);
+    let lines = subagent_view::wrap(&text, usize::from(width));
+    let rows = (lines.len() as u16).clamp(1, NOTICE_ROWS.min(area.bottom().max(1)));
+    let over = Rect {
+        y: area.bottom().saturating_sub(rows),
+        height: rows,
+        ..area
+    };
+    frame.render_widget(Clear, over);
+    frame.render_widget(mode, area);
+    let style = Style::new().fg(Color::Green).add_modifier(Modifier::BOLD);
+    let lines: Vec<Line> = lines.into_iter().map(|l| Line::styled(l, style)).collect();
+    let text = Rect {
+        x: area.x + left.min(area.width),
+        width,
+        ..over
+    };
+    frame.render_widget(Paragraph::new(lines), text);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_long_notice_is_shown_whole_over_the_rows_above() {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+        let mut terminal = Terminal::new(TestBackend::new(30, 5)).unwrap();
+        let mut draw = |notice: &str, waiting| -> Vec<String> {
+            terminal
+                .draw(|f| {
+                    f.render_widget(Paragraph::new(vec![Line::raw("x".repeat(30)); 5]), f.area());
+                    draw_notice(
+                        f,
+                        notice,
+                        waiting,
+                        " INSERT ".into(),
+                        Rect::new(0, 4, 30, 1),
+                    );
+                })
+                .unwrap();
+            let buf = terminal.backend().buffer();
+            let row = |y| (0..30).map(|x| buf[(x, y)].symbol()).collect::<String>();
+            (0..5).map(|y| row(y).trim_end().to_string()).collect()
+        };
+        let x = "x".repeat(30);
+        assert_eq!(draw("Copied", 0), [&x, &x, &x, &x, " INSERT   Copied"]);
+        assert_eq!(
+            draw("web: its main checkout doesn't exist", 2),
+            [
+                &x,
+                &x,
+                "          web: its main",
+                "          checkout doesn't",
+                " INSERT   exist (+2 more)"
+            ]
+        );
+        // Longer than the screen: as much as fits.
+        assert!(draw(&"word ".repeat(50), 0)[0].contains("word"));
+    }
 
     /// The sidebar has its own column while the panes keep 80 (SPEC §4.3); else it is only ever
     /// drawn over them.

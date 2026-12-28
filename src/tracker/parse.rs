@@ -237,7 +237,7 @@ pub(super) fn id(front: &[Cow<str>]) -> Option<String> {
     scalar(front, "id").filter(|id| is_usable_id(id))
 }
 
-pub(super) fn is_usable_id(id: &str) -> bool {
+pub fn is_usable_id(id: &str) -> bool {
     id.len() <= 32
         && id.starts_with(|c: char| c.is_ascii_alphanumeric())
         && id

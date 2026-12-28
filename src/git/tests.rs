@@ -14,23 +14,29 @@ const ID: &str = "k3f9x2";
 const BASE: &str = "wolf/k3f9x2/fix-it";
 
 /// A temporary folder with `repos/<name>`, `remotes/<name>.git` and the worktrees root `w`.
-struct Sandbox(PathBuf);
+pub(crate) struct Sandbox(pub(crate) PathBuf);
 
 impl Drop for Sandbox {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+        // A program just killed may hold its folder for a moment.
+        for _ in 0..100 {
+            if fs::remove_dir_all(&self.0).is_ok() || !self.0.exists() {
+                return;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
     }
 }
 
 impl Sandbox {
-    fn new() -> Sandbox {
+    pub(crate) fn new() -> Sandbox {
         // A space, as in many user names.
         let dir = std::env::temp_dir().join(format!("wi-test git-{}", Uuid::new_v4()));
         fs::create_dir_all(dir.join("remotes")).unwrap();
         Sandbox(dir)
     }
 
-    fn repo(&self, name: &str) -> PathBuf {
+    pub(crate) fn repo(&self, name: &str) -> PathBuf {
         self.0.join("repos").join(name)
     }
 
@@ -53,7 +59,7 @@ impl Sandbox {
 
     /// A repo cloned from a remote whose default branch is `main`, and which has since moved on
     /// by the commit "two".
-    fn clone(&self, name: &str) -> PathBuf {
+    pub(crate) fn clone(&self, name: &str) -> PathBuf {
         let (repo, remote) = (self.repo(name), self.remote(name));
         fs::create_dir_all(&remote).unwrap();
         run(&remote, &["init", "--quiet", "--bare", "-b", "main"]);
@@ -122,7 +128,7 @@ fn finish(request: Request, limits: Limits) -> Vec<Outcome> {
     job.outcomes().cloned().collect()
 }
 
-fn text(path: &Path) -> String {
+pub(crate) fn text(path: &Path) -> String {
     path.to_str().unwrap().replace('\\', "/")
 }
 
@@ -144,7 +150,7 @@ fn command_in(dir: &Path, args: &[&str]) -> Command {
     command
 }
 
-fn run(dir: &Path, args: &[&str]) -> String {
+pub(crate) fn run(dir: &Path, args: &[&str]) -> String {
     let out = git_in(dir, args);
     let error = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "git {args:?}: {error}");
