@@ -423,8 +423,10 @@ selection and scrollback; the mode and the notices are the app's.
 - **Opening** one puts it after the others and shows it (a task's: §4.3 "Opening a task"). If the command can't be started, or the
   folder doesn't exist (`portable-pty` would silently use the home folder), nothing changes.
 - **Closing** one kills its process off the UI thread; the numbers of those after it move down. If
-  it was shown, the one after it is shown, else the one before. The last one can't be closed: what
-  `wi` shows without any is **open**. Nothing in the UI closes one yet.
+  it was shown, the one after it is shown, else the one before. Once the last one is
+  closed, `wi` stays open with the sidebar and an empty main pane (decided with the user on
+  2026-12-28; not built: `App::close_workspace` still refuses the last one). Nothing in the UI
+  closes one yet.
 - A process that exits by itself leaves its pane, showing `exited`.
 - **Quitting** kills all of them at once and waits at most 2 s in total.
 

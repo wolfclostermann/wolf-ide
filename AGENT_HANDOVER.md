@@ -170,8 +170,9 @@ fine, and `cargo run --bin wi` tests a branch without installing it.
    - The trust prompt on the first start of a task with several repos (SPEC §7.1).
    - `config` is loaded at start. Not read by anything yet: `restore_panes`,
      `[keys]` names and the `[layout]` settings other than `sidebar_width`.
-   - Nothing closes a workspace yet (`App::close_workspace` is only used by tests), and what `wi`
-     shows once the last one is closed is an open question for the user.
+   - Nothing closes a workspace yet (`App::close_workspace` is only used by tests), and it
+     refuses the last one. Decided: closing that leaves the sidebar and an empty main pane (SPEC
+     §4.2). Build that before closing gets a key.
    - `brief::Input::wi_run` is false until milestone 4 (set in `app::open_task`).
    - Choices in step 8 that the user hasn't confirmed (SPEC §4.3 "Opening a task", §3.4): not
      opening without a brief; warning when the lock can't be checked; opening in the background
