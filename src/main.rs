@@ -7,6 +7,9 @@
 mod app;
 mod cli;
 mod clipboard;
+#[allow(dead_code)]
+// Nothing loads it until a task can be opened (milestone 2).
+mod config;
 mod input;
 mod keys;
 mod mouse;

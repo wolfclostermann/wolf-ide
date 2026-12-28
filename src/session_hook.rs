@@ -11,12 +11,11 @@ use anyhow::{Context, Result};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use crate::cli;
+use crate::{cli, config};
 
 /// `<data>/sessions`, in the per-OS data folder.
 pub fn sessions_dir() -> Option<PathBuf> {
-    let dirs = directories::ProjectDirs::from("", "", "wolf-ide")?;
-    Some(dirs.data_local_dir().join("sessions"))
+    Some(config::data_dir()?.join("sessions"))
 }
 
 /// The hook's side: store its input (`input`) in `file`. Written to a temporary file and renamed,

@@ -271,6 +271,25 @@ Config sections: top level (`projects_root`, `scan_depth`, `command`, `restore_p
 `scrollback`, default 10 000 lines), `[keys]`, `[layout]`, `[worktrees]` (`root`, `branch_prefix` = `wolf/`),
 `[tracker]` (`dir`, `brief_agents`), `[subagents]` (§5.4).
 
+**`config.toml`** (`config`):
+
+| Section | Key = default |
+| --- | --- |
+| top level | `projects_root = '~/Projects'`, `scan_depth = 3`, `command = "claude"`, `restore_panes = true`, `scrollback = 10000` |
+| `[keys]` | `mode_toggle = "double-ctrl"`, `double_tap_ms = 350`, `command_key = "ctrl-a"` |
+| `[layout]` (cells) | `min_pane_width = 80`, `min_pane_height = 12`, `sidebar_width = 24`, `collapse_empty_workspaces = true` |
+| `[worktrees]` | `root` (§3.2), `branch_prefix = "wolf/"` |
+| `[tracker]` | `dir` (§3.1), `brief_agents = true` |
+| `[subagents]` | §5.4; `collapse_finished_after` in seconds, `default_mode` `"full"` or `"messages"` |
+
+- A missing file is written with every setting commented out, so later defaults still apply. It
+  is put in place without ever replacing a file, and an existing one is only read.
+- What can't be used keeps its default and gives a warning naming the key: a wrong type or value,
+  an unknown key. A file that isn't valid TOML or UTF-8 gives all the defaults.
+- `command` is a string, split at spaces, or a list of strings. `projects_root`, `tracker.dir`
+  and `worktrees.root` must be full paths once a leading `~` is expanded.
+- Key names (`mode_toggle`, `command_key`) are checked by what binds them, not on loading.
+
 ### 3.4 Several instances
 
 Several `wi` instances may run at once and share one tracker. None is in charge, and any of them can
