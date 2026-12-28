@@ -2,7 +2,8 @@
 //!
 //! Milestone 2 (docs/SPEC.md §9) is being built. `app` can hold several workspaces, each a `claude`
 //! orchestrator on a PTY with the subagent column replaying its subagents' transcripts live, and a
-//! sidebar listing the tracker's projects and tasks. Nothing opens a second workspace yet.
+//! sidebar listing the tracker's projects and tasks, where `N` creates a task. Nothing opens a second
+//! workspace yet.
 
 mod app;
 #[allow(dead_code)]
@@ -13,6 +14,8 @@ mod clipboard;
 #[allow(dead_code)]
 // Some settings are read by nothing yet.
 mod config;
+mod form;
+mod form_view;
 #[allow(dead_code)] // Nothing uses it until tasks can be opened (milestone 2, step 8).
 mod git;
 mod input;
@@ -21,6 +24,7 @@ mod mouse;
 mod notice;
 mod panics;
 mod platform;
+mod repo_scan;
 mod selection;
 mod session;
 mod session_hook;
@@ -30,7 +34,7 @@ mod subagent;
 mod subagent_view;
 mod term;
 #[allow(dead_code, unused_imports)]
-// Editing and creating wait for the task form (milestone 2).
+// Editing waits for the panes that change tasks (milestone 3 on).
 mod tracker;
 mod transcript;
 mod ui;

@@ -5,12 +5,14 @@
 //! - `parse`: one file's bytes into a [`Doc`]. Never fails.
 //! - `edit`: an [`Edit`] to named lines of a file as it is now ([`apply`]).
 //! - `create`: new projects and tasks.
+//! - `save`: a new task, with its project if that is new too.
 //! - [`Tracker`] (here): the projects and tasks, kept up to date by [`Tracker::poll`], which also
 //!   gives ids to files that lack one.
 
 mod create;
 mod edit;
 mod parse;
+mod save;
 pub mod watch;
 
 use std::collections::hash_map::Entry;
@@ -25,6 +27,7 @@ use uuid::Uuid;
 pub use create::{Created, is_reserved};
 pub use edit::{Edit, Outcome, apply};
 pub use parse::{Doc, Progress, Repo, expand_path};
+pub use save::{Failed, NewTask, Saved, Target, same_title, save};
 
 const PROJECT_FILE: &str = "PROJECT.md";
 const TASK_FILE: &str = "TASK.md";

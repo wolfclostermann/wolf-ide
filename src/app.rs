@@ -2,6 +2,7 @@
 //! which one is shown, mode, every user action. Owns all UI state on the main thread. What belongs
 //! to one orchestrator is in [`workspace`].
 
+mod form;
 mod mouse;
 mod sidebar;
 mod workspace;
@@ -21,6 +22,7 @@ use ratatui::layout::Rect;
 
 use crate::clipboard;
 use crate::config::Config;
+use crate::form_view;
 use crate::input::{self, BareModifiers};
 use crate::keys;
 use crate::notice::{self, Notices};
@@ -32,6 +34,7 @@ use crate::term::Status;
 use crate::tracker::watch::Watch;
 use crate::ui;
 
+use form::FormState;
 use workspace::{Effect, Scroll};
 pub use workspace::{Workspace, WorkspaceId};
 
@@ -81,6 +84,8 @@ pub struct FrameKey {
     /// Bumped when the sidebar's rows, selection, scrolling or preview change.
     pub sidebar_seq: u64,
     pub sidebar_focused: bool,
+    /// Which new-task form is open, and bumped when it changes.
+    pub form: Option<(u64, u64)>,
 }
 
 /// How often to poll the subagent transcripts: fast while a subagent or the orchestrator is
@@ -123,6 +128,10 @@ pub struct App {
     /// The sidebar is the focused pane. Then no subagent of the shown workspace is.
     sidebar_focused: bool,
     tracker: Option<Watch>,
+    /// The new-task form, over the panes.
+    form: Option<FormState>,
+    /// Forms opened so far.
+    form_count: u64,
 }
 
 impl App {
@@ -153,6 +162,8 @@ impl App {
             sidebar: Sidebar::default(),
             sidebar_focused: false,
             tracker: None,
+            form: None,
+            form_count: 0,
         };
         app.open(cwd, launch, command_override)?;
         Ok(app)
@@ -264,6 +275,7 @@ impl App {
         self.forward_clipboard();
         self.closing.retain(|reaper| !reaper.is_finished());
         self.refresh_sidebar();
+        self.poll_form(now);
         if let Some(thread) = panics::take_new() {
             self.notices.show(
                 format!("Internal error in {thread}: a pane may be stuck, details on quit"),
@@ -350,6 +362,7 @@ impl App {
             notice: self.notices.key(now),
             sidebar_seq: self.sidebar.seq(),
             sidebar_focused: self.sidebar_focused,
+            form: self.form().map(|f| (self.form_count, f.seq())),
         }
     }
 
@@ -361,6 +374,9 @@ impl App {
         let rows = areas.main.height.saturating_sub(2);
         self.sidebar.set_height(usize::from(rows));
         self.shown_mut().layout_frame(areas, now);
+        if let Some(state) = &mut self.form {
+            state.form.set_width(form_view::text_width(areas.panes()));
+        }
     }
 
     pub fn handle_event(&mut self, event: Event) {
@@ -369,6 +385,11 @@ impl App {
 
     /// Handle `event` arriving at `now`.
     pub fn handle_event_at(&mut self, event: Event, now: Instant) {
+        // The form has all input while it is open, double taps and Ctrl-a included.
+        if self.form.is_some() {
+            self.form_event(event, now);
+            return;
+        }
         match &event {
             Event::Key(_) | Event::Resize(..) => {}
             Event::Mouse(m) if m.kind == MouseEventKind::Moved => {}
@@ -458,6 +479,7 @@ impl App {
                 let ctrl = key.modifiers.difference(KeyModifiers::SHIFT) == KeyModifiers::CONTROL;
                 match key.code {
                     KeyCode::Char('q') => self.quit = true,
+                    KeyCode::Char('N') if plain => self.open_form(),
                     KeyCode::Char('i') | KeyCode::Esc => self.mode = Mode::Insert,
                     KeyCode::Enter if self.sidebar_focused => self.activate(now),
                     KeyCode::Char('h') if plain && !self.sidebar_focused => {
@@ -636,6 +658,7 @@ mod tests {
             double_tap: true,
             sidebar_seq: 0,
             sidebar_focused: false,
+            form: None,
         }
     }
 
@@ -1248,8 +1271,8 @@ mod tests {
         finish(app);
     }
 
-    /// At 80 columns the session id covers the end of the status line: the mode, moving and
-    /// scrolling come before it.
+    /// At 80 columns the hints have the whole status line in COMMAND: a new task, the mode, moving and
+    /// scrolling.
     #[test]
     fn the_command_hints_that_matter_fit_in_80_columns() {
         use ratatui::Terminal;
@@ -1267,7 +1290,7 @@ mod tests {
         let line: String = (0..80).map(|x| buf[(x, 23)].symbol()).collect();
         assert!(
             line.starts_with(
-                " COMMAND   q quit · i/Esc insert · hjkl move · ^d/^u g/G scrollsession "
+                " COMMAND   q quit · N new task · i/Esc insert · hjkl move · ^d/^u g/G scroll"
             ),
             "{line}"
         );

@@ -497,8 +497,10 @@ and in INSERT they are typed as usual):
   follows the latest output again. On the main pane's alternate screen, which has no scrollback,
   these keys do nothing. While a selection is being dragged they do nothing either.
 - The letters count only without Ctrl or Alt, and `d` / `u` only with Ctrl alone (not AltGr).
-- The status line's COMMAND hints list mode keys, `hjkl` and scrolling first, since a narrow
-  window cuts the end. While the sidebar is focused they give `⏎ show/fold` and `g/G jump`.
+- The status line's COMMAND hints list `q quit`, `N new task`, the mode keys, `hjkl` and
+  scrolling first, since a narrow window cuts the end. While the sidebar is focused they give
+  `⏎ show/fold` and `g/G jump`. In COMMAND the session id is shown only in a window of 104
+  columns or more, so that in a narrower one the hints have the whole line.
 
 **`1`–`9`** show the workspace at that position (§4.2); a number without one does nothing. `wi` stays
 in COMMAND, as with `s` and `f`. Each workspace keeps its scrollback position, subagent focus and
@@ -519,6 +521,55 @@ Key encoding beyond clanker-wrangler §4.4 (settled in milestone 1):
 - **AltGr and double-tap Ctrl:** AltGr reports a Left Ctrl press before the Right Alt press, so
   the double-tap detector must not count a Ctrl press followed by Right Alt (unverified on a real
   AltGr keyboard). It doesn't: the Right Alt press is another key (below).
+
+#### New-task form
+
+Settled when building it (`form`, `form_view`, `app::form`, `repo_scan`, `tracker::save`;
+milestone 2, step 6).
+
+- **Opening:** `N` in COMMAND, from the sidebar or a pane. The form lies over the panes. The
+  project field starts on the project selected in the sidebar, or that of the selected task, and
+  the focus is then on the name.
+- **While open**, every key and paste goes to the form: none reaches a program, and double-tap
+  Ctrl and `Ctrl-a` don't change the mode (`Ctrl-a` is start of line). Mouse events are dropped,
+  so a click outside does nothing. A drag under way when it opens ends, as on a switch of
+  workspace. The sessions keep running.
+- **Fields**, in `Tab` order: project, name, summary, repos, a path (new project only) and
+  `[ Create ]`.
+
+| Key | Action |
+| --- | --- |
+| `Tab` / `Shift+Tab` | Next / previous field, wrapping |
+| `Enter` | A new line in the summary; adds the typed path; creates the task on `[ Create ]`; else the next field |
+| `Ctrl-s` | Create the task, from any field |
+| `Esc` | Close. With anything typed or picked it asks first, and a second `Esc` closes |
+| `↑` / `↓` | Other existing projects (project field); rows (summary, repos); previous / next field (name, path) |
+| `Space` | Pick or drop the highlighted repo |
+| `←` `→` `Home` `End`, `Ctrl-a` / `Ctrl-e` | Move (`Ctrl` or `Alt` with an arrow: by word) |
+| `Backspace`, `Delete`, `Ctrl-w`, `Ctrl-u`, `Ctrl-k` | Delete a character; a word back; to the start or end of the line |
+
+- **Nothing depends on telling a modified `Enter` apart:** Shift+Enter and Alt+Enter act as
+  `Enter`, since the Windows fallback and macOS legacy mode can't always tell them (§2.1).
+  `Ctrl+J` is a new line in the summary too.
+- **Pastes:** CRLF and CR are one line break; in a single-line field line breaks become spaces.
+  Tabs become four spaces and other control characters are dropped.
+- **Project:** the text names an existing project if it is its title (ignoring case and extra
+  spaces) or its folder name; anything else is a new project.
+- **Repos of an existing project:** those in its PROJECT.md, none picked at first.
+- **Repos of a new project:** git repos below `projects_root`, down to `scan_depth` levels, found
+  on a thread while the form is usable. Links and junctions aren't followed; nothing is searched
+  inside a repo, in a folder starting with `.`, or in `target`, `node_modules`, `venv` or
+  `__pycache__`. Only folders with a `.git` folder are listed (a `.git` file is a linked worktree
+  or submodule), and `projects_root` itself isn't. A path can be typed instead: full, `~/…`, or
+  relative to `projects_root`, quotes around it allowed; it must be the top folder of a repo. A
+  repo's name is its folder's, and two of one name can't both be picked. Paths below the home
+  folder are written as `~/…`. The new project's first task gets all the repos picked.
+- **Saving** happens on the tracker's thread, and only then is the tracker folder made. On
+  failure the form stays with everything typed and says why. If the project was made and the
+  task wasn't, the project field is fixed on it, so trying again adds only the task. A project of
+  the new name that appeared meanwhile isn't made a second time.
+- **Afterwards** the new task is selected in the sidebar, which is focused in COMMAND, so it is
+  previewed. It isn't opened.
 
 #### Double-tap Ctrl
 
