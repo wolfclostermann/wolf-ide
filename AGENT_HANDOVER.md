@@ -4,11 +4,11 @@
 
 - **Agent:** Claude Code (Opus 5.6)
 - **Timestamp:** 2026-12-28
-- **Branch:** `m2/sidebar`, off `main`.
+- **Branch:** `main`.
 - **Status:** milestone 1 is merged. Milestone 2 (`docs/plans/milestone-2.md`): steps 0, 1
   (`config`), 2 (`tracker`), 3 (`git`), 4 (several sessions) and 4b (vim keys, numbered
-  subagents, focus colours) are merged; 5 (sidebar) is on this branch awaiting a hand test; 7
-  (brief) is on `m2/brief`, reviewed (https://github.com/wolfclostermann/wolf-ide/pull/12).
+  subagents, focus colours), 5 (sidebar, hand-tested) and 7 (brief) are merged. 6 (new-task form)
+  and 8 (opening a task) are left.
 
 ## Objective
 
@@ -160,11 +160,14 @@ fine, and `cargo run --bin wi` tests a branch without installing it.
    keys) because crossterm 0.29 doesn't parse "associated text", so they are opt-in
    (`WI_KITTY_KEYBOARD=1`, SPEC §2.1). Options: keep opt-in (recommended to the user, no answer yet),
    accept the loss, or read Unix input ourselves.
-4. **Milestone 2:** merge 5 and 7, then step 6 (new-task form), then 8 (`delegate` skill).
+4. **Milestone 2:** step 6 (new-task form), then 8 (`delegate` skill).
    - `config` is loaded at start. Not read by anything yet: `projects_root`, `scan_depth`,
      `restore_panes`, `[keys]` names, the `[layout]` settings other than `sidebar_width`,
      `[worktrees]` and `brief_agents`.
    - Step 8: showing a workspace by id is still missing, and what `wi` shows once the last
-     workspace is closed is an open question for the user.
+     workspace is closed is an open question for the user. For the brief: `Term::spawn` can't set
+     environment variables yet (`brief::ENV`), the pane key has to be shared with
+     `BriefFile::create`, `wi_run` is false until milestone 4, and the brief
+     must name a repo whose worktree failed (SPEC §7.2). Several `git` notices at once need a way to be shown.
 
 Branch new work from `main`.

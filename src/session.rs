@@ -13,8 +13,7 @@ pub const CLAUDE: &str = "claude";
 /// can stand in for `claude` when testing.
 pub const COMMAND_ENV: &str = "WI_COMMAND";
 
-/// How to start one orchestrator (SPEC §7.1). The prompt, `--add-dir` and the brief join this
-/// struct later.
+/// How to start one orchestrator (SPEC §7.1). The prompt joins this struct later.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Launch {
     /// The Claude Code session id, chosen by us so the session's transcripts can be found at
@@ -22,6 +21,10 @@ pub struct Launch {
     pub session_id: Uuid,
     /// Resume that session instead of starting it.
     pub resume: bool,
+    /// Further folders for `--add-dir`, as full paths (`crate::brief`).
+    pub add_dirs: Vec<PathBuf>,
+    /// The file for `--append-system-prompt-file` (`crate::brief`).
+    pub brief_file: Option<PathBuf>,
 }
 
 impl Launch {
@@ -30,6 +33,8 @@ impl Launch {
         Launch {
             session_id: Uuid::new_v4(),
             resume: false,
+            add_dirs: Vec::new(),
+            brief_file: None,
         }
     }
 
@@ -38,6 +43,8 @@ impl Launch {
         Launch {
             session_id,
             resume: true,
+            add_dirs: Vec::new(),
+            brief_file: None,
         }
     }
 }
@@ -51,7 +58,8 @@ pub fn override_command(command_override: Option<&str>) -> Option<Vec<String>> {
     (!argv.is_empty()).then_some(argv)
 }
 
-/// The orchestrator's argv: `<program> (--session-id | --resume) <uuid> [--settings <file>]`.
+/// The orchestrator's argv: `<program> [--add-dir <dir>]... [--append-system-prompt-file <file>]
+/// (--session-id | --resume) <uuid> [--settings <file>]`.
 pub fn orchestrator_command(
     program: &[String],
     launch: &Launch,
@@ -63,7 +71,17 @@ pub fn orchestrator_command(
         "--session-id"
     };
     let mut argv = program.to_vec();
-    argv.extend([id.to_string(), launch.session_id.to_string()]);
+    // `--add-dir` takes every argument up to the next option, so an option must follow it.
+    for dir in &launch.add_dirs {
+        argv.push("--add-dir".to_string());
+        argv.push(dir.to_string_lossy().into_owned());
+    }
+    if let Some(file) = &launch.brief_file {
+        argv.push("--append-system-prompt-file".to_string());
+        argv.push(file.to_string_lossy().into_owned());
+    }
+    argv.push(id.to_string());
+    argv.push(launch.session_id.to_string());
     if let Some(file) = settings {
         argv.push("--settings".to_string());
         argv.push(file.to_string_lossy().into_owned());
@@ -154,6 +172,27 @@ mod tests {
                 &launch.session_id.to_string(),
                 "--settings",
                 "s.json"
+            ]
+        );
+    }
+
+    #[test]
+    fn added_folders_and_the_brief_come_before_the_session() {
+        let mut launch = Launch::resume(Uuid::new_v4());
+        launch.add_dirs = vec!["/a b".into(), "/c".into()];
+        launch.brief_file = Some("/k.brief.md".into());
+        assert_eq!(
+            orchestrator_command(&claude(), &launch, None),
+            [
+                "claude",
+                "--add-dir",
+                "/a b",
+                "--add-dir",
+                "/c",
+                "--append-system-prompt-file",
+                "/k.brief.md",
+                "--resume",
+                &launch.session_id.to_string(),
             ]
         );
     }
