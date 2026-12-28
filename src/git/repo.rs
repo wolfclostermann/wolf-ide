@@ -127,6 +127,18 @@ impl<'a> Repo<'a> {
                 in_use.push((branch, entry.path));
             }
         }
+        // The user is working on the task there: starting it afresh would miss that work.
+        if matches!(place, Place::Free)
+            && let Some((branch, _)) = in_use
+                .iter()
+                .find(|(b, path)| names.is_numbered(b) && same_path(path, self.checkout))
+        {
+            return Err(format!(
+                "the task's branch {branch} is checked out in its main checkout {}. Switch that to \
+                 another branch, then open the task again",
+                self.checkout.display()
+            ));
+        }
         const LOCAL: &str = "refs/heads/";
         const PUSHED: &str = "refs/remotes/origin/";
         let patterns = [LOCAL, PUSHED].map(|space| format!("{space}{}", names.family));

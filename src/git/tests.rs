@@ -267,8 +267,12 @@ fn a_name_taken_in_one_repo_is_used_in_none() {
     for name in ["one", "two", "three"] {
         sandbox.clone(name);
     }
-    // The user has the task's branch in the main checkout, and a branch below the next name.
-    run(&sandbox.repo("two"), &["checkout", "--quiet", "-b", BASE]);
+    // The task's branch is in a worktree elsewhere, and there is a branch below the next name.
+    let elsewhere = text(&sandbox.0.join("elsewhere"));
+    run(
+        &sandbox.repo("two"),
+        &["worktree", "add", "--quiet", "-b", BASE, &elsewhere],
+    );
     run(&sandbox.repo("one"), &["branch", &format!("{BASE}-2/x")]);
     let third = format!("{BASE}-3");
 
@@ -299,6 +303,29 @@ fn a_name_taken_in_one_repo_is_used_in_none() {
             (How::Reused, third)
         ]
     );
+}
+
+#[test]
+fn a_task_open_in_the_main_checkout_is_left_to_the_user() {
+    let sandbox = Sandbox::new();
+    sandbox.clone("one");
+    let two = sandbox.clone("two");
+    run(&two, &["checkout", "--quiet", "-b", BASE]);
+    commit(&two, "work.txt", "work");
+
+    let outcomes = sandbox.ensure(&["one", "two"]);
+    let one = outcomes[0].result.as_ref().unwrap();
+    assert_eq!(one.branch.as_deref(), Some(BASE), "the others go on");
+    let why = outcomes[1].result.as_ref().unwrap_err();
+    assert!(why.contains(BASE) && why.contains("main checkout"), "{why}");
+    assert!(!sandbox.worktree("two").exists());
+
+    // Once the user has switched away, the work is picked up.
+    run(&two, &["checkout", "--quiet", "main"]);
+    let worktree = sandbox.one("two");
+    assert_eq!(worktree.how, How::PickedUp);
+    assert_eq!(worktree.branch.as_deref(), Some(BASE));
+    assert_eq!(subject(&worktree.path), "work");
 }
 
 #[test]

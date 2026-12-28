@@ -279,6 +279,9 @@ with its reason, and the others go on.
 
 - A name is *taken* in a repo if the branch is checked out somewhere other than the task's own path
   (a deleted worktree still on record elsewhere counts), or if another branch's name rules it out.
+- If the task's branch (or a `-2`, `-3` of it) is checked out in the **main checkout**, the repo
+  fails and the reason says to switch that to another branch first. A new branch would start
+  without the user's work.
 - The task's own branch without a worktree is not taken: it is picked up, with a notice. So is one
   that exists only on `origin`, as last fetched; it then tracks that branch. New branches
   have no upstream, so that a plain `git push` can't go to the default branch.
