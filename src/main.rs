@@ -3,7 +3,8 @@
 //! Milestone 2 (docs/SPEC.md §9) is being built. `app` can hold several workspaces, each a `claude`
 //! orchestrator on a PTY with the subagent column replaying its subagents' transcripts live, and a
 //! sidebar listing the tracker's projects and tasks, where `N` creates a task and `Enter` opens one
-//! in worktrees of its own.
+//! in worktrees of its own. Of milestone 3, `v` in the sidebar reads a task's or project's Markdown
+//! files over the main pane (`viewer`, rendered by `markdown`).
 
 mod app;
 mod brief;
@@ -17,6 +18,7 @@ mod form_view;
 mod git;
 mod input;
 mod keys;
+mod markdown;
 mod mouse;
 mod notice;
 mod panics;
@@ -37,6 +39,8 @@ mod tracker;
 mod transcript;
 mod ui;
 mod version;
+mod viewer;
+mod viewer_view;
 
 use std::io::{self, Write};
 use std::sync::atomic::{AtomicBool, Ordering};

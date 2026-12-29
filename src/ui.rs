@@ -19,6 +19,8 @@ use crate::selection::Selection;
 use crate::sidebar_view;
 use crate::subagent_view;
 use crate::term::{Size, Status};
+use crate::viewer::{Page, Viewer};
+use crate::viewer_view;
 
 /// The fewest columns the panes keep beside the sidebar (SPEC §4.3).
 const MIN_PANES_WIDTH: u16 = 80;
@@ -122,11 +124,15 @@ pub fn draw(frame: &mut Frame, app: &App, areas: &Areas, now: SystemTime) {
         };
         sidebar_view::draw_preview(frame, project, task, area);
     }
+    if let Some(viewer) = app.viewer() {
+        viewer_view::draw(frame, viewer, areas.main);
+    }
+    let covered = preview.is_some() || app.viewer().is_some();
     let at = Instant::now();
     if app.form().is_none()
         && let Some((area, selection)) = app.shown().selection()
-        // Not over the preview, which covers the main pane's cells.
-        && !(preview.is_some() && area.intersects(areas.main))
+        // Not over the preview or the viewer, which cover the main pane's cells.
+        && !(covered && area.intersects(areas.main))
     {
         if app.shown().flashing(at) {
             flash(frame.buffer_mut(), area, &selection);
@@ -260,9 +266,16 @@ fn draw_status_line(frame: &mut Frame, app: &App, area: Rect, now: Instant) {
     };
     let keys = match app.mode() {
         Mode::Command if app.sidebar_focused() => {
-            "  q quit · N new task · ⏎ open/fold · i/Esc insert · hjkl move · ^d/^u g/G jump"
+            "  q quit · N new task · ⏎ open/fold · v read · i/Esc insert · hjkl move · ^d/^u g/G jump"
         }
         _ => keys,
+    };
+    let keys = match app.viewer().map(Viewer::page) {
+        Some(Page::File(_)) => {
+            "  v/Esc close · j/k line · ^d/^u half page · g/G top/bottom · q quit"
+        }
+        Some(Page::List { .. }) => "  ⏎ open · j/k move · v/Esc cancel · q quit",
+        None => keys,
     };
     let (mode, keys) = if app.form().is_some() {
         (

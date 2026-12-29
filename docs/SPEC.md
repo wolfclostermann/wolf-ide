@@ -387,7 +387,8 @@ As clanker-wrangler §4.1 (agent, shell, editor, viewer; no settings pane in the
 | **Subagent** | A read-only replay of one subagent's transcript (§5) |
 | **Build** | The task's `wi run` output and run history (§6) |
 
-**Viewer, shell and editor panes** (agreed with the user on 2026-12-28; milestone 3, not built yet):
+**Viewer, shell and editor panes** (agreed with the user on 2026-12-28; milestone 3. Of these, only
+reading a file from the sidebar is built, below):
 
 - **Viewer (`v`):** the selected task's TASK.md or project's PROJECT.md, whether or not the task is
   open. It fills the main pane, renders the Markdown, scrolls with the usual keys and the wheel and
@@ -401,6 +402,43 @@ As clanker-wrangler §4.1 (agent, shell, editor, viewer; no settings pane in the
 - **`x`** closes the focused pane, along with what its program started. On Claude's pane it closes the
   whole session, and asks for a second `x` first.
 - Each task has one orchestrator for now: starting another agent (`n`) is milestone 5.
+
+**Reading from the sidebar** (settled when building it: `markdown`, `viewer`, `viewer_view`,
+`app::viewer`; milestone 3, step 1).
+
+- **Opening:** `v` in COMMAND with the sidebar focused, on a task or a project, open or not. Anywhere
+  else (an ad-hoc agent, or the sidebar not focused) a notice says what to select.
+- **Where:** over the main pane's cells only. No PTY is resized and the orchestrator keeps running; its
+  output doesn't redraw the screen meanwhile. It is the focused pane (yellow border), and in a narrow
+  window the sidebar no longer lies over it. A task whose worktrees are ready while a file is being
+  read starts in the background, with a notice, as in INSERT.
+- **List:** of the `.md` files directly in the folder, `TASK.md` / `PROJECT.md` first, the others by
+  name, only if there are others. `j`/`k` and the arrows move (also `Ctrl-d`/`Ctrl-u`, `g`/`G` and the
+  wheel), `⏎` opens, `v` or `Esc` cancels. It is read when opened, not followed.
+- **Keys** while reading: `j`/`k` and down/up by a line, `Ctrl-d`/`Ctrl-u` by half a page, `g`/`G` to
+  the top and bottom, the wheel over it by 3 lines. `v`, `Esc` or `h` close it, back to the sidebar with
+  the same selection. The title shows the lines above (`↑N`) and below (`↓N`).
+- **Closing by doing something else:** `i`, double-tap Ctrl, `l`, `s`/`S`, `N`, the number of a
+  workspace, and a click on the sidebar or the subagent column close it first and then do what they
+  do. `Ctrl-a` closes it and goes to INSERT, but sends nothing to the program. `q` quits. Other keys
+  do nothing, and a paste is dropped with its notice.
+- **Nothing reaches the covered pane:** no key, paste, click, drag, move or wheel. **Text can't be
+  selected** in the viewer yet.
+- **Rendering:** Markdown with tables, task lists and strikethrough. Headings by style, without their
+  `#` (H1 bold and underlined, H2 bold cyan, deeper bold). Soft line breaks are spaces. Task items show
+  `[ ]` / `[x]`, quotes a bar, links their text with the address after it. Code keeps its spacing; a
+  line that doesn't fit is cut at a space where it can be and goes on behind `↪`. A table is drawn in
+  columns, their cells wrapped down to 8 cells a column; where that doesn't fit, each row is shown as
+  `heading: value` lines. Front matter is shown dimmed, as written. HTML is shown dimmed as text.
+- **Safety:** control characters (so escape sequences) and the marks that reorder text are dropped,
+  also those written as character references. Tabs are four spaces. Bytes that aren't UTF-8 show as
+  `�`.
+- **Following:** every 2 s while open, the file is read again if its mtime or length changed, or it was
+  written in the last 3 s. The view stays at the same line, or the end if the file is now shorter. A
+  file that is gone or can't be read gets a message, and is shown again, where it was, once it is back.
+  If the task's or project's folder is renamed, it is found again by its id.
+- **Size:** only the first 256 KiB are read (whole lines), and a line at the top and bottom says so.
+  Reads happen on the UI thread, which the cap keeps short.
 
 ### 4.2 Task layout
 
@@ -475,9 +513,10 @@ Settled when building it (`sidebar`, `sidebar_view`, `app::sidebar`; milestone 2
 - **`⏎`:** folds or unfolds a project; shows an open agent or task and focuses the main pane;
   opens a task that isn't open, or whose Claude has exited (below).
 - **Preview:** while the sidebar is focused in COMMAND and a task that isn't open is selected, the
-  main pane shows its title, project, priority, repos, progress and the text of TASK.md, cut at
-  the bottom (no scrolling, and no Markdown rendering beyond bold headings). The orchestrator
-  underneath keeps running and keeps its size.
+  main pane shows its title, project, priority, repos, progress and the text of TASK.md, rendered
+  as the viewer does (§4.1) without its front matter and first `# ` heading, and cut at the bottom
+  (no scrolling: `v` reads it). Only its first 32 KiB are rendered. The orchestrator underneath
+  keeps running and keeps its size.
 - **Width:** `layout.sidebar_width` (24). It has its own column while that leaves the panes at
   least 80 columns (a window of 104 with the default). In a narrower one it is hidden, and drawn
   over the left of the panes only while focused in COMMAND, so no PTY is resized by focusing it.
@@ -559,8 +598,10 @@ and in INSERT they are typed as usual):
 - The letters count only without Ctrl or Alt, and `d` / `u` only with Ctrl alone (not AltGr).
 - The status line's COMMAND hints list `q quit`, `N new task`, the mode keys, `hjkl` and
   scrolling first, since a narrow window cuts the end. While the sidebar is focused they give
-  `⏎ open/fold` and `g/G jump`. In COMMAND the session id is shown only in a window of 104
-  columns or more, so that in a narrower one the hints have the whole line.
+  `⏎ open/fold`, `v read` and `g/G jump`; while the viewer or its list is open, its own keys
+  (§4.1). In COMMAND the session id is shown only in a window of 104 columns or more, so that in a
+  narrower one the hints have the whole line.
+- While the viewer is open it is the focused pane (§4.1 "Reading from the sidebar").
 
 **`1`–`9`** show the workspace at that position (§4.2); a number without one does nothing. `wi` stays
 in COMMAND, as with `s` and `f`. Each workspace keeps its scrollback position, subagent focus and
