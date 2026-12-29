@@ -31,7 +31,8 @@ pub struct Slot {
     pub focused_at: u64,
 }
 
-/// The smallest a pane is made to fit others in, border included.
+/// The smallest a pane is made to fit others in, border included. The width counts only for panes
+/// side by side: one above another is as wide as it would be alone.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Min {
     pub width: u16,
@@ -127,7 +128,8 @@ fn columns(panes: usize, area: Rect, min: Min) -> Option<Vec<usize>> {
     let one = vec![panes];
     let two = vec![panes.div_ceil(2), panes / 2];
     let fits = |grid: &Vec<usize>| {
-        let min_width = usize::from(min.width.max(LEAST_HEIGHT));
+        let least = if grid[0] > 1 { min.width } else { 0 };
+        let min_width = usize::from(least.max(LEAST_HEIGHT));
         let min_height = usize::from(min.height.max(LEAST_HEIGHT));
         usize::from(area.width) / grid[0] >= min_width
             && usize::from(area.height) / grid.len() >= min_height
@@ -249,8 +251,13 @@ mod tests {
             layout(159, 25, two),
             [(0, true, [0, 0, 159, 13]), (1, true, [0, 13, 159, 12])]
         );
-        // Too low for two, and too narrow.
-        for (w, h) in [(159, 23), (79, 60)] {
+        // Narrower than the minimum, neither would be wider alone.
+        assert_eq!(
+            layout(50, 24, two),
+            [(0, true, [0, 0, 50, 12]), (1, true, [0, 12, 50, 12])]
+        );
+        // Too low for two.
+        for (w, h) in [(159, 23), (50, 23)] {
             assert_eq!(
                 layout(w, h, two),
                 [(1, true, [0, 0, w, h - 1]), (0, false, [0, h - 1, w, 1])]
@@ -353,8 +360,8 @@ mod tests {
     }
 
     /// Whatever the size and number: every pane is there once, the open ones and the rows cover
-    /// the area without overlapping, no pane is below the minimum unless it is the only one open,
-    /// the focused one is open, and a bigger area never opens fewer.
+    /// the area without overlapping, no pane is below the minimum unless it is the only one open
+    /// or as wide as the area, the focused one is open, and a bigger area never opens fewer.
     #[test]
     fn every_size_and_number_keeps_the_rules() {
         let count = |tiles: &[Tile]| tiles.iter().filter(|t| t.open).count();
@@ -377,7 +384,8 @@ mod tests {
                             assert!(a.area.intersection(b.area).is_empty());
                         }
                         if a.open && count(&tiles) > 1 {
-                            assert!(a.area.width >= MIN.width && a.area.height >= MIN.height);
+                            assert!(a.area.width >= MIN.width || a.area.width == w);
+                            assert!(a.area.height >= MIN.height);
                         }
                     }
                     let taller = tile(Rect::new(24, 0, w, h + 1), &slots, MIN, false);

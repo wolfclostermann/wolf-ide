@@ -475,14 +475,14 @@ pane yet, so for now only tests see more than one.
 
 - **Layout:** two go side by side if both get the minimum width, else one above the other. More go in
   two rows, the upper one with the odd one, or in a single row where the height allows no second.
-  The minimums include the border. As many are open as fit, each collapsed one costing a line. The
+  The minimums include the border, and the width counts only for panes side by side: one above
+  another is as wide as it would be alone. As many are open as fit, each collapsed one costing a line. The
   open ones, then the rows, are each in the order they were opened, Claude's first, whichever is
   focused: moving the focus among the open ones moves none of them.
 - **It is a pure function** (`tiling::tile`) of the area, the panes, when each was last focused, and the
   minimums, so shrinking and growing a window gives the same layout.
-- **Too small:** where not even two fit, one is open and the others are rows. That includes a main area
-  narrower than `min_pane_width`: with the defaults, a window needs 144 columns to show two panes (one
-  above the other) and 264 for side by side. The open pane keeps at least 3 lines; rows without
+- **Too small:** where not even two fit, one is open and the others are rows. With the defaults, a window
+  needs 25 lines to show two panes one above the other, and 264 columns for side by side. The open pane keeps at least 3 lines; rows without
   room aren't drawn, but the keys still reach them.
 - **Collapsed row:** `▸ name · title · status`, dim.
 - **Zoom** gives the focused pane the main area, not the sidebar or the subagent column. The rows are
