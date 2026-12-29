@@ -307,8 +307,9 @@ impl App {
     }
 
     /// Put a task's new workspace in the place of `replaces`, or after the others. It is shown if
-    /// the user is still in COMMAND: in INSERT or the form, what is typed must not end up in
-    /// another program. Returns its number if it isn't shown.
+    /// the user is still in COMMAND and not reading a file: in INSERT or the form, what is typed
+    /// must not end up in another program. Returns its
+    /// number if it isn't shown.
     fn place(&mut self, mut new: Workspace, replaces: Option<WorkspaceId>) -> Option<usize> {
         let old = replaces.and_then(|id| self.workspaces.iter().position(|w| w.id() == id));
         let index = match old {
@@ -333,7 +334,8 @@ impl App {
                 self.workspaces.len() - 1
             }
         };
-        if self.mode == Mode::Command && self.form.is_none() {
+        // Nor is someone reading taken away from the file.
+        if self.mode == Mode::Command && self.form.is_none() && self.viewer.is_none() {
             self.show(index);
             self.sidebar_focused = false;
         }

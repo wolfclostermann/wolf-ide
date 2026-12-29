@@ -7,9 +7,13 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, Paragraph};
 
 use crate::app::WorkspaceId;
+use crate::markdown;
 use crate::sidebar::{Kind, Row, Sidebar};
 use crate::subagent_view::{fit, wrap};
 use crate::tracker::{Project, Task};
+
+/// The most of a task's text that the preview renders.
+const PREVIEW_BYTES: usize = 32 * 1024;
 
 fn dim() -> Style {
     Style::new().fg(Color::DarkGray)
@@ -131,35 +135,20 @@ fn preview_lines(
     );
     lines.push(Line::default());
 
-    let mut title_seen = false;
-    let mut blank = true;
-    for raw in doc.body.lines() {
-        if lines.len() >= height {
-            break;
-        }
-        // The title is at the top already.
-        if !title_seen && raw.starts_with("# ") {
-            title_seen = true;
-            continue;
-        }
-        let was_blank = std::mem::replace(&mut blank, raw.trim().is_empty());
-        if blank {
-            if !was_blank {
-                lines.push(Line::default());
-            }
-            continue;
-        }
-        let heading = raw.starts_with('#');
-        lines.extend(wrap(raw, width).into_iter().map(|l| {
-            if heading {
-                Line::from(l.bold())
-            } else {
-                Line::from(l)
-            }
-        }));
+    if lines.len() < height {
+        lines.extend(markdown::render_body(start_of(&doc.body), width));
     }
     lines.truncate(height);
     lines
+}
+
+/// As much of `body` as a preview could need, so that a long file costs no more to draw.
+fn start_of(body: &str) -> &str {
+    if body.len() <= PREVIEW_BYTES {
+        return body;
+    }
+    let end = body.floor_char_boundary(PREVIEW_BYTES);
+    &body[..body[..end].rfind('\n').map_or(end, |at| at + 1)]
 }
 
 #[cfg(test)]
@@ -256,10 +245,12 @@ mod tests {
                 "Export",
                 "Kroak · priority 2",
                 "",
-                "## Summary",
+                "Summary",
+                "",
                 "Write the reports out.",
                 "",
-                "## Notes",
+                "Notes",
+                "",
                 "x",
             ]
         );

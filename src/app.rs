@@ -6,6 +6,7 @@ mod form;
 mod mouse;
 mod open_task;
 mod sidebar;
+mod viewer;
 mod workspace;
 
 use std::io::Write;
@@ -34,6 +35,7 @@ use crate::subagent::Column;
 use crate::term::Status;
 use crate::tracker::watch::Watch;
 use crate::ui;
+use crate::viewer::Viewer;
 
 use form::FormState;
 use open_task::{Confirm, Opening};
@@ -89,6 +91,8 @@ pub struct FrameKey {
     /// Bumped when the sidebar's rows, selection, scrolling or preview change.
     pub sidebar_seq: u64,
     pub sidebar_focused: bool,
+    /// Which viewer is open, and bumped when what it shows changes.
+    pub viewer: Option<(u64, u64)>,
     /// Which new-task form is open, and bumped when it changes.
     pub form: Option<(u64, u64)>,
 }
@@ -137,6 +141,11 @@ pub struct App {
     form: Option<FormState>,
     /// Forms opened so far.
     form_count: u64,
+    /// The file being read over the main pane. Only ever in COMMAND, with the sidebar not
+    /// focused.
+    viewer: Option<Viewer>,
+    /// Viewers opened so far.
+    viewer_count: u64,
     /// `WI_COMMAND`, which replaces the orchestrator's command.
     command_override: Option<String>,
     /// The data folder, if there is one: session files, briefs and locks.
@@ -181,6 +190,8 @@ impl App {
             tracker: None,
             form: None,
             form_count: 0,
+            viewer: None,
+            viewer_count: 0,
             command_override: command_override.map(str::to_string),
             data: data.map(Path::to_path_buf),
             instance: Uuid::new_v4(),
@@ -227,6 +238,7 @@ impl App {
         if index == self.shown || index >= self.workspaces.len() {
             return;
         }
+        self.close_viewer();
         self.leave_shown();
         self.shown = index;
         self.shown_mut().on_shown();
@@ -252,6 +264,7 @@ impl App {
         }
         let was_shown = index == self.shown;
         if was_shown {
+            self.close_viewer();
             self.leave_shown();
         }
         self.closing.extend(self.workspaces.remove(index).close());
@@ -304,6 +317,7 @@ impl App {
         self.refresh_sidebar();
         self.poll_form(now);
         self.poll_openings(now);
+        self.poll_viewer(now);
         if let Some(thread) = panics::take_new() {
             self.notices.queue(
                 format!("Internal error in {thread}: a pane may be stuck, details on quit"),
@@ -369,6 +383,9 @@ impl App {
             Mode::Insert => Mode::Command,
             Mode::Command => Mode::Insert,
         };
+        if self.mode == Mode::Insert {
+            self.close_viewer();
+        }
     }
 
     pub fn frame_key(&self) -> FrameKey {
@@ -381,7 +398,11 @@ impl App {
         let term = workspace.term();
         FrameKey {
             workspace: workspace.id(),
-            output_seq: term.output_seq(),
+            // Covered by the viewer, the pane doesn't redraw the screen.
+            output_seq: match self.viewer {
+                Some(_) => 0,
+                None => term.output_seq(),
+            },
             status: term.status(),
             exit_code: term.exit_code(),
             column_seq: workspace.column_seq(),
@@ -394,6 +415,7 @@ impl App {
             opening_seq: self.opening_seq,
             sidebar_seq: self.sidebar.seq(),
             sidebar_focused: self.sidebar_focused,
+            viewer: self.viewer().map(|v| (self.viewer_count, v.seq())),
             form: self.form().map(|f| (self.form_count, f.seq())),
         }
     }
@@ -406,6 +428,10 @@ impl App {
         let rows = areas.main.height.saturating_sub(2);
         self.sidebar.set_height(usize::from(rows));
         self.shown_mut().layout_frame(areas, now);
+        if let Some(viewer) = &mut self.viewer {
+            let inner = areas.main_inner();
+            viewer.set_size(usize::from(inner.width), usize::from(inner.height));
+        }
         if let Some(state) = &mut self.form {
             state.form.set_width(form_view::text_width(areas.panes()));
         }
@@ -456,6 +482,9 @@ impl App {
             MouseEventKind::Down(_) | MouseEventKind::Moved => self.ignore_drag = false,
             _ => {}
         }
+        if self.viewer_mouse(&ev, now) {
+            return;
+        }
         if self.mouse_in_sidebar(&ev, now) {
             return;
         }
@@ -501,9 +530,17 @@ impl App {
             }
             Mode::Command => {
                 if keys::is_command_key(&key) {
-                    // Pressed twice: send it through.
-                    self.shown().term().write(vec![0x01]);
+                    // Pressed twice: send it through, but not to a pane that the viewer covered
+                    // when it was typed.
+                    if self.viewer.is_some() {
+                        self.close_viewer();
+                    } else {
+                        self.shown().term().write(vec![0x01]);
+                    }
                     self.mode = Mode::Insert;
+                    return;
+                }
+                if self.viewer_key(key, now) {
                     return;
                 }
                 // The vim keys are exact about modifiers: `d` alone or Ctrl+H does nothing.
@@ -512,6 +549,7 @@ impl App {
                 match key.code {
                     KeyCode::Char('q') => self.quit = true,
                     KeyCode::Char('N') if plain => self.open_form(),
+                    KeyCode::Char('v') if plain => self.open_viewer(now),
                     KeyCode::Char('i') | KeyCode::Esc => self.mode = Mode::Insert,
                     KeyCode::Enter if self.sidebar_focused => self.activate(now),
                     KeyCode::Char('h') if plain && !self.sidebar_focused => {
@@ -693,6 +731,7 @@ mod tests {
             sidebar_seq: 0,
             sidebar_focused: false,
             form: None,
+            viewer: None,
         }
     }
 
