@@ -78,6 +78,8 @@ pub struct State {
     /// The left button is down on a selection.
     selecting: bool,
     forwarding: Option<Forwarding>,
+    /// The pane of the main area that the last button was pressed in, if any.
+    pressed_in: Option<PaneId>,
 }
 
 /// What [`State::interrupt`] cut short.
@@ -113,6 +115,24 @@ impl State {
             .as_ref()
             .filter(|_| self.selecting)
             .map(|d| &d.target)
+    }
+
+    /// The pane of the main area that a drag is in, or that has the finished selection.
+    pub fn pane(&self) -> Option<PaneId> {
+        let selected = self.drag.as_ref().and_then(|d| match d.target {
+            Target::Pane(id) => Some(id),
+            Target::Subagent(_) => None,
+        });
+        self.forwarding.map(|f| f.pane).or(selected)
+    }
+
+    /// The pane that [`State::pane`] gives has its content area at `inner` now.
+    pub fn pane_moved(&mut self, inner: Rect) {
+        if let Some(d) = &mut self.drag
+            && matches!(d.target, Target::Pane(_))
+        {
+            d.area = inner;
+        }
     }
 
     /// Drop a selection in a subagent pane, when the panes themselves go away.
@@ -224,16 +244,27 @@ impl State {
             }
         }
 
-        if matches!(ev.kind, Down(_)) && self.drag.take().is_some() {
-            actions.push(Action::Redraw);
+        let at = Position::new(ev.column, ev.row);
+        let tile = tiles.iter().find(|t| t.area.contains(at));
+        if matches!(ev.kind, Down(_)) {
+            self.pressed_in = tile.map(|t| t.id);
+            if self.drag.take().is_some() {
+                actions.push(Action::Redraw);
+            }
         }
 
-        let at = Position::new(ev.column, ev.row);
-        if let Some(tile) = tiles.iter().find(|t| t.area.contains(at)) {
+        if let Some(tile) = tile {
             let pane = tile.id;
             let cell = mouse::relative(tile.inner(), ev.column, ev.row);
             if matches!(ev.kind, Down(_)) {
                 actions.push(Action::Insert(pane));
+            }
+            if !tile.open {
+                return actions;
+            }
+            // The rest of a drag begun in another pane is not this one's.
+            if matches!(ev.kind, Drag(_) | Up(_)) && self.pressed_in.is_some_and(|p| p != pane) {
+                return actions;
             }
             let program = wants(pane);
             // Shift takes the mouse back from the program, for selecting.
@@ -375,6 +406,7 @@ mod tests {
     fn route(s: &mut State, e: MouseEvent, pane: PaneMouse) -> Vec<Action> {
         let tile = Tile {
             id: main(),
+            open: true,
             area: MAIN,
         };
         assert_eq!(tile.inner(), INNER);
@@ -605,6 +637,71 @@ mod tests {
                 }
             }]
         );
+    }
+
+    /// Two panes one above the other, and a collapsed one.
+    fn tiled() -> [Tile; 3] {
+        let tile = |y, height, open| Tile {
+            id: PaneId::next(),
+            open,
+            area: Rect::new(0, y, 40, height),
+        };
+        [tile(0, 10, true), tile(10, 9, true), tile(19, 1, false)]
+    }
+
+    #[test]
+    fn events_go_to_the_pane_under_the_pointer() {
+        let tiles = tiled();
+        let [top, bottom, row] = tiles.map(|t| t.id);
+        let mut s = State::default();
+        // Only the lower one's program wants the mouse.
+        let wants = |id| Some(if id == bottom { mouse_mode() } else { plain() });
+        let mut route = |kind, y| s.route(&ev(kind, 5, y, NONE), &tiles, &regions(), wants);
+        assert_eq!(route(ScrollUp, 3), [Action::ScrollPane(top, 3)]);
+        assert_eq!(route(ScrollUp, 13), [Action::Forward(bottom, cell(2, 4))]);
+        assert_eq!(route(ScrollUp, 19), [], "a row doesn't scroll");
+        assert_eq!(route(Down(LEFT), 19), [Action::Insert(row)]);
+        assert_eq!(route(Up(LEFT), 19), []);
+        let forwarded = |y| Action::Forward(bottom, cell(y, 4));
+        assert_eq!(
+            route(Down(LEFT), 13),
+            [Action::Insert(bottom), forwarded(2)]
+        );
+        // It stays with that pane, at its edge.
+        assert_eq!(route(Drag(LEFT), 3), [forwarded(0)]);
+        assert_eq!(route(Up(LEFT), 3), [forwarded(0)]);
+    }
+
+    #[test]
+    fn a_drag_begun_in_one_pane_is_none_of_anothers() {
+        let tiles = tiled();
+        let [top, bottom, _] = tiles.map(|t| t.id);
+        let mut s = State::default();
+        let wants = |id| Some(if id == bottom { mouse_mode() } else { plain() });
+        let route =
+            |s: &mut State, kind, y| s.route(&ev(kind, 5, y, NONE), &tiles, &regions(), wants);
+        // Selecting: clamped to the pane it began in.
+        route(&mut s, Down(LEFT), 3);
+        route(&mut s, Drag(LEFT), 15);
+        let Some((area, selection)) = s.selection() else {
+            panic!("no selection");
+        };
+        assert_eq!((area, selection.head), (tiles[0].inner(), cell(7, 4)));
+        assert_eq!(s.pane(), Some(top));
+        let out = route(&mut s, Up(LEFT), 15);
+        assert!(matches!(out[..], [Action::Copy { .. }]), "{out:?}");
+        // A press that selects nothing, on the border or with another button.
+        for (button, y) in [(LEFT, 0), (MouseButton::Right, 3)] {
+            route(&mut s, Down(button), y);
+            assert_eq!(route(&mut s, Drag(button), 13), []);
+            assert_eq!(route(&mut s, Up(button), 13), []);
+        }
+        // Without a program there is nothing to select or to report to.
+        let mut route = |kind| s.route(&ev(kind, 5, 3, NONE), &tiles, &regions(), |_| None);
+        assert_eq!(route(Down(LEFT)), [Action::Insert(top)]);
+        assert_eq!(route(Drag(LEFT)), []);
+        assert_eq!(route(ScrollDown), [Action::ScrollPane(top, -3)]);
+        assert_eq!(s.selection(), None);
     }
 
     #[test]

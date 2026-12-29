@@ -12,7 +12,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, Paragraph};
 use tui_term::widget::{Cursor, PseudoTerminal};
 
-use crate::app::{App, Mode, Pane};
+use crate::app::{App, Content, Mode, Pane};
 use crate::form_view;
 use crate::mouse;
 use crate::selection::Selection;
@@ -112,7 +112,11 @@ fn pane_block() -> Block<'static> {
 pub fn draw(frame: &mut Frame, app: &App, areas: &Areas, now: SystemTime) {
     for tile in app.shown().tiles(areas) {
         if let Some(pane) = app.shown().pane(tile.id) {
-            draw_pane(frame, app, pane, tile.area);
+            if tile.open {
+                draw_pane(frame, app, pane, tile.area);
+            } else {
+                frame.render_widget(Paragraph::new(row_line(pane)), tile.area);
+            }
         }
     }
     let command = app.mode() == Mode::Command;
@@ -206,11 +210,12 @@ fn status_span(term: &Term) -> Span<'static> {
     }
 }
 
-fn draw_pane(frame: &mut Frame, app: &App, pane: &Pane, area: Rect) {
-    let Some(term) = pane.term() else {
-        return;
-    };
+/// What starts a pane's title: its name, and its program's title and status.
+fn title_spans(pane: &Pane) -> Vec<Span<'static>> {
     let mut title = vec![Span::raw(format!(" {} ", pane.name()))];
+    let Some(term) = pane.term() else {
+        return title;
+    };
     if let Some(t) = term.title() {
         title.push(Span::raw("· "));
         title.push(Span::raw(t).italic());
@@ -219,34 +224,61 @@ fn draw_pane(frame: &mut Frame, app: &App, pane: &Pane, area: Rect) {
     title.push(Span::raw("· "));
     title.push(status_span(term));
     title.push(Span::raw(" "));
+    title
+}
 
-    let parser = term.parser();
-    let scrolled = parser.screen().scrollback();
-    if scrolled > 0 {
+/// A collapsed pane.
+fn row_line(pane: &Pane) -> Line<'static> {
+    let mut line = vec![Span::raw("▸")];
+    line.extend(title_spans(pane));
+    Line::from(line).dark_gray()
+}
+
+fn draw_pane(frame: &mut Frame, app: &App, pane: &Pane, area: Rect) {
+    let workspace = app.shown();
+    let focused = workspace.focused_pane().id() == pane.id();
+    let mut title = title_spans(pane);
+    let mut note = |text: String| {
         title.push(Span::raw("· "));
-        title.push(format!("scrolled ↑{scrolled}").yellow());
+        title.push(text.yellow());
         title.push(Span::raw(" "));
+    };
+    let scrolled = pane.term().map_or(0, |t| t.parser().screen().scrollback());
+    if scrolled > 0 {
+        note(format!("scrolled ↑{scrolled}"));
+    }
+    if workspace.zoomed() {
+        note("zoomed".to_string());
     }
 
     // One border is coloured: the pane that gets the keys (SPEC §4.4 "Focus colours").
     let border = match app.mode() {
+        _ if !focused => Style::new().fg(Color::DarkGray),
         Mode::Insert => Style::new().fg(Color::Cyan),
-        Mode::Command if app.sidebar_focused() || app.shown().column().focused().is_some() => {
+        Mode::Command if app.sidebar_focused() || workspace.column().focused().is_some() => {
             Style::new().fg(Color::DarkGray)
         }
         Mode::Command => Style::new().fg(Color::Yellow),
     };
     let block = pane_block().title(Line::from(title)).border_style(border);
-    // While a selection is dragged the pane holds still; only the title stays live.
-    let screen = pane.frozen_screen().unwrap_or(parser.screen());
-    let mut widget = PseudoTerminal::new(screen).block(block);
-    if scrolled > 0 {
-        // The cursor belongs to the live screen, not the scrollback being shown.
-        let mut cursor = Cursor::default();
-        cursor.hide();
-        widget = widget.cursor(cursor);
+    match pane.content() {
+        Content::Term(term) => {
+            let parser = term.parser();
+            // While a selection is dragged the pane holds still; only the title stays live.
+            let screen = pane.frozen_screen().unwrap_or(parser.screen());
+            let mut widget = PseudoTerminal::new(screen).block(block);
+            // The cursor belongs to the live screen, not the scrollback being shown, and says where
+            // typing goes.
+            if scrolled > 0 || !focused {
+                let mut cursor = Cursor::default();
+                cursor.hide();
+                widget = widget.cursor(cursor);
+            }
+            frame.render_widget(widget, area);
+        }
+        #[cfg(test)]
+        Content::Text(text) => frame.render_widget(Paragraph::new(*text).block(block), area),
     }
-    frame.render_widget(widget, area);
 }
 
 fn draw_status_line(frame: &mut Frame, app: &App, area: Rect, now: Instant) {
@@ -270,6 +302,10 @@ fn draw_status_line(frame: &mut Frame, app: &App, area: Rect, now: Instant) {
         ),
     };
     let keys = match app.mode() {
+        // What matters still fits in 80 columns.
+        Mode::Command if app.shown().pane_count() > 1 && !app.sidebar_focused() => &keys
+            .replace("N new task", "N new")
+            .replace("hjkl move", "hjkl move · z zoom"),
         Mode::Command if app.sidebar_focused() => {
             "  q quit · N new task · ⏎ open/fold · v read · i/Esc insert · hjkl move · ^d/^u g/G jump"
         }

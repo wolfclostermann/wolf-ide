@@ -253,12 +253,20 @@ impl App {
             wi_run: false,
         });
         let session = opening.replaces.and_then(|id| self.session_to_resume(id));
+        // Beside the panes that stay, if there are any.
+        let replaced = self
+            .workspaces
+            .iter()
+            .find(|w| Some(w.id()) == opening.replaces);
+        let size = replaced.map_or(self.areas.main_term_size(), |w| {
+            w.next_orchestrator_size(&self.areas, self.may_show())
+        });
         let opened = start.and_then(|start| {
             let mut launch = session.map_or_else(Launch::new_session, Launch::resume);
             launch.add_dirs = start.add_dirs;
             let start = Start {
                 cwd: &start.cwd,
-                size: self.areas.main_term_size(),
+                size,
                 launch,
                 command_override: self.command_override.as_deref(),
                 config: &self.config,
@@ -306,11 +314,17 @@ impl App {
         (!in_use).then_some(session)
     }
 
+    /// Whether a task that is ready may be shown and focused: not while the user types or reads.
+    fn may_show(&self) -> bool {
+        self.mode == Mode::Command && self.form.is_none() && self.viewer.is_none()
+    }
+
     /// Put a task's new workspace in the place of `replaces`, or after the others. It is shown if
     /// the user is still in COMMAND and not reading a file: in INSERT or the form, what is typed
     /// must not end up in another program. Returns its
     /// number if it isn't shown.
     fn place(&mut self, mut new: Workspace, replaces: Option<WorkspaceId>) -> Option<usize> {
+        let may_show = self.may_show();
         let old = replaces.and_then(|id| self.workspaces.iter().position(|w| w.id() == id));
         let index = match old {
             Some(index) => {
@@ -322,6 +336,8 @@ impl App {
                 if new.lock_mut().is_none() {
                     *new.lock_mut() = old.lock_mut().take();
                 }
+                // Only its orchestrator had exited. Someone typing in a pane beside it goes on there.
+                new.adopt_panes(old, may_show);
                 let old = std::mem::replace(old, new);
                 self.closing.extend(old.close());
                 if was_shown {
@@ -335,7 +351,7 @@ impl App {
             }
         };
         // Nor is someone reading taken away from the file.
-        if self.mode == Mode::Command && self.form.is_none() && self.viewer.is_none() {
+        if may_show {
             self.show(index);
             self.sidebar_focused = false;
         }

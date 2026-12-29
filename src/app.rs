@@ -33,17 +33,20 @@ use crate::panics;
 use crate::session::Launch;
 use crate::sidebar::Sidebar;
 use crate::subagent::Column;
+use crate::tiling::Direction;
 use crate::tracker::watch::Watch;
 use crate::ui;
 use crate::viewer::Viewer;
 
 use form::FormState;
 use open_task::{Confirm, Opening};
-pub use pane::Pane;
 use pane::PaneKey;
+pub use pane::{Content, Pane};
 use uuid::Uuid;
 use workspace::{Effect, Scroll, Start};
 pub use workspace::{Workspace, WorkspaceId};
+
+const NOTHING_TO_ZOOM: &str = "z zooms one of several panes: this one has the main area to itself";
 
 /// How long to wait for input before the next tick.
 const EVENT_POLL: Duration = Duration::from_millis(50);
@@ -71,13 +74,13 @@ pub struct FrameKey {
     /// The workspace shown. The fields up to `flash` are its own: one in the background must not
     /// cause redraws.
     pub workspace: WorkspaceId,
-    /// The panes drawn in its main area.
+    /// The panes drawn in its main area, collapsed ones included.
     pub panes: Vec<PaneKey>,
     /// Bumped when the subagent column changes (new transcript lines, focus, mode).
     pub column_seq: u64,
     /// Whole seconds the running subagents have run, so their clocks tick once a second.
     pub clocks: u64,
-    /// Bumped when the mouse changes what is shown (scrolling, selection).
+    /// Bumped when it is scrolled or selected in, and when its panes, their focus or zoom change.
     pub view_seq: u64,
     /// The copied selection is flashing.
     pub flash: bool,
@@ -310,7 +313,7 @@ impl App {
             if !shown {
                 // Dropped: the user would find their clipboard replaced by something they can't
                 // see (SPEC §4.4).
-                workspace.take_clipboard();
+                workspace.take_clipboard(&self.areas);
             }
         }
         self.forward_clipboard();
@@ -327,9 +330,10 @@ impl App {
         }
     }
 
-    /// Forward the shown pane's clipboard writes to the real terminal (clanker-wrangler §3.3).
+    /// Forward the clipboard writes of the panes on the screen to the real terminal
+    /// (clanker-wrangler §3.3).
     fn forward_clipboard(&mut self) {
-        for (selector, data) in self.shown().take_clipboard() {
+        for (selector, data) in self.shown().take_clipboard(&self.areas) {
             if let Some(seq) = clipboard::forward(&selector, &data) {
                 self.to_terminal.extend(seq);
             }
@@ -422,7 +426,8 @@ impl App {
         // Its rows are inside a border, and as high as the panes, also while it isn't shown.
         let rows = areas.main.height.saturating_sub(2);
         self.sidebar.set_height(usize::from(rows));
-        self.shown_mut().layout_frame(areas, now);
+        // The rest of a drag whose pane is gone from the screen is nobody's.
+        self.ignore_drag |= self.shown_mut().layout_frame(areas, now);
         if let Some(viewer) = &mut self.viewer {
             let inner = areas.main_inner();
             viewer.set_size(usize::from(inner.width), usize::from(inner.height));
@@ -543,22 +548,28 @@ impl App {
                     KeyCode::Char('h') if plain && !self.sidebar_focused => {
                         if self.shown().column().focused().is_some() {
                             self.shown_mut().focus_main();
-                        } else {
+                        } else if !self.move_focus(Direction::Left) {
                             self.focus_sidebar();
                         }
                     }
                     KeyCode::Char('l') if plain => {
                         if self.sidebar_focused {
                             self.sidebar_focused = false;
-                        } else {
+                        } else if self.shown().column().focused().is_none()
+                            && !self.move_focus(Direction::Right)
+                        {
                             self.shown_mut().focus_column();
                         }
                     }
                     KeyCode::Char(c @ ('j' | 'k')) if plain => {
                         if self.sidebar_focused {
                             self.sidebar.step(c == 'j');
-                        } else {
+                        } else if self.shown().column().focused().is_some() {
                             self.shown_mut().step_in_column(c == 'j');
+                        } else if c == 'j' {
+                            self.move_focus(Direction::Down);
+                        } else {
+                            self.move_focus(Direction::Up);
                         }
                     }
                     KeyCode::Char('d' | 'D') if ctrl && self.sidebar_focused => {
@@ -573,6 +584,7 @@ impl App {
                     KeyCode::Char('u' | 'U') if ctrl => self.scroll_focused(Scroll::HalfUp),
                     KeyCode::Char('g') if plain => self.scroll_focused(Scroll::Top),
                     KeyCode::Char('G') if plain => self.scroll_focused(Scroll::Follow),
+                    KeyCode::Char('z') if plain => self.toggle_zoom(now),
                     KeyCode::Char('s') => self.step_subagent(Column::focus_next),
                     KeyCode::Char('S') => self.step_subagent(Column::focus_prev),
                     KeyCode::Char('f') => {
@@ -588,6 +600,22 @@ impl App {
                     _ => {}
                 }
             }
+        }
+    }
+
+    /// Focus the pane that way in the main area; whether there is one.
+    fn move_focus(&mut self, direction: Direction) -> bool {
+        let areas = self.areas;
+        self.shown_mut().move_focus(direction, &areas)
+    }
+
+    /// `z`: zoom the focused pane of the main area, or back.
+    fn toggle_zoom(&mut self, now: Instant) {
+        let elsewhere = self.sidebar_focused || self.shown().column().focused().is_some();
+        if elsewhere {
+            self.notices.show("z zooms a pane of the main area", now);
+        } else if !self.shown_mut().toggle_zoom() {
+            self.notices.show(NOTHING_TO_ZOOM, now);
         }
     }
 

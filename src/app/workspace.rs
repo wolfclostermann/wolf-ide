@@ -17,7 +17,7 @@ use ratatui::layout::Rect;
 use uuid::Uuid;
 
 use super::mouse::{self as routing, Action, Target};
-use super::pane::{Content, Pane, PaneKey};
+use super::pane::{Content, Pane, PaneKey, size_of};
 use super::{FLASH, poll_due};
 use crate::brief::{self, BriefFile};
 use crate::config::Config;
@@ -29,7 +29,7 @@ use crate::subagent::{Column, Status as AgentStatus};
 use crate::subagent_view::{self, Region};
 use crate::task_lock::TaskLock;
 use crate::term::{Size, Status, Term};
-use crate::tiling::{PaneId, Tile};
+use crate::tiling::{self, Direction, PaneId, Slot, Tile};
 use crate::transcript::SessionWatcher;
 use crate::ui;
 
@@ -100,6 +100,12 @@ pub struct Workspace {
     /// The panes of the main area, in the order they are laid out. The first is always the
     /// orchestrator's, a [`Term`].
     panes: Vec<Pane>,
+    /// The smallest a pane is made to fit others in.
+    min: tiling::Min,
+    /// The focused pane has the main area to itself.
+    zoomed: bool,
+    /// Where the panes were drawn last, for the mouse. Empty until drawn after being shown.
+    drawn: Vec<Tile>,
     /// Watches the session's `subagents/` folder; `None` if the projects root is unknown.
     watcher: Option<SessionWatcher>,
     /// The watched folder is the right one (it exists, or a scan found the session).
@@ -110,7 +116,8 @@ pub struct Workspace {
     /// Where the subagents were drawn last, for the mouse. Empty until drawn after being shown.
     regions: Vec<Region>,
     mouse: routing::State,
-    /// Bumped when the mouse changes what is shown (scrolling, selection).
+    /// Bumped when what is shown changes by itself: scrolling, the selection, the panes and which
+    /// of them is focused or zoomed.
     view_seq: u64,
     /// The selection flashes until then (set when it is copied).
     flash_until: Option<Instant>,
@@ -176,7 +183,18 @@ impl Workspace {
             launch,
             session_file,
             reported: false,
-            panes: vec![Pane::new("orchestrator", Content::Term(term))],
+            panes: vec![Pane::new(
+                PaneId::next(),
+                "orchestrator",
+                Content::Term(term),
+                0,
+            )],
+            min: tiling::Min {
+                width: config.layout.min_pane_width,
+                height: config.layout.min_pane_height,
+            },
+            zoomed: false,
+            drawn: Vec::new(),
             watcher,
             located: false,
             column: Column::new(config.subagents.clone()),
@@ -233,28 +251,152 @@ impl Workspace {
     }
 
     /// The pane that keys go to in INSERT, and that is focused when neither the sidebar nor a
-    /// subagent is.
+    /// subagent is: the one of the main area that was focused last.
     pub fn focused_pane(&self) -> &Pane {
-        &self.panes[0]
+        let latest = self.panes.iter().max_by_key(|p| p.focused_at);
+        latest.unwrap_or(&self.panes[0])
+    }
+
+    #[cfg(test)]
+    pub fn panes(&self) -> &[Pane] {
+        &self.panes
+    }
+
+    /// How many panes the main area has, collapsed ones included.
+    pub fn pane_count(&self) -> usize {
+        self.panes.len()
+    }
+
+    /// Whether the focused pane is zoomed.
+    pub fn zoomed(&self) -> bool {
+        self.zoomed
+    }
+
+    /// `z`: give the focused pane the whole main area, or let the others back in. Whether there
+    /// are any.
+    pub fn toggle_zoom(&mut self) -> bool {
+        if self.panes.len() < 2 {
+            return false;
+        }
+        self.zoomed = !self.zoomed;
+        self.view_seq += 1;
+        true
+    }
+
+    /// Focus pane `id` among those of the main area, which opens it if it is collapsed.
+    pub(super) fn focus_pane(&mut self, id: PaneId) {
+        if self.focused_pane().id() == id {
+            return;
+        }
+        let latest = self.focused_pane().focused_at;
+        if let Some(pane) = self.panes.iter_mut().find(|p| p.id() == id) {
+            pane.focused_at = latest + 1;
+            self.zoomed = false;
+            self.view_seq += 1;
+        }
+    }
+
+    /// `h` `j` `k` `l` in the main area of `areas`: focus the pane that way. Whether there is one.
+    pub fn move_focus(&mut self, direction: Direction, areas: &ui::Areas) -> bool {
+        let to = tiling::towards(&self.tiles(areas), &self.slots(), direction);
+        if let Some(id) = to {
+            self.focus_pane(id);
+        }
+        to.is_some()
+    }
+
+    /// Open a pane named `name` after the others, focused and not zoomed. `content` makes what is
+    /// in it, at the size it will be drawn at in `areas`; if that fails nothing changes.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "used from milestone 3, step 4 on; only tests do before"
+        )
+    )]
+    pub fn open_pane(
+        &mut self,
+        name: &str,
+        areas: &ui::Areas,
+        content: impl FnOnce(Size) -> Result<Content>,
+    ) -> Result<PaneId> {
+        let slot = Slot {
+            id: PaneId::next(),
+            focused_at: self.focused_pane().focused_at + 1,
+        };
+        let mut slots = self.slots();
+        slots.push(slot);
+        let size = self.size_in(&slots, slot.id, areas);
+        self.panes
+            .push(Pane::new(slot.id, name, content(size)?, slot.focused_at));
+        self.focus_main();
+        self.zoomed = false;
+        self.view_seq += 1;
+        Ok(slot.id)
+    }
+
+    /// The size that the orchestrator taking the place of this one's gets in `areas`, `focused` or
+    /// with the focus staying where it is.
+    pub fn next_orchestrator_size(&self, areas: &ui::Areas, focused: bool) -> Size {
+        let mut slots = self.slots();
+        if focused {
+            slots[0].focused_at = self.focused_pane().focused_at + 1;
+        }
+        self.size_in(&slots, slots[0].id, areas)
+    }
+
+    /// Take over the panes beside the orchestrator from `old`, whose place this workspace takes,
+    /// with this one's orchestrator `focused` or the focus staying where it is.
+    pub fn adopt_panes(&mut self, old: &mut Workspace, focused: bool) {
+        if focused {
+            self.panes[0].focused_at = old.focused_pane().focused_at + 1;
+        } else {
+            self.panes[0].focused_at = old.panes[0].focused_at;
+            self.zoomed = old.zoomed;
+        }
+        self.panes.extend(old.panes.drain(1..));
+        self.view_seq += 1;
+    }
+
+    /// The size of the content area of pane `id`, with the panes `slots` in `areas`; the whole of it
+    /// for one that isn't open.
+    fn size_in(&self, slots: &[Slot], id: PaneId, areas: &ui::Areas) -> Size {
+        let tiles = tiling::tile(areas.main, slots, self.min, false);
+        let tile = tiles.iter().find(|t| t.id == id && t.open);
+        tile.map_or(areas.main_term_size(), |t| size_of(t.inner()))
+    }
+
+    fn slots(&self) -> Vec<Slot> {
+        let slot = |p: &Pane| Slot {
+            id: p.id(),
+            focused_at: p.focused_at,
+        };
+        self.panes.iter().map(slot).collect()
     }
 
     pub fn pane(&self, id: PaneId) -> Option<&Pane> {
         self.panes.iter().find(|p| p.id() == id)
     }
 
-    /// Where the panes go in the main area of `areas`.
+    /// Where the panes go in the main area of `areas`: the open ones, then the collapsed.
     pub fn tiles(&self, areas: &ui::Areas) -> Vec<Tile> {
-        vec![Tile {
-            id: self.panes[0].id(),
-            area: areas.main,
-        }]
+        tiling::tile(areas.main, &self.slots(), self.min, self.zoomed)
     }
 
-    /// What a frame shows of each pane in the main area of `areas`, with that `covered` or not.
+    /// Where the panes were drawn last, or will be if they weren't since the workspace was shown.
+    fn drawn(&self, areas: &ui::Areas) -> Vec<Tile> {
+        if self.drawn.is_empty() {
+            self.tiles(areas)
+        } else {
+            self.drawn.clone()
+        }
+    }
+
+    /// What a frame shows of the panes in the main area of `areas`, with that `covered` or not. The
+    /// output of a collapsed pane isn't drawn, and nothing of one zoomed away.
     pub fn pane_keys(&self, areas: &ui::Areas, covered: bool) -> Vec<PaneKey> {
-        let tiles = self.tiles(areas);
-        let panes = tiles.iter().filter_map(|t| self.pane(t.id));
-        panes.map(|p| p.key(!covered)).collect()
+        let key = |t: &Tile| Some(self.pane(t.id)?.key(t.open && !covered));
+        self.drawn(areas).iter().filter_map(key).collect()
     }
 
     pub fn column(&self) -> &Column {
@@ -452,15 +594,27 @@ impl Workspace {
     }
 
     /// Fit the panes to where they are drawn, and remember where the frame drawn at `now` puts
-    /// the subagents, for the mouse. Only the shown workspace is laid out, so one in the
-    /// background is resized when it is next shown (SPEC §4.2).
-    pub fn layout_frame(&mut self, areas: &ui::Areas, now: SystemTime) {
-        for tile in self.tiles(areas) {
+    /// everything, for the mouse. Only the open panes of the shown workspace are fitted: one that is
+    /// collapsed, zoomed away or in the background is when it is next drawn (SPEC §4.2). Returns
+    /// whether a drag ended because its pane isn't drawn any more, as [`Workspace::on_hidden`] does.
+    pub fn layout_frame(&mut self, areas: &ui::Areas, now: SystemTime) -> bool {
+        self.regions = subagent_view::regions(&self.column, areas.subagents, now);
+        self.drawn = self.tiles(areas);
+        for tile in self.drawn.iter().filter(|t| t.open) {
             if let Some(pane) = self.panes.iter_mut().find(|p| p.id() == tile.id) {
                 pane.fit(tile.inner());
             }
         }
-        self.regions = subagent_view::regions(&self.column, areas.subagents, now);
+        let Some(id) = self.mouse.pane() else {
+            return false;
+        };
+        if let Some(tile) = self.drawn.iter().find(|t| t.id == id && t.open) {
+            self.mouse.pane_moved(tile.inner());
+            return false;
+        }
+        let held = self.on_hidden();
+        self.mouse.clear_selection();
+        held
     }
 
     /// This workspace is now the shown one: its transcripts are polled on the next tick, so the
@@ -468,15 +622,26 @@ impl Workspace {
     pub fn on_shown(&mut self) {
         self.last_poll = None;
         // Clipboard writes since the last tick came from the background: dropped.
-        self.take_clipboard();
+        for pane in &self.panes {
+            pane.take_clipboard();
+        }
         // What was drawn last time may not be where it will be drawn now.
         self.regions.clear();
+        self.drawn.clear();
     }
 
-    /// The programs' clipboard writes since the last call.
-    pub fn take_clipboard(&self) -> Vec<(Vec<u8>, Vec<u8>)> {
-        let terms = self.panes.iter().filter_map(Pane::term);
-        terms.flat_map(Term::take_clipboard).collect()
+    /// The clipboard writes since the last call of the programs in open panes. Those of the others
+    /// are dropped: the user can't see them (SPEC §4.4).
+    pub fn take_clipboard(&self, areas: &ui::Areas) -> Vec<(Vec<u8>, Vec<u8>)> {
+        let drawn = self.drawn(areas);
+        let mut writes = Vec::new();
+        for pane in &self.panes {
+            let taken = pane.take_clipboard();
+            if drawn.iter().any(|t| t.id == pane.id() && t.open) {
+                writes.extend(taken);
+            }
+        }
+        writes
     }
 
     /// Another workspace is shown from now on. A drag in progress ends: a selection is dropped
@@ -512,10 +677,14 @@ impl Workspace {
     }
 
     /// Send typed or pasted input to the focused pane: back to the live screen, and the selection
-    /// goes.
+    /// goes, unless it is in another pane of the main area.
     fn type_in(&mut self, bytes: Vec<u8>) {
         let scrolled = self.focused_pane().scroll_to_live();
-        let selected = self.mouse.clear_selection();
+        let elsewhere = self
+            .mouse
+            .pane()
+            .is_some_and(|p| p != self.focused_pane().id());
+        let selected = !elsewhere && self.mouse.clear_selection();
         self.hold_still(false);
         if scrolled || selected {
             self.view_seq += 1;
@@ -544,7 +713,7 @@ impl Workspace {
         let tiles = if covered {
             Vec::new()
         } else {
-            self.tiles(areas)
+            self.drawn(areas)
         };
         let panes = &self.panes;
         let wants = |id| panes.iter().find(|p| p.id() == id).and_then(Pane::mouse);
@@ -575,7 +744,10 @@ impl Workspace {
                 let inner = self.regions.iter().find(|r| r.id == id)?.inner();
                 self.scroll_subagent(&id, delta, inner);
             }
-            Action::Insert(_) => return Some(Effect::Insert),
+            Action::Insert(pane) => {
+                self.focus_pane(pane);
+                return Some(Effect::Insert);
+            }
             Action::Focus(id) => self.change_column(|c| c.set_focus(Some(&id))),
             Action::Redraw => self.view_seq += 1,
             Action::Copy {

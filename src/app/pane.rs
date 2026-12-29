@@ -18,6 +18,9 @@ use crate::tiling::PaneId;
 /// What a pane shows. Not everything has a program on a PTY, so ask for [`Pane::term`].
 pub enum Content {
     Term(Term),
+    /// A pane without a program.
+    #[cfg(test)]
+    Text(&'static str),
 }
 
 /// What a frame shows of one pane that can change without user input.
@@ -36,6 +39,8 @@ pub struct Pane {
     /// The start of its title.
     name: String,
     content: Content,
+    /// When it was last focused among the panes of its workspace: higher is later.
+    pub(super) focused_at: u64,
     /// The screen as it was when the drag selecting in it began.
     frozen: Option<vt100::Parser>,
 }
@@ -49,11 +54,12 @@ pub fn size_of(inner: Rect) -> Size {
 }
 
 impl Pane {
-    pub fn new(name: &str, content: Content) -> Pane {
+    pub(super) fn new(id: PaneId, name: &str, content: Content, focused_at: u64) -> Pane {
         Pane {
-            id: PaneId::next(),
+            id,
             name: name.to_string(),
             content,
+            focused_at,
             frozen: None,
         }
     }
@@ -70,19 +76,32 @@ impl Pane {
     pub fn term(&self) -> Option<&Term> {
         match &self.content {
             Content::Term(term) => Some(term),
+            #[cfg(test)]
+            Content::Text(_) => None,
         }
     }
 
     fn term_mut(&mut self) -> Option<&mut Term> {
         match &mut self.content {
             Content::Term(term) => Some(term),
+            #[cfg(test)]
+            Content::Text(_) => None,
         }
+    }
+
+    pub fn content(&self) -> &Content {
+        &self.content
     }
 
     /// The screen to show instead of the live one, while a selection is dragged in it (SPEC §4.4
     /// "Selection").
     pub fn frozen_screen(&self) -> Option<&vt100::Screen> {
         self.frozen.as_ref().map(vt100::Parser::screen)
+    }
+
+    /// Its program's clipboard writes since the last call.
+    pub fn take_clipboard(&self) -> Vec<(Vec<u8>, Vec<u8>)> {
+        self.term().map_or_else(Vec::new, Term::take_clipboard)
     }
 
     /// Its part of the frame key, with its content `drawn` or not.
@@ -251,6 +270,11 @@ impl Pane {
     pub fn close(self, until_gone: impl Send + 'static) -> Option<JoinHandle<()>> {
         match self.content {
             Content::Term(term) => term.close(until_gone),
+            #[cfg(test)]
+            Content::Text(_) => None,
         }
     }
 }
+
+#[cfg(test)]
+mod tests;
