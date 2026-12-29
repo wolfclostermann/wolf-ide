@@ -149,7 +149,8 @@ fn picks_belong_to_their_project() {
     assert_eq!(f.project.text(), "Marsh");
     go(&mut f, Field::Name);
     typed(&mut f, "x");
-    assert!(save(&mut f).repos.is_empty());
+    // Marsh's only repo, and nothing from Pond.
+    assert_eq!(save(&mut f).repos, ["tool"]);
 }
 
 #[test]
@@ -319,4 +320,124 @@ fn typed_paths_resolve_and_are_written_below_home_with_a_tilde() {
     assert_eq!(written(&home), home.to_string_lossy());
     let outside = Path::new("elsewhere").join("z");
     assert_eq!(written(&outside), outside.to_string_lossy());
+}
+
+fn picks(form: &Form) -> Vec<bool> {
+    form.items().into_iter().map(|i| i.picked).collect()
+}
+
+/// Cycle the project field to `title`, and go on to the name.
+fn switch_to(form: &mut Form, title: &str) {
+    go(form, Field::Project);
+    for _ in 0..3 {
+        if form.project.text() == title {
+            break;
+        }
+        key(form, KeyCode::Down);
+    }
+    assert_eq!(form.project.text(), title);
+    go(form, Field::Name);
+}
+
+/// The projects of [`form`], with Marsh's repos as given.
+fn marsh_with(repos: &[&str]) -> Vec<Choice> {
+    vec![
+        choice("Pond", &["api", "web"]),
+        choice("Bare Hill", &[]),
+        choice("Marsh", repos),
+    ]
+}
+
+/// Press Space on the repo in `row`.
+fn space_on(form: &mut Form, row: usize) {
+    go(form, Field::Repos);
+    key(form, KeyCode::Home);
+    for _ in 0..row {
+        key(form, KeyCode::Down);
+    }
+    key(form, KeyCode::Char(' '));
+}
+
+#[test]
+fn an_only_repo_is_picked_already_and_saved() {
+    let mut f = form(Some("marsh"));
+    assert_eq!(picks(&f), [true]);
+    typed(&mut f, "Dig");
+    assert_eq!(save(&mut f).repos, ["tool"]);
+    // Also when the project is named in the field, not by the sidebar.
+    let mut f = form(None);
+    typed(&mut f, "marsh");
+    assert_eq!(picks(&f), [true]);
+    // Of several, none is.
+    assert_eq!(picks(&form(Some("pond"))), [false, false]);
+}
+
+#[test]
+fn a_repo_that_picked_itself_is_nothing_to_discard_but_dropping_it_is() {
+    assert_eq!(key(&mut form(Some("marsh")), KeyCode::Esc), Action::Close);
+    let mut f = form(Some("marsh"));
+    space_on(&mut f, 0);
+    assert_eq!(picks(&f), [false]);
+    assert_eq!(key(&mut f, KeyCode::Esc), Action::None);
+    assert!(f.confirming_close());
+    // Picked again, the form is as it opened.
+    space_on(&mut f, 0);
+    assert_eq!(key(&mut f, KeyCode::Esc), Action::Close);
+}
+
+#[test]
+fn a_dropped_only_repo_stays_dropped() {
+    let mut f = form(Some("marsh"));
+    space_on(&mut f, 0);
+    switch_to(&mut f, "Pond");
+    switch_to(&mut f, "Marsh");
+    assert_eq!(picks(&f), [false]);
+
+    let mut projects = marsh_with(&["tool"]);
+    projects[2].tasks.clear();
+    f.set_projects(projects);
+    assert_eq!(picks(&f), [false]);
+
+    typed(&mut f, "Dig");
+    let new = save(&mut f);
+    assert!(new.repos.is_empty());
+    let why = "disk full".to_string();
+    f.failed(&new, Failed { project: None, why });
+    assert_eq!(picks(&f), [false]);
+    assert!(save(&mut f).repos.is_empty());
+}
+
+#[test]
+fn an_untouched_repo_is_picked_only_while_it_is_the_only_one() {
+    let mut f = form(Some("marsh"));
+    f.set_projects(marsh_with(&["tool", "lib"]));
+    assert_eq!(picks(&f), [false, false]);
+    f.set_projects(marsh_with(&["lib"]));
+    assert_eq!(picks(&f), [true]);
+    assert_eq!(key(&mut f, KeyCode::Esc), Action::Close);
+}
+
+#[test]
+fn what_was_picked_or_dropped_by_hand_is_kept_as_repos_come_and_go() {
+    // Picked of two, then the only one.
+    let mut f = form(Some("marsh"));
+    f.set_projects(marsh_with(&["tool", "lib"]));
+    space_on(&mut f, 1);
+    f.set_projects(marsh_with(&["lib"]));
+    assert_eq!(picks(&f), [true]);
+    f.set_projects(marsh_with(&["tool", "lib"]));
+    assert_eq!(picks(&f), [false, true]);
+
+    // Dropped, then one of two, then the only one again.
+    let mut f = form(Some("marsh"));
+    space_on(&mut f, 0);
+    f.set_projects(marsh_with(&["tool", "lib"]));
+    assert_eq!(picks(&f), [false, false]);
+    f.set_projects(marsh_with(&["tool"]));
+    assert_eq!(picks(&f), [false]);
+
+    // Dropped and picked again is a pick by hand: it outlasts a second repo.
+    space_on(&mut f, 0);
+    f.set_projects(marsh_with(&["tool", "lib"]));
+    assert_eq!(picks(&f), [true, false]);
 }

@@ -5,6 +5,7 @@
 
 pub mod text;
 
+use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
 
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -103,8 +104,9 @@ pub struct Form {
     prefill: String,
     /// The project this form created before its task failed. The project field stays on it.
     created: Option<Choice>,
-    /// Existing projects' picked repos, as (slug, name).
-    picked: Vec<(String, String)>,
+    /// The repos of existing projects picked or dropped by hand, by (slug, name). The others
+    /// follow [`picks_itself`].
+    picked: HashMap<(String, String), bool>,
     /// A new project's candidates, and those picked.
     found: Vec<PathBuf>,
     picked_new: Vec<PathBuf>,
@@ -135,7 +137,7 @@ impl Form {
             chosen: None,
             prefill: String::new(),
             created: None,
-            picked: Vec::new(),
+            picked: HashMap::new(),
             found: Vec::new(),
             picked_new: Vec::new(),
             scanning: Scanning::NotStarted,
@@ -249,7 +251,7 @@ impl Form {
                 .map(|name| Item {
                     name: name.clone(),
                     path: None,
-                    picked: self.picked.contains(&(p.slug.clone(), name.clone())),
+                    picked: self.is_picked(p, name),
                 })
                 .collect(),
             Named::New => self
@@ -262,6 +264,11 @@ impl Form {
                 })
                 .collect(),
         }
+    }
+
+    fn is_picked(&self, project: &Choice, repo: &str) -> bool {
+        let by_hand = self.picked.get(&(project.slug.clone(), repo.to_string()));
+        by_hand.copied().unwrap_or_else(|| picks_itself(project))
     }
 
     /// The fields there are, in Tab order.
@@ -382,8 +389,11 @@ impl Form {
     }
 
     fn toggle(&mut self) {
-        let picked = match self.named() {
-            Named::Existing(p) => p.repos.get(self.row).map(|r| (p.slug.clone(), r.clone())),
+        let toggled = match self.named() {
+            Named::Existing(p) => p
+                .repos
+                .get(self.row)
+                .map(|r| ((p.slug.clone(), r.clone()), !self.is_picked(p, r))),
             Named::New => {
                 if let Some(path) = self.found.get(self.row).cloned() {
                     self.row_moved = true;
@@ -393,13 +403,8 @@ impl Form {
             }
             Named::Nothing => None,
         };
-        if let Some(picked) = picked {
-            match self.picked.iter().position(|p| *p == picked) {
-                Some(at) => {
-                    self.picked.remove(at);
-                }
-                None => self.picked.push(picked),
-            }
+        if let Some((repo, picked)) = toggled {
+            self.picked.insert(repo, picked);
         }
     }
 
@@ -424,13 +429,20 @@ impl Form {
         self.project.set(&title);
     }
 
-    /// Whether closing would lose something typed or picked.
+    /// Whether closing would lose something typed, picked or dropped. A repo that picked itself
+    /// is none of these.
     fn dirty(&self) -> bool {
         !self.name.text().is_empty()
             || !self.summary.text().is_empty()
             || !self.path.text().is_empty()
             || self.project.text() != self.prefill
-            || !self.picked.is_empty()
+            || self.picked.iter().any(|((slug, repo), &picked)| {
+                let by_itself = self
+                    .projects
+                    .iter()
+                    .any(|p| p.slug == *slug && picks_itself(p) && p.repos.contains(repo));
+                picked != by_itself
+            })
             || !self.picked_new.is_empty()
     }
 
@@ -566,7 +578,7 @@ impl Form {
                 let repos: Vec<String> = p
                     .repos
                     .iter()
-                    .filter(|r| self.picked.contains(&(p.slug.clone(), (*r).clone())))
+                    .filter(|r| self.is_picked(p, r))
                     .cloned()
                     .collect();
                 (Target::Existing(p.slug.clone()), repos)
@@ -611,7 +623,7 @@ impl Form {
         if let (Some(slug), Target::New { title, repos }) = (failed.project, &new.project) {
             let names: Vec<String> = repos.iter().map(|r| r.name.clone()).collect();
             self.picked
-                .extend(names.iter().map(|n| (slug.clone(), n.clone())));
+                .extend(names.iter().map(|n| ((slug.clone(), n.clone()), true)));
             self.created = Some(Choice {
                 slug,
                 title: title.clone(),
@@ -624,6 +636,12 @@ impl Form {
         }
         self.settle();
     }
+}
+
+/// Whether an existing project's repos are picked without being asked for: when it has only one
+/// (SPEC §4.4). Never stored, so it follows the tracker as the project's repos change.
+fn picks_itself(project: &Choice) -> bool {
+    project.repos.len() == 1
 }
 
 /// A repo's name: its folder's.
