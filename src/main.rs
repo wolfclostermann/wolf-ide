@@ -1,10 +1,11 @@
 //! `wi`: wolf-ide, a terminal UI for running Claude Code sessions per project and task.
 //!
-//! Milestone 2 (docs/SPEC.md §9) is being built. `app` can hold several workspaces, each a `claude`
-//! orchestrator on a PTY with the subagent column replaying its subagents' transcripts live, and a
-//! sidebar listing the tracker's projects and tasks, where `N` creates a task and `Enter` opens one
-//! in worktrees of its own. Of milestone 3, `v` in the sidebar reads a task's or project's Markdown
-//! files over the main pane (`viewer`, rendered by `markdown`).
+//! Milestones 1 and 2 (docs/SPEC.md §9) are done, and milestone 3 is being built. `app` holds several
+//! workspaces, each a `claude` orchestrator on a PTY with the subagent column replaying its subagents'
+//! transcripts live, and a sidebar listing the tracker's projects and tasks, where `N` creates a task
+//! and `Enter` opens one in worktrees of its own. Of milestone 3, `v` in the sidebar reads a task's or
+//! project's Markdown files over the main area (`viewer`, rendered by `markdown`), and a workspace can
+//! tile several panes in that area (`tiling`, `app::pane`), though nothing opens a second one yet.
 
 mod app;
 mod brief;

@@ -457,22 +457,51 @@ Each open task has its **own workspace** (`1`–`9` switch tasks) in the task la
 ```
 
 - The **main area** (left) holds the orchestrator. Extra panes for the task (shells, viewers, a
-  second orchestrator) auto-tile into the main area as clanker-wrangler §4.5.
+  second orchestrator) are tiled into it (below).
 - The **right column** holds subagent panes, with the build pane at the bottom.
 - With a second orchestrator, its subagents join the same column, tagged with which orchestrator
   spawned them.
 - Panes not tied to a task (ad-hoc agents) use clanker-wrangler's plain auto-tiling workspaces.
 
-**Tiling the main area** (agreed with the user on 2026-12-28; milestone 3, not built yet). A workspace is a
+**Tiling the main area** (agreed with the user on 2026-12-28; milestone 3, step 2). A workspace is a
 task, so its panes never move to another one, unlike clanker-wrangler's. One pane fills the area; more
 are tiled in at most two rows, none smaller than `min_pane_width` × `min_pane_height`. When another
 doesn't fit, the one focused longest ago collapses to a one-line row at the bottom, and opens again when
 focused. `h` `j` `k` `l` go to the pane in that direction, and on from the main area to the sidebar and the
 subagent column. INSERT types into the focused pane. `z` zooms the focused pane and back.
 
+Settled when building it (`tiling`, `app::pane`, `app::workspace`). Nothing in the UI opens a second
+pane yet, so for now only tests see more than one.
+
+- **Layout:** two go side by side if both get the minimum width, else one above the other. More go in
+  two rows, the upper one with the odd one, or in a single row where the height allows no second.
+  The minimums include the border. As many are open as fit, each collapsed one costing a line. The
+  open ones, then the rows, are each in the order they were opened, Claude's first, whichever is
+  focused: moving the focus among the open ones moves none of them.
+- **It is a pure function** (`tiling::tile`) of the area, the panes, when each was last focused, and the
+  minimums, so shrinking and growing a window gives the same layout.
+- **Too small:** where not even two fit, one is open and the others are rows. That includes a main area
+  narrower than `min_pane_width`: with the defaults, a window needs 144 columns to show two panes (one
+  above the other) and 264 for side by side. The open pane keeps at least 3 lines; rows without
+  room aren't drawn, but the keys still reach them.
+- **Collapsed row:** `▸ name · title · status`, dim.
+- **Zoom** gives the focused pane the main area, not the sidebar or the subagent column. The rows are
+  hidden too, and its title says `zoomed`. It lasts until `z`, or until a pane is opened, and each
+  workspace has its own. With a single pane, or the focus on the sidebar or a subagent, `z` only shows
+  a notice.
+- **Sizes:** each open pane's PTY gets the size it is drawn at, once per change, just before that
+  frame. A collapsed or zoomed-away one keeps its size until it is drawn again, like one in the
+  background. A new pane starts at the size it will be drawn at.
+- **Output** of a collapsed or zoomed-away pane is parsed, and its exit noticed, without redrawing.
+- **Only the focused pane shows its cursor.**
+- **Claude's pane** is always the first. The session, `exited`, the status in the sidebar and the
+  task's lock go by it alone. Starting it again (§4.3) replaces that pane and keeps the others
+  running, with the focus on it, or left where it is if the user is typing or reading.
+- **A pane need not have a program** (the viewer): it takes the focus, and keys and pastes go nowhere.
+
 **Several workspaces** (milestone 2, step 4; `app::workspace`). `App` holds a list of `Workspace`s
-and which one is shown. For now each holds one orchestrator with its session, subagent column,
-selection and scrollback; the mode and the notices are the app's.
+and which one is shown. Each holds one orchestrator with its session, subagent column,
+selection and scrollback, and the panes beside it (above); the mode and the notices are the app's.
 
 - A workspace that isn't shown keeps running: its output is parsed, its exit noticed, and its
   session and subagents followed (§5.1). Its output doesn't redraw the screen.
@@ -574,12 +603,18 @@ and in INSERT they are typed as usual):
 
 | Key | Action |
 | --- | --- |
-| `h` / `l` | Focus the pane to the left / right: sidebar, main pane, subagent column |
-| `j` / `k` | Next / previous within the focused column, wrapping: sidebar entries, or subagents as `s` / `S` (column order, collapsed rows included). Nothing while the main pane is focused |
+| `h` / `l` | Focus the pane to the left / right: sidebar, the panes of the main area, subagent column |
+| `j` / `k` | Next / previous within the focused column, wrapping: sidebar entries, or subagents as `s` / `S` (column order, collapsed rows included). In the main area, the pane below / above |
+| `z` | Zoom the focused pane of the main area, and back (§4.2) |
 | `Ctrl-d` / `Ctrl-u` | Scroll the focused pane half its height down / up. In the sidebar, move the selection that far |
 | `g` / `G` | The focused pane's top / back to following the latest output. In the sidebar, the first / last entry |
 | `⏎` | In the sidebar, fold a project, or show or open a task (§4.3) |
 
+- **The main pane** below is the pane of the main area that was focused last. With several (§4.2),
+  `h` `j` `k` `l` go to the nearest one in that direction, and of two equally near, the one focused last.
+  `h` from the leftmost goes to the sidebar and `l` from the rightmost to the subagent column. `j` from
+  the lowest opens the next collapsed one, in the order they were opened, so pressing it again
+  reaches each in turn; `k` from the top does nothing.
 - **Focus colours:** in COMMAND the focused pane has a yellow border, be it the sidebar, the main
   pane or a subagent; in INSERT the main pane, which gets the typing, has a cyan one. All other
   borders are dim, so one pane at most stands out. The sidebar's selected row is in reverse video
@@ -597,7 +632,9 @@ and in INSERT they are typed as usual):
   these keys do nothing. While a selection is being dragged they do nothing either.
 - The letters count only without Ctrl or Alt, and `d` / `u` only with Ctrl alone (not AltGr).
 - The status line's COMMAND hints list `q quit`, `N new task`, the mode keys, `hjkl` and
-  scrolling first, since a narrow window cuts the end. While the sidebar is focused they give
+  scrolling first, since a narrow window cuts the end. With several panes in the main area `z zoom` is
+  among them, and `N new task` is `N new`, so that they still fit in 80 columns. While the sidebar is
+  focused they give
   `⏎ open/fold`, `v read` and `g/G jump`; while the viewer or its list is open, its own keys
   (§4.1). In COMMAND the session id is shown only in a window of 104 columns or more, so that in a
   narrower one the hints have the whole line.
@@ -724,6 +761,12 @@ scrolled Claude Code's prompt history instead of the pane.
 - **Capture.** `wi` turns mouse reporting on (buttons, drags, any motion, SGR) at start and again
   after every resize (`set_modes`), and off in `restore`, also from the panic hook. The terminal's
   own selection then needs its bypass modifier (Shift in Windows Terminal).
+- **Several panes in the main area** (§4.2): "main pane" below is the one under the pointer. A click
+  on one, or on a collapsed row, focuses it and goes to INSERT; the wheel acts on it without focusing
+  it. A drag stays with the pane it began in, and its rest reaches no other. If that pane is
+  collapsed or zoomed away meanwhile, the drag ends as when switching workspaces (above).
+  A selection is dropped by input to its own pane, not to another of the main area, and when
+  its pane is no longer drawn.
 - **Main pane, program asked for the mouse** (vt100 `mouse_protocol_mode` not `None`, e.g. Claude
   Code's fullscreen mode): events inside the pane's screen (not its border) go to the program in
   pane coordinates, in its mode (X10 presses only and no modifiers; 1000 presses, releases and
@@ -768,7 +811,7 @@ scrolled Claude Code's prompt history instead of the pane.
   nothing. The highlight stays until the next click or input to the pane. A missed release (button
   let go outside the window) ends the selection at the next plain move or press. **While the button
   is down the pane holds still**, so output can't change what is being selected: the main pane shows
-  its screen as it was at the press (`Workspace::frozen_screen`), and for a drag in a subagent pane the
+  its screen as it was at the press (`Pane::frozen_screen`), and for a drag in a subagent pane the
   column isn't polled. Both catch up at the release.
 - **Feedback.** A **notice** is a message in the bottom status line for 5 s, in place of the key
   hints and the session id. It and its expiry are part of the frame key, so showing and clearing each redraw.
@@ -783,13 +826,14 @@ scrolled Claude Code's prompt history instead of the pane.
 - **OSC 52 from panes** (clanker-wrangler §3.3): vt100 0.16's `copy_to_clipboard` callback collects
   a program's clipboard writes; each tick forwards them to the real terminal, after checking the
   selector (`cpqs0-7`) and data (base64 characters only) so a pane can't smuggle other sequences
-  out. Clipboard reads (`OSC 52 ; ?`) are not answered. Only the workspace shown may write: writes from
-  one in the background are dropped, not kept for later, because the user would find their clipboard
-  replaced by something they can't see. What it wrote before the switch still counts. (This differs
+  out. Clipboard reads (`OSC 52 ; ?`) are not answered. Only open panes of the workspace shown may write:
+  writes from one in the background, collapsed or zoomed away are dropped, not kept for later, because
+  the user would find their clipboard replaced by something they can't see.
+  What it wrote before the switch still counts. (This differs
   from clanker-wrangler, which forwards every pane's.)
 - Code: `mouse` (coordinates, encoding, alternate-scroll arrows, scroll clamping), `selection`
   (range, text extraction), `clipboard` (base64, OSC 52), `app::mouse` (the routing decision,
-  pure and tested), `app::workspace` (carrying it out).
+  pure and tested), `app::workspace` and `app::pane` (carrying it out).
 
 ---
 
