@@ -273,6 +273,29 @@ fn a_task_in_an_existing_project_is_saved_selected_and_previewed() {
 }
 
 #[test]
+fn a_task_of_a_project_with_one_repo_lists_it_without_picking() {
+    let temp = Temp::new();
+    temp.write(
+        "tracker/projects/marsh/PROJECT.md",
+        "---\nid: m1\nrepos:\n  - tool: ~/code/tool\n---\n# Marsh\n",
+    );
+    let mut app = app(&temp);
+    wait(&mut app, |app| !app.sidebar.projects().is_empty());
+    app.mode = Mode::Command;
+    app.focus_sidebar();
+    app.sidebar.first();
+    new_form(&mut app);
+    typed(&mut app, "Drain");
+    submit(&mut app);
+    wait(&mut app, |app| app.form().is_none());
+
+    let (_, task) = app.preview().expect("previewed");
+    assert_eq!(task.doc.repos.len(), 1);
+    assert_eq!(task.doc.repos[0].name, "tool");
+    finish(app);
+}
+
+#[test]
 fn a_new_project_is_made_with_the_repos_found() {
     let temp = Temp::new();
     fs::create_dir_all(temp.0.join("code").join("group").join("tool").join(".git")).unwrap();
