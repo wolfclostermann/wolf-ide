@@ -1,5 +1,5 @@
 //! What the mouse does (SPEC §4.4 "Mouse"). [`State::route`] decides, from where an event lands
-//! and what the orchestrator's program asked for, a list of [`Action`]s;
+//! and what the program there asked for, a list of [`Action`]s;
 //! [`Workspace::handle_mouse`](super::Workspace::handle_mouse) carries them out. The decision is
 //! kept apart so it can be tested without a PTY.
 
@@ -10,15 +10,16 @@ use vt100::MouseProtocolMode;
 use crate::mouse::{self, Cell, WHEEL_LINES};
 use crate::selection::Selection;
 use crate::subagent_view::Region;
+use crate::tiling::{PaneId, Tile};
 
 /// Which pane a selection is in.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Target {
-    Main,
+    Pane(PaneId),
     Subagent(String),
 }
 
-/// What the orchestrator's screen wants from the mouse.
+/// What a pane's program wants from the mouse.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PaneMouse {
     pub mode: MouseProtocolMode,
@@ -27,16 +28,16 @@ pub struct PaneMouse {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Action {
-    /// Report the event to the orchestrator's program at this cell of its screen.
-    Forward(Cell),
-    /// Scroll the orchestrator's view this many lines back (negative: forward).
-    ScrollMain(isize),
+    /// Report the event to the pane's program at this cell of its screen.
+    Forward(PaneId, Cell),
+    /// Scroll the pane's view this many lines back (negative: forward).
+    ScrollPane(PaneId, isize),
     /// Send arrow keys for the wheel (alternate screen without mouse reporting).
-    WheelArrows { up: bool },
+    WheelArrows { pane: PaneId, up: bool },
     /// Scroll a subagent pane this many lines (negative: up, to older lines).
     ScrollSubagent { id: String, delta: isize },
-    /// A click in the main pane: back to INSERT.
-    Insert,
+    /// A click in a pane of the main area: focus it, and back to INSERT.
+    Insert(PaneId),
     /// A click on a subagent pane or row.
     Focus(String),
     /// The selection changed shape or went away.
@@ -57,6 +58,18 @@ struct Drag {
     selection: Selection,
 }
 
+/// Buttons pressed on a pane's program: while any is down, drags, presses and releases follow them
+/// there even outside the pane.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Forwarding {
+    pane: PaneId,
+    /// Bits by [`button_bit`]; never 0.
+    buttons: u8,
+    /// The cell last forwarded.
+    at: Cell,
+}
+
+/// There is one pointer, so at most one selection and one forwarded drag in all the panes.
 #[derive(Debug, Default)]
 pub struct State {
     /// The selection, while dragged and after (it stays highlighted until the next click or
@@ -64,11 +77,7 @@ pub struct State {
     drag: Option<Drag>,
     /// The left button is down on a selection.
     selecting: bool,
-    /// Buttons pressed on the program (bits by [`button_bit`]): while any is down, drags,
-    /// presses and releases follow them there even outside the pane.
-    forwarding: u8,
-    /// The cell last forwarded while a button was down on the program.
-    forwarded_at: Cell,
+    forwarding: Option<Forwarding>,
 }
 
 /// What [`State::interrupt`] cut short.
@@ -76,8 +85,8 @@ pub struct State {
 pub struct Interrupted {
     /// A button was down, on a selection or on the program.
     pub held: bool,
-    /// Releases the program is owed: the buttons pressed on it, at the cell it last heard of.
-    pub releases: Vec<(MouseButton, Cell)>,
+    /// Releases a program is owed: the buttons pressed on it, at the cell it last heard of.
+    pub releases: Vec<(PaneId, MouseButton, Cell)>,
 }
 
 fn button_bit(button: MouseButton) -> u8 {
@@ -93,9 +102,9 @@ impl State {
         self.drag.as_ref().map(|d| (d.area, d.selection))
     }
 
-    /// Whether a button pressed on the program is still down.
+    /// Whether a button pressed on a program is still down.
     pub fn forwarding(&self) -> bool {
-        self.forwarding != 0
+        self.forwarding.is_some()
     }
 
     /// The pane a selection is being dragged in: what it shows stays still until the release.
@@ -122,28 +131,29 @@ impl State {
     /// End a drag in progress, because its pane is no longer shown. A selection being dragged is
     /// dropped; a finished one stays.
     pub fn interrupt(&mut self) -> Interrupted {
-        let held = self.selecting || self.forwarding != 0;
+        let held = self.selecting || self.forwarding.is_some();
         if self.selecting {
             self.clear_selection();
         }
-        let releases = [MouseButton::Left, MouseButton::Right, MouseButton::Middle]
-            .into_iter()
-            .filter(|&b| self.forwarding & button_bit(b) != 0)
-            .map(|b| (b, self.forwarded_at))
-            .collect();
-        self.forwarding = 0;
+        let mut releases = Vec::new();
+        if let Some(f) = self.forwarding.take() {
+            for button in [MouseButton::Left, MouseButton::Right, MouseButton::Middle] {
+                if f.buttons & button_bit(button) != 0 {
+                    releases.push((f.pane, button, f.at));
+                }
+            }
+        }
         Interrupted { held, releases }
     }
 
-    /// Decide what `ev` does. `main` is the orchestrator pane with its border, `main_inner` its
-    /// screen, `regions` the subagent column as last drawn.
+    /// Decide what `ev` does. `tiles` are the panes of the main area and `regions` the subagent
+    /// column, as last drawn; `wants` says what a pane's program wants, if it has one.
     pub fn route(
         &mut self,
         ev: &MouseEvent,
-        main: Rect,
-        main_inner: Rect,
+        tiles: &[Tile],
         regions: &[Region],
-        pane: PaneMouse,
+        wants: impl Fn(PaneId) -> Option<PaneMouse>,
     ) -> Vec<Action> {
         use MouseEventKind::*;
         let mut actions = Vec::new();
@@ -184,28 +194,33 @@ impl State {
             }
         }
 
-        if self.forwarding != 0 {
-            let cell = mouse::clamped(main_inner, ev.column, ev.row);
-            let forward = vec![Action::Forward(cell)];
+        if let Some(f) = &mut self.forwarding {
+            let tile = tiles.iter().find(|t| t.id == f.pane);
+            let inner = tile.map_or(Rect::ZERO, Tile::inner);
+            let cell = mouse::clamped(inner, ev.column, ev.row);
+            let forward = vec![Action::Forward(f.pane, cell)];
             match ev.kind {
                 Drag(_) => {
-                    self.forwarded_at = cell;
+                    f.at = cell;
                     return forward;
                 }
                 // Another button joins the drag; forwarding lasts until the last is released.
                 Down(button) => {
-                    self.forwarding |= button_bit(button);
-                    self.forwarded_at = cell;
+                    f.buttons |= button_bit(button);
+                    f.at = cell;
                     return forward;
                 }
                 Up(button) => {
-                    self.forwarding &= !button_bit(button);
+                    f.buttons &= !button_bit(button);
+                    if f.buttons == 0 {
+                        self.forwarding = None;
+                    }
                     return forward;
                 }
                 // The wheel is routed as usual, and the drag goes on.
                 ScrollUp | ScrollDown | ScrollLeft | ScrollRight => {}
                 // A move with no button down: a release was missed (outside the window).
-                Moved => self.forwarding = 0,
+                Moved => self.forwarding = None,
             }
         }
 
@@ -214,21 +229,26 @@ impl State {
         }
 
         let at = Position::new(ev.column, ev.row);
-        if main.contains(at) {
-            let cell = mouse::relative(main_inner, ev.column, ev.row);
+        if let Some(tile) = tiles.iter().find(|t| t.area.contains(at)) {
+            let pane = tile.id;
+            let cell = mouse::relative(tile.inner(), ev.column, ev.row);
             if matches!(ev.kind, Down(_)) {
-                actions.push(Action::Insert);
+                actions.push(Action::Insert(pane));
             }
+            let program = wants(pane);
             // Shift takes the mouse back from the program, for selecting.
-            let program =
-                pane.mode != MouseProtocolMode::None && !ev.modifiers.contains(KeyModifiers::SHIFT);
-            if program {
+            if program.is_some_and(|p| p.mode != MouseProtocolMode::None)
+                && !ev.modifiers.contains(KeyModifiers::SHIFT)
+            {
                 if let Some(cell) = cell {
                     if let Down(button) = ev.kind {
-                        self.forwarding |= button_bit(button);
-                        self.forwarded_at = cell;
+                        self.forwarding = Some(Forwarding {
+                            pane,
+                            buttons: button_bit(button),
+                            at: cell,
+                        });
                     }
-                    actions.push(Action::Forward(cell));
+                    actions.push(Action::Forward(pane, cell));
                 }
                 return actions;
             }
@@ -236,15 +256,16 @@ impl State {
             match ev.kind {
                 ScrollUp | ScrollDown => {
                     let up = ev.kind == ScrollUp;
-                    actions.push(if pane.alternate_screen {
-                        Action::WheelArrows { up }
+                    actions.push(if program.is_some_and(|p| p.alternate_screen) {
+                        Action::WheelArrows { pane, up }
                     } else {
-                        Action::ScrollMain(if up { lines } else { -lines })
+                        Action::ScrollPane(pane, if up { lines } else { -lines })
                     });
                 }
-                Down(MouseButton::Left) => {
+                // Text is selected on a program's screen only.
+                Down(MouseButton::Left) if program.is_some() => {
                     if let Some(cell) = cell {
-                        self.start(Target::Main, main_inner, cell);
+                        self.start(Target::Pane(pane), tile.inner(), cell);
                     }
                 }
                 _ => {}
@@ -304,6 +325,24 @@ mod tests {
         }
     }
 
+    /// The only pane.
+    fn main() -> PaneId {
+        static ID: std::sync::OnceLock<PaneId> = std::sync::OnceLock::new();
+        *ID.get_or_init(PaneId::next)
+    }
+
+    fn forward(cell: Cell) -> Action {
+        Action::Forward(main(), cell)
+    }
+
+    fn scroll(lines: isize) -> Action {
+        Action::ScrollPane(main(), lines)
+    }
+
+    fn insert() -> Action {
+        Action::Insert(main())
+    }
+
     fn regions() -> Vec<Region> {
         vec![
             Region {
@@ -334,7 +373,12 @@ mod tests {
     }
 
     fn route(s: &mut State, e: MouseEvent, pane: PaneMouse) -> Vec<Action> {
-        s.route(&e, MAIN, INNER, &regions(), pane)
+        let tile = Tile {
+            id: main(),
+            area: MAIN,
+        };
+        assert_eq!(tile.inner(), INNER);
+        s.route(&e, &[tile], &regions(), |_| Some(pane))
     }
 
     fn cell(row: u16, col: u16) -> Cell {
@@ -346,11 +390,11 @@ mod tests {
         let mut s = State::default();
         assert_eq!(
             route(&mut s, ev(ScrollUp, 5, 5, NONE), plain()),
-            vec![Action::ScrollMain(3)]
+            vec![scroll(3)]
         );
         assert_eq!(
             route(&mut s, ev(ScrollDown, 5, 5, NONE), plain()),
-            vec![Action::ScrollMain(-3)]
+            vec![scroll(-3)]
         );
         let alt = PaneMouse {
             alternate_screen: true,
@@ -358,7 +402,10 @@ mod tests {
         };
         assert_eq!(
             route(&mut s, ev(ScrollUp, 5, 5, NONE), alt),
-            vec![Action::WheelArrows { up: true }]
+            vec![Action::WheelArrows {
+                pane: main(),
+                up: true
+            }]
         );
     }
 
@@ -367,7 +414,7 @@ mod tests {
         let mut s = State::default();
         assert_eq!(
             route(&mut s, ev(ScrollUp, 5, 3, NONE), mouse_mode()),
-            vec![Action::Forward(cell(2, 4))]
+            vec![forward(cell(2, 4))]
         );
         // The border is not part of its screen.
         assert_eq!(
@@ -377,15 +424,15 @@ mod tests {
         // A press is followed by its drags and release, clamped, even outside the pane.
         assert_eq!(
             route(&mut s, ev(Down(LEFT), 5, 3, NONE), mouse_mode()),
-            vec![Action::Insert, Action::Forward(cell(2, 4))]
+            vec![insert(), forward(cell(2, 4))]
         );
         assert_eq!(
             route(&mut s, ev(Drag(LEFT), 50, 3, NONE), mouse_mode()),
-            vec![Action::Forward(cell(2, 37))]
+            vec![forward(cell(2, 37))]
         );
         assert_eq!(
             route(&mut s, ev(Up(LEFT), 50, 30, NONE), mouse_mode()),
-            vec![Action::Forward(cell(17, 37))]
+            vec![forward(cell(17, 37))]
         );
         // Over the column the mouse is wi's again.
         assert_eq!(
@@ -404,7 +451,7 @@ mod tests {
         // The wheel over the pane goes to the program, over the column to wi, as usual.
         assert_eq!(
             route(&mut s, ev(ScrollUp, 5, 3, NONE), mouse_mode()),
-            vec![Action::Forward(cell(2, 4))]
+            vec![forward(cell(2, 4))]
         );
         assert_eq!(
             route(&mut s, ev(ScrollUp, 45, 3, NONE), mouse_mode()),
@@ -416,11 +463,11 @@ mod tests {
         // The drag and its release outside the pane still reach the program.
         assert_eq!(
             route(&mut s, ev(Drag(LEFT), 45, 3, NONE), mouse_mode()),
-            vec![Action::Forward(cell(2, 37))]
+            vec![forward(cell(2, 37))]
         );
         assert_eq!(
             route(&mut s, ev(Up(LEFT), 45, 3, NONE), mouse_mode()),
-            vec![Action::Forward(cell(2, 37))]
+            vec![forward(cell(2, 37))]
         );
         // Then the column is wi's again.
         assert_eq!(
@@ -437,16 +484,16 @@ mod tests {
         // A second press outside the pane joins the drag.
         assert_eq!(
             route(&mut s, ev(Down(right), 45, 3, NONE), mouse_mode()),
-            vec![Action::Forward(cell(2, 37))]
+            vec![forward(cell(2, 37))]
         );
         assert_eq!(
             route(&mut s, ev(Up(LEFT), 45, 3, NONE), mouse_mode()),
-            vec![Action::Forward(cell(2, 37))]
+            vec![forward(cell(2, 37))]
         );
         // The right button is still down: its release goes to the program too.
         assert_eq!(
             route(&mut s, ev(Up(right), 45, 4, NONE), mouse_mode()),
-            vec![Action::Forward(cell(3, 37))]
+            vec![forward(cell(3, 37))]
         );
         assert_eq!(
             route(&mut s, ev(Down(LEFT), 45, 3, NONE), mouse_mode()),
@@ -471,7 +518,7 @@ mod tests {
         let mut s = State::default();
         assert_eq!(
             route(&mut s, ev(Down(LEFT), 3, 2, NONE), plain()),
-            vec![Action::Insert]
+            vec![insert()]
         );
         assert_eq!(s.selection(), Some((INNER, Selection::at(cell(1, 2)))));
         assert_eq!(
@@ -486,7 +533,7 @@ mod tests {
         assert_eq!(
             route(&mut s, ev(Up(LEFT), 10, 4, NONE), plain()),
             vec![Action::Copy {
-                target: Target::Main,
+                target: Target::Pane(main()),
                 area: INNER,
                 selection: sel
             }]
@@ -495,7 +542,7 @@ mod tests {
         assert_eq!(s.selection(), Some((INNER, sel)));
         assert_eq!(
             route(&mut s, ev(Down(LEFT), 3, 2, NONE), plain()),
-            vec![Action::Redraw, Action::Insert]
+            vec![Action::Redraw, insert()]
         );
     }
 
@@ -591,7 +638,10 @@ mod tests {
         route(&mut s, ev(Drag(LEFT), 50, 4, NONE), mouse_mode());
         let owed = Interrupted {
             held: true,
-            releases: vec![(LEFT, cell(3, 37)), (MouseButton::Middle, cell(3, 37))],
+            releases: vec![
+                (main(), LEFT, cell(3, 37)),
+                (main(), MouseButton::Middle, cell(3, 37)),
+            ],
         };
         assert_eq!(s.interrupt(), owed);
         assert_eq!(s.interrupt(), Interrupted::default(), "owed once");
@@ -607,7 +657,7 @@ mod tests {
         // Wheel works again afterwards.
         assert_eq!(
             route(&mut s, ev(ScrollUp, 5, 5, NONE), plain()),
-            vec![Action::ScrollMain(3)]
+            vec![scroll(3)]
         );
     }
 }

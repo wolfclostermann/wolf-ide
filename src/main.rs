@@ -33,6 +33,7 @@ mod subagent;
 mod subagent_view;
 mod task_lock;
 mod term;
+mod tiling;
 #[allow(dead_code, unused_imports)]
 // Editing waits for the panes that change tasks (milestone 3 on).
 mod tracker;

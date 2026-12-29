@@ -5,6 +5,7 @@
 mod form;
 mod mouse;
 mod open_task;
+mod pane;
 mod sidebar;
 mod viewer;
 mod workspace;
@@ -32,13 +33,14 @@ use crate::panics;
 use crate::session::Launch;
 use crate::sidebar::Sidebar;
 use crate::subagent::Column;
-use crate::term::Status;
 use crate::tracker::watch::Watch;
 use crate::ui;
 use crate::viewer::Viewer;
 
 use form::FormState;
 use open_task::{Confirm, Opening};
+pub use pane::Pane;
+use pane::PaneKey;
 use uuid::Uuid;
 use workspace::{Effect, Scroll, Start};
 pub use workspace::{Workspace, WorkspaceId};
@@ -69,9 +71,8 @@ pub struct FrameKey {
     /// The workspace shown. The fields up to `flash` are its own: one in the background must not
     /// cause redraws.
     pub workspace: WorkspaceId,
-    pub output_seq: u64,
-    pub status: Status,
-    pub exit_code: Option<u32>,
+    /// The panes drawn in its main area.
+    pub panes: Vec<PaneKey>,
     /// Bumped when the subagent column changes (new transcript lines, focus, mode).
     pub column_seq: u64,
     /// Whole seconds the running subagents have run, so their clocks tick once a second.
@@ -309,7 +310,7 @@ impl App {
             if !shown {
                 // Dropped: the user would find their clipboard replaced by something they can't
                 // see (SPEC §4.4).
-                workspace.term().take_clipboard();
+                workspace.take_clipboard();
             }
         }
         self.forward_clipboard();
@@ -328,7 +329,7 @@ impl App {
 
     /// Forward the shown pane's clipboard writes to the real terminal (clanker-wrangler §3.3).
     fn forward_clipboard(&mut self) {
-        for (selector, data) in self.shown().term().take_clipboard() {
+        for (selector, data) in self.shown().take_clipboard() {
             if let Some(seq) = clipboard::forward(&selector, &data) {
                 self.to_terminal.extend(seq);
             }
@@ -395,16 +396,10 @@ impl App {
     /// The frame key for a frame drawn at `now`.
     pub fn frame_key_at(&self, now: Instant) -> FrameKey {
         let workspace = self.shown();
-        let term = workspace.term();
         FrameKey {
             workspace: workspace.id(),
-            // Covered by the viewer, the pane doesn't redraw the screen.
-            output_seq: match self.viewer {
-                Some(_) => 0,
-                None => term.output_seq(),
-            },
-            status: term.status(),
-            exit_code: term.exit_code(),
+            // Covered by the viewer, the panes don't redraw the screen.
+            panes: workspace.pane_keys(&self.areas, self.viewer.is_some()),
             column_seq: workspace.column_seq(),
             clocks: workspace.running_seconds(),
             view_seq: workspace.view_seq(),
@@ -465,9 +460,7 @@ impl App {
                 }
             }
             Event::Paste(text) if self.mode == Mode::Insert => {
-                let bracketed = self.shown().term().parser().screen().bracketed_paste();
-                self.shown_mut()
-                    .type_into_pane(keys::encode_paste(&text, bracketed));
+                self.shown_mut().paste(&text);
             }
             // COMMAND-mode keys drive the UI, so a paste goes nowhere; say so (SPEC §4.4).
             Event::Paste(_) => self.notices.show("Paste ignored in COMMAND mode", now),
@@ -488,12 +481,13 @@ impl App {
         if self.mouse_in_sidebar(&ev, now) {
             return;
         }
-        let areas = self.areas;
-        self.pass_to_workspace(&ev, &areas, now);
+        self.pass_to_workspace(&ev, false, now);
     }
 
-    fn pass_to_workspace(&mut self, ev: &MouseEvent, areas: &ui::Areas, now: Instant) {
-        for effect in self.shown_mut().handle_mouse(ev, areas, now) {
+    /// Let the shown workspace handle `ev`, with its main area `covered` by something else or not.
+    fn pass_to_workspace(&mut self, ev: &MouseEvent, covered: bool, now: Instant) {
+        let areas = self.areas;
+        for effect in self.shown_mut().handle_mouse(ev, &areas, covered, now) {
             match effect {
                 Effect::Insert => {
                     self.mode = Mode::Insert;
@@ -519,13 +513,7 @@ impl App {
                 if keys::is_command_key(&key) {
                     self.mode = Mode::Command;
                 } else {
-                    let app_cursor = self.shown().term().parser().screen().application_cursor();
-                    let bytes = keys::encode_key(&key, app_cursor);
-                    // Only a key that reaches the pane ends scrollback and the selection (SPEC
-                    // §4.4): a bare Shift / Ctrl / Alt encodes to nothing.
-                    if !bytes.is_empty() {
-                        self.shown_mut().type_into_pane(bytes);
-                    }
+                    self.shown_mut().type_key(&key);
                 }
             }
             Mode::Command => {
@@ -535,7 +523,7 @@ impl App {
                     if self.viewer.is_some() {
                         self.close_viewer();
                     } else {
-                        self.shown().term().write(vec![0x01]);
+                        self.shown().focused_pane().write(vec![0x01]);
                     }
                     self.mode = Mode::Insert;
                     return;
@@ -624,7 +612,7 @@ impl App {
     pub fn close(self) -> Vec<JoinHandle<()>> {
         let mut closing = self.closing;
         closing.extend(self.tracker.map(Watch::stop));
-        closing.extend(self.workspaces.into_iter().filter_map(Workspace::close));
+        closing.extend(self.workspaces.into_iter().flat_map(Workspace::close));
         closing
     }
 }
@@ -642,13 +630,15 @@ pub fn needs_draw(
 
 /// The key of the frame just drawn, from the keys taken `before` and `after` drawing. Resizing
 /// inside the draw may change the key, so it is taken again afterwards; but output parsed after
-/// the pane was rendered must not count as drawn, so the output count is the one from before
-/// (the screen rendered holds at least that much output).
-pub fn drawn_key(before: &FrameKey, after: FrameKey) -> FrameKey {
-    FrameKey {
-        output_seq: before.output_seq,
-        ..after
+/// the pane was rendered must not count as drawn, so the output counts are those from before
+/// (the screens rendered hold at least that much output). A pane that only showed up in the drawing
+/// has none, which draws it once more.
+pub fn drawn_key(before: &FrameKey, mut after: FrameKey) -> FrameKey {
+    for pane in &mut after.panes {
+        let old = before.panes.iter().find(|p| p.id == pane.id);
+        pane.output_seq = old.map_or(0, |p| p.output_seq);
     }
+    after
 }
 
 /// The event loop. `reset_modes` re-sends the terminal modes after a resize (which may mean a
@@ -713,13 +703,19 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::term::Status;
+    use crate::tiling::PaneId;
 
     fn key(seq: u64, status: Status) -> FrameKey {
+        static PANE: std::sync::OnceLock<PaneId> = std::sync::OnceLock::new();
         FrameKey {
             workspace: WorkspaceId(0),
-            output_seq: seq,
-            status,
-            exit_code: None,
+            panes: vec![PaneKey {
+                id: *PANE.get_or_init(PaneId::next),
+                output_seq: seq,
+                status: Some(status),
+                exit_code: None,
+            }],
             mode: Mode::Insert,
             column_seq: 0,
             clocks: 0,
@@ -908,11 +904,18 @@ mod tests {
             .parser()
             .process(b"\x1b[2J\x1b[HXXXXXXXXXX\r\n");
         app.handle_event_at(mouse(MouseEventKind::Drag(MouseButton::Left), 4), t0);
-        let frozen = app.shown().frozen_screen().expect("frozen while dragging");
+        let frozen = app
+            .shown()
+            .focused_pane()
+            .frozen_screen()
+            .expect("frozen while dragging");
         assert!(frozen.contents().contains("abcdefghij"));
         app.handle_event_at(mouse(MouseEventKind::Up(MouseButton::Left), 4), t0);
         assert_eq!(app.take_terminal_output(), clipboard::osc52("abcd"));
-        assert!(app.shown().frozen_screen().is_none(), "live again");
+        assert!(
+            app.shown().focused_pane().frozen_screen().is_none(),
+            "live again"
+        );
         finish(app);
     }
 
@@ -1403,8 +1406,8 @@ mod tests {
         // Output parsed while the frame was being drawn, and a resize changed the status.
         let after = key(2, Status::Working);
         let drawn = drawn_key(&before, after.clone());
-        assert_eq!(drawn.output_seq, 1);
-        assert_eq!(drawn.status, Status::Working);
+        assert_eq!(drawn.panes[0].output_seq, 1);
+        assert_eq!(drawn.panes[0].status, Some(Status::Working));
         assert!(needs_draw(&after, Some(&drawn), short, false));
         assert!(!needs_draw(&drawn, Some(&drawn), short, false));
     }
@@ -1511,7 +1514,7 @@ mod tests {
 
         // The pane stays, and says so when shown.
         switch(&mut app, '1');
-        assert_eq!(app.frame_key().status, Status::Exited);
+        assert_eq!(app.frame_key().panes[0].status, Some(Status::Exited));
         assert!(shows(app.shown().term(), "ping-123"));
         finish(app);
     }
@@ -1651,7 +1654,9 @@ mod tests {
                 app.workspaces[0].change_column(|_| {});
                 app.tick();
                 let after = app.frame_key_at(now);
-                if own(app) != before.0 || (after.output_seq, after.status) != before.0 {
+                let pane = &after.panes[0];
+                let keyed = (pane.output_seq, pane.status.unwrap());
+                if own(app) != before.0 || keyed != before.0 {
                     return false;
                 }
                 // The background one starting to work does redraw: its sidebar marker.
@@ -1745,7 +1750,7 @@ mod tests {
         }
         app.handle_event(mouse_event(MouseEventKind::Down(LEFT), 1, 1));
         app.handle_event(mouse_event(MouseEventKind::Drag(LEFT), 4, 1));
-        assert!(app.shown().frozen_screen().is_some());
+        assert!(app.shown().focused_pane().frozen_screen().is_some());
         switch(&mut app, '1');
         assert_eq!(app.shown().selection(), None);
         // The button is still down, and is let go here.
@@ -1755,7 +1760,10 @@ mod tests {
 
         switch(&mut app, '2');
         assert_eq!(app.shown().selection(), None, "dropped, not kept");
-        assert!(app.shown().frozen_screen().is_none(), "live again");
+        assert!(
+            app.shown().focused_pane().frozen_screen().is_none(),
+            "live again"
+        );
         assert!(app.take_terminal_output().is_empty(), "nothing was copied");
         assert_eq!(app.notice(Instant::now()), None);
 
@@ -1789,7 +1797,7 @@ mod tests {
             assert!(result.is_err(), "{command}");
             assert_eq!((app.workspaces.len(), app.shown().id()), (1, shown));
             assert_eq!(app.shown().selection(), selection, "the drag goes on");
-            assert!(app.shown().frozen_screen().is_some());
+            assert!(app.shown().focused_pane().frozen_screen().is_some());
             assert_eq!(app.notice(Instant::now()), None);
         }
         finish(app);

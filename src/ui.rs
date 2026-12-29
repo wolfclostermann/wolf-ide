@@ -1,5 +1,5 @@
 //! Drawing everything: the task layout (SPEC §4.2): the sidebar on the left, the shown
-//! workspace's orchestrator in the main area and its subagent column on the right, and the bottom
+//! workspace's panes in the main area and its subagent column on the right, and the bottom
 //! status line.
 
 use std::time::{Instant, SystemTime};
@@ -12,13 +12,13 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, Paragraph};
 use tui_term::widget::{Cursor, PseudoTerminal};
 
-use crate::app::{App, Mode};
+use crate::app::{App, Mode, Pane};
 use crate::form_view;
 use crate::mouse;
 use crate::selection::Selection;
 use crate::sidebar_view;
 use crate::subagent_view;
-use crate::term::{Size, Status};
+use crate::term::{Size, Status, Term};
 use crate::viewer::{Page, Viewer};
 use crate::viewer_view;
 
@@ -35,7 +35,7 @@ pub struct Areas {
     /// The sidebar, border included; empty when it isn't shown. In a narrow window it lies over
     /// the left of the panes.
     pub sidebar: Rect,
-    /// The orchestrator pane, border included.
+    /// The main area: one pane's, border included, or shared by several.
     pub main: Rect,
     /// The subagent column.
     pub subagents: Rect,
@@ -44,7 +44,7 @@ pub struct Areas {
 }
 
 impl Areas {
-    /// The orchestrator's terminal size: the main pane inside its border.
+    /// The size of a terminal that has the main area to itself.
     pub fn main_term_size(&self) -> Size {
         let inner = self.main_inner();
         Size {
@@ -61,7 +61,7 @@ impl Areas {
         }
     }
 
-    /// The orchestrator's screen: the main pane inside its border.
+    /// The inside of a pane that has the main area to itself.
     pub fn main_inner(&self) -> Rect {
         pane_block().inner(self.main)
     }
@@ -110,7 +110,11 @@ fn pane_block() -> Block<'static> {
 }
 
 pub fn draw(frame: &mut Frame, app: &App, areas: &Areas, now: SystemTime) {
-    draw_orchestrator(frame, app, areas.main);
+    for tile in app.shown().tiles(areas) {
+        if let Some(pane) = app.shown().pane(tile.id) {
+            draw_pane(frame, app, pane, tile.area);
+        }
+    }
     let command = app.mode() == Mode::Command;
     subagent_view::draw(frame, app.shown().column(), areas.subagents, now, command);
     let preview = app.preview();
@@ -191,8 +195,7 @@ pub fn flash(buf: &mut Buffer, area: Rect, selection: &Selection) {
     }
 }
 
-fn status_span(app: &App) -> Span<'static> {
-    let term = app.shown().term();
+fn status_span(term: &Term) -> Span<'static> {
     match term.status() {
         Status::Working => "working".green(),
         Status::Idle => "idle".dark_gray(),
@@ -203,16 +206,18 @@ fn status_span(app: &App) -> Span<'static> {
     }
 }
 
-fn draw_orchestrator(frame: &mut Frame, app: &App, area: Rect) {
-    let term = app.shown().term();
-    let mut title = vec![Span::raw(" orchestrator ")];
+fn draw_pane(frame: &mut Frame, app: &App, pane: &Pane, area: Rect) {
+    let Some(term) = pane.term() else {
+        return;
+    };
+    let mut title = vec![Span::raw(format!(" {} ", pane.name()))];
     if let Some(t) = term.title() {
         title.push(Span::raw("· "));
         title.push(Span::raw(t).italic());
         title.push(Span::raw(" "));
     }
     title.push(Span::raw("· "));
-    title.push(status_span(app));
+    title.push(status_span(term));
     title.push(Span::raw(" "));
 
     let parser = term.parser();
@@ -233,7 +238,7 @@ fn draw_orchestrator(frame: &mut Frame, app: &App, area: Rect) {
     };
     let block = pane_block().title(Line::from(title)).border_style(border);
     // While a selection is dragged the pane holds still; only the title stays live.
-    let screen = app.shown().frozen_screen().unwrap_or(parser.screen());
+    let screen = pane.frozen_screen().unwrap_or(parser.screen());
     let mut widget = PseudoTerminal::new(screen).block(block);
     if scrolled > 0 {
         // The cursor belongs to the live screen, not the scrollback being shown.

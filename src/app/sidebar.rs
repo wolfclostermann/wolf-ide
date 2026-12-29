@@ -131,11 +131,7 @@ impl App {
         if matches!(ev.kind, Down(_) | Moved) {
             // The workspace still ends a selection whose release it missed, or drops the old
             // highlight, without the pane underneath seeing anything.
-            let under = ui::Areas {
-                main: Rect::ZERO,
-                ..areas
-            };
-            self.pass_to_workspace(ev, &under, now);
+            self.pass_to_workspace(ev, true, now);
         }
         match ev.kind {
             ScrollUp | ScrollDown if in_sidebar => {
