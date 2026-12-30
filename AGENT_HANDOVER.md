@@ -4,10 +4,10 @@
 
 - **Agent:** Claude Code (Opus 5.6)
 - **Timestamp:** 2026-12-30
-- **Branch:** `m3/claude-scroll`, from `main`.
+- **Branch:** `m3/closing`, from `m3/claude-scroll` (https://github.com/wolfclostermann/wolf-ide/pull/20).
 - **Status:** milestones 1 and 2 are merged. Milestone 3 (shell, viewer and editor panes) has an
-  agreed plan, `docs/plans/milestone-3.md`. Steps 0 to 2 are merged and hand-tested. This branch
-  makes the scroll keys work on a full-screen Claude, to be tested by hand; step 3 follows.
+  agreed plan, `docs/plans/milestone-3.md`. Steps 0 to 2 are merged and hand-tested. Step 3 (closing,
+  `wi` without a session) is done on this branch, to be reviewed and tested by hand; steps 4 to 6 follow.
 
 ## Objective
 
@@ -137,9 +137,13 @@ background panic in a running `wi`.
 - `wi` refuses to run in a classic console window (SPEC §2.1), so test it in Windows Terminal.
 - There is no Python on this machine; use Perl (Git Bash) or PowerShell for scripts.
 - Nested subagent (spawnDepth > 1) parent linking is unverified against real data.
-- Closing a pane kills its program, not what that started: on Windows a child started at that very
-  moment can outlive it, with its hidden console (seen in tests with a script; not tried with
-  Claude). `platform::process` has a job object for git; panes don't use one.
+- Closing a pane ends what its program started (`platform::descendants`, SPEC §4.2), except what has a
+  window or detached itself. On macOS only CI runs that code. The same Unix code, but for how it lists
+  processes, was also run on Linux.
+- **Parked by the user:** after exiting Claude and leaving the main pane empty, the user saw COMMAND
+  without the hint bar and with a wrong border. Not reproduced: the real `wi` with a real Claude in a
+  150x40 pseudo-terminal drew both correctly after `/exit` or two Ctrl-C, with Ctrl-a or a double tap.
+  Unknown: window size, task or ad-hoc session, several sessions, Windows Terminal itself.
 - With mouse capture on, Windows Terminal's own selection needs Shift.
 - CI's stable Rust can be newer than the local one, with new clippy lints: run `rustup update
   stable` before the checks. GitHub's macOS arm64 runners sometimes aren't available; re-run
@@ -170,9 +174,6 @@ fine, and `cargo run --bin wi` tests a branch without installing it.
    - The trust prompt on the first start of a task with several repos (SPEC §7.1).
    - `config` is loaded at start. Not read by anything yet: `restore_panes`,
      `[keys]` names and `layout.collapse_empty_workspaces`.
-   - Nothing closes a workspace yet (`App::close_workspace` is only used by tests), and it
-     refuses the last one. Decided: closing that leaves the sidebar and an empty main pane (SPEC
-     §4.2). Build that before closing gets a key.
    - `brief::Input::wi_run` is false until milestone 4 (set in `app::open_task`).
    - Choices in step 8 that the user hasn't confirmed (SPEC §4.3 "Opening a task", §3.4): not
      opening without a brief; warning when the lock can't be checked; opening in the background
@@ -190,9 +191,12 @@ fine, and `cargo run --bin wi` tests a branch without installing it.
    - **Scroll keys on a full-screen Claude** (SPEC §4.4 "Full screen"): the user runs Claude with
      `"tui": "fullscreen"`, where `Ctrl-u`, `Ctrl-d`, `g` and `G` did nothing in its pane. They now
      send Claude's own keys.
-   - **Next: step 3** (`x` and `wi` without a session), then 4 to 6.
+   - **Step 3** (`x`, and `wi` without a session; SPEC §4.2 "Closing") is on `m3/closing`. By hand: `x` on a
+     session and in the sidebar, closing the last one and opening a task again, and that a dev server
+     Claude left running goes with it. The choices the spec was silent on are listed there.
+   - **Next: 4 to 6.**
 
-## What steps 3 to 6 need from step 2
+## What steps 4 to 6 need from steps 2 and 3
 
 - **Pieces:** `tiling` (pure: `tile` lays out, `towards` finds the pane in a direction), `app::pane`
   (`Pane`, with a `Content`), `app::workspace` (the panes, focus, zoom, what was drawn where),
@@ -201,16 +205,17 @@ fine, and `cargo run --bin wi` tests a branch without installing it.
   be drawn at and focuses it. Its `expect(dead_code)` turns into a warning once something uses it: remove
   it then. It knows nothing of the mode or the sidebar, so the caller sets `App::sidebar_focused` and
   `mode`. Use `App::areas(…)`'s last result, `self.areas`.
-- **Closing (3):** remove the pane from `Workspace::panes`; the focus falls to the one focused before it,
-  as `focused_pane` is the highest `focused_at`. Also clear `zoomed`, bump `view_seq`, and if
-  `mouse.pane()` is the one closed, end the drag as `layout_frame` does (call `on_hidden` first and set
-  `App::ignore_drag`). Index 0 is always Claude's; closing that closes the workspace.
-  `Pane::close` returns the handle to put in `App::closing`.
-- **`wi` without a session (3):** `App::shown` and `shown_mut` index the list, so they are what has to
-  change.
+- **No session:** `App::current` and `current_mut` give `None` when none is open; then the mode is COMMAND
+  and `!`, `e` and a viewer pane have nowhere to go. Go to INSERT with `App::insert`, not by setting
+  `mode`. `shown` and `shown_mut` are for tests.
+- **Closing** needs nothing more: `x` (`app::closing`) closes any pane beside Claude's, and one with a
+  program that has ended closes on the next tick. So an editor or shell that fails at once is gone before
+  its message can be read: check that the program exists, and consider a notice on an exit code.
+  `Workspace::running` counts the panes with a program for the warning on closing a session; viewers don't.
 - **Shells and editors (4, 6):** `Content::Term`. A pane doesn't keep its folder: `!` needs that, so add
-  it to `Pane`. To close one when its program ends, look at `Pane::key().status` or `term().status()`
-  after `Workspace::tick`, not for index 0.
+  it to `Pane`.
+- **Tests:** `term::tree_tests::Tree` gives a pane a program that has started another, and says whether they
+  run.
 - **Viewer panes (5):** add a `Content` variant with the `Viewer`; the test-only `Content::Text` shows
   every place that needs an arm. Its `seq` goes in `PaneKey::output_seq`, its size in `Pane::fit`,
   scrolling in `Pane::scroll` and `scroll_lines` (the wheel arrives there already). `j`/`k` go to the

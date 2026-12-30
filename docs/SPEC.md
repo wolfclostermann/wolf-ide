@@ -35,8 +35,8 @@ There is no built-in code editor. Hand edits open in `$VISUAL` / `$EDITOR`.
 
 As clanker-wrangler §2: **Rust (edition 2024)**, `ratatui` + `crossterm`, `portable-pty`, `vt100`,
 `tui-term`, `pulldown-cmark`, `toml` / `toml_edit`, `serde_json`, `fuzzy-matcher`, `chrono`,
-`directories`; on Windows `windows-sys` (console input, §2.1; job objects, §3.2), and on Unix `libc`
-(sessions and process groups, §3.2, only in `platform::process`). Not needed: `ureq` (no Jira).
+`directories`; on Windows `windows-sys` (console input, §2.1; job objects, §3.2 and §4.2), and on Unix `libc`
+(sessions and process groups, only in `platform::process`, §3.2, and `platform::descendants`, §4.2). Not needed: `ureq` (no Jira).
 
 ### 2.1 Platforms
 
@@ -45,7 +45,7 @@ Built and used on **Windows first**; macOS compiles and runs its tests in CI fro
 | clanker-wrangler (Unix) | wolf-ide |
 | --- | --- |
 | `libc` `dup` + `poll` on the PTY master, 500 ms timeout | A blocking reader thread per pane on `portable-pty`'s reader (ConPTY on Windows). It exits on EOF / error, or when the pane's weak references are gone after the next read. |
-| SIGHUP, wait 200 ms, SIGKILL, reap | Kill through `portable-pty`'s child handle on a short-lived thread, then wait. Same "no zombies, no UI stall" rule. |
+| SIGHUP, wait 200 ms, SIGKILL, reap | End the program with what it started (§4.2 "Ending what a program started") on a short-lived thread, then wait. Same "no zombies, no UI stall" rule. |
 | `$SHELL -l` | `pwsh` on Windows (falling back to `powershell.exe`), `$SHELL -l` on macOS. |
 | Double-tap Ctrl via kitty keyboard protocol | The detector is `keys::DoubleTap` (§4.4 "Double-tap Ctrl"). On Windows, win32-input-mode (below) reports bare Ctrl press / release in every console host; in the fallback without it the detector is off. On macOS it is off by default and opt-in through the kitty protocol (`WI_KITTY_KEYBOARD=1`, below), pending a decision. Where it is off a notice says so; `Ctrl-a` always works. |
 | `open` / `xdg-open` | `open` on macOS, `start` (via `cmd /c start ""`) on Windows. |
@@ -387,8 +387,8 @@ As clanker-wrangler §4.1 (agent, shell, editor, viewer; no settings pane in the
 | **Subagent** | A read-only replay of one subagent's transcript (§5) |
 | **Build** | The task's `wi run` output and run history (§6) |
 
-**Viewer, shell and editor panes** (agreed with the user on 2026-12-28; milestone 3. Of these, only
-reading a file from the sidebar is built, below):
+**Viewer, shell and editor panes** (agreed with the user on 2026-12-28; milestone 3. Of these, reading
+a file from the sidebar, below, and `x`, §4.2 "Closing", are built):
 
 - **Viewer (`v`):** the selected task's TASK.md or project's PROJECT.md, whether or not the task is
   open. It fills the main pane, renders the Markdown, scrolls with the usual keys and the wheel and
@@ -400,7 +400,7 @@ reading a file from the sidebar is built, below):
   `editor` setting, else `$VISUAL`, else `$EDITOR`, else `edit` on Windows and `vi` on macOS.
 - A shell or editor pane closes when its program ends. Claude's stays, showing `exited`.
 - **`x`** closes the focused pane, along with what its program started. On Claude's pane it closes the
-  whole session, and asks for a second `x` first.
+  whole session, and asks for a second `x` first (§4.2 "Closing").
 - Each task has one orchestrator for now: starting another agent (`n`) is milestone 5.
 
 **Reading from the sidebar** (settled when building it: `markdown`, `viewer`, `viewer_view`,
@@ -486,7 +486,8 @@ pane yet, so for now only tests see more than one.
   room aren't drawn, but the keys still reach them.
 - **Collapsed row:** `▸ name · title · status`, dim.
 - **Zoom** gives the focused pane the main area, not the sidebar or the subagent column. The rows are
-  hidden too, and its title says `zoomed`. It lasts until `z`, or until a pane is opened, and each
+  hidden too, and its title says `zoomed`. It lasts until `z`, until a pane is opened, or until it is
+  closed or the only one left, and each
   workspace has its own. With a single pane, or the focus on the sidebar or a subagent, `z` only shows
   a notice.
 - **Sizes:** each open pane's PTY gets the size it is drawn at, once per change, just before that
@@ -512,12 +513,66 @@ selection and scrollback, and the panes beside it (above); the mode and the noti
 - **Opening** one puts it after the others and shows it (a task's: §4.3 "Opening a task"). If the command can't be started, or the
   folder doesn't exist (`portable-pty` would silently use the home folder), nothing changes.
 - **Closing** one kills its process off the UI thread; the numbers of those after it move down. If
-  it was shown, the one after it is shown, else the one before. Once the last one is
-  closed, `wi` stays open with the sidebar and an empty main pane (decided with the user on
-  2026-12-28; not built: `App::close_workspace` still refuses the last one). Nothing in the UI
-  closes one yet.
-- A process that exits by itself leaves its pane, showing `exited`.
-- **Quitting** kills all of them at once and waits at most 2 s in total.
+  it was shown, the one after it is shown, else the one before ("Closing", below).
+- A Claude that exits by itself leaves its pane, showing `exited`.
+- **Quitting** ends all of them at once, with what they started, and waits at most 2 s in total.
+
+**Closing** (milestone 3, step 3; `app::closing`). `x` in COMMAND closes the focused pane; on Claude's
+pane, the whole session: its workspace with the panes beside it. Settled when building it:
+
+- **A pane beside Claude's** closes at once, without asking. The focus falls to the pane focused before
+  it. A drag or selection in it ends, copying nothing. The mode stays as it is.
+- **It closes by itself** when its program ends, whatever the exit code and also in the background. In
+  INSERT, typing then goes to the pane the focus falls to.
+- **A session asks first:** a notice says what would end (`x again closes “name”, ending Claude and 1 pane
+  beside it`), and another `x` does it. That counts from 0.5 s after the last one, so a held key or a
+  double press doesn't, and only while the notice shows, 5 s. Any other key, a click, the wheel or a
+  paste takes the warning back. Moving the mouse, a bare Shift, Ctrl or Alt and what programs do
+  don't, but a double tap of Ctrl does.
+- **Without asking** if nothing runs in it any more: Claude has exited, and so has every pane beside it.
+- **In the sidebar** `x` closes the session of the selected task or agent in the same way, shown or not,
+  and the sidebar stays focused. On anything else a notice says why it does nothing.
+- **On a subagent** it only gives a notice: a subagent has no process of its own.
+- **A task being started again** (§4.3) isn't closed until it has started; a notice says so.
+- **Its conversation** isn't deleted. But opening a closed task starts a new one; the old one can be
+  taken up with Claude's `/resume`.
+- **The task's lock** goes once Claude is gone (§3.4), so the task can be opened again at once.
+
+**Without a session** (decided with the user on 2026-12-28) `wi` goes on with the sidebar, an empty main
+area that says how to open a task, and an empty subagent column, all at the same places as before.
+
+- The mode is COMMAND and the sidebar has the focus. There is nothing to type into, so `i`, `Esc`,
+  `Ctrl-a` and a double tap of Ctrl only say so, and `l` stays in the sidebar. Clicks and the wheel on
+  the empty areas do nothing; a paste is dropped with its usual notice.
+- The preview, the viewer, the form, opening tasks and quitting work as always. A task that is ready while
+  a file is being read starts behind it, with the notice for the background.
+- The status line has no session id, and its hints are the sidebar's, without `x` and INSERT.
+- `wi` still starts with a session of its own (§4.3).
+
+**Ending what a program started** (`platform::descendants`; `x`, a pane closing itself, starting Claude
+again in the place of an exited one, and quitting). All off the UI thread. What was made to outlive the
+program is left alone, since Claude Code has a background service that sessions in other terminals
+share, and a shell may start anything.
+
+- **Windows:** a job object, which the program is put in right after it is created. All in it is ended,
+  except what has a visible window, and what that started: a browser opened by following a link, or an
+  editor started from a shell, would otherwise go too, with the user's work. `start cmd` and the like
+  should count as having no window where Windows Terminal is the default (not tried). A program that has only
+  just started and shows no window yet is ended.
+  - The job allows breakaway: a program that asks to be outside it is, and stays. Without that, asking
+    makes the start fail.
+  - The gap between creating the program and putting it in the job: ConPTY doesn't let the program run
+    before its cursor query is answered (§2.1), which `wi` does only afterwards. So nothing is known to
+    get away; that this holds for every version of Windows isn't verified.
+- **macOS:** everything in the session (`setsid`) that the program leads. SIGHUP, up to 250 ms to tidy
+  up, then SIGKILL, also for programs started with `nohup`. What has a session of its own isn't found:
+  that is how programs detach, but also how Claude Code runs its commands there, so ending those is
+  up to Claude when it gets SIGHUP.
+- **Claude Code's background service** (2.1.358, checked on Windows on 2026-12-30): `claude --bg` in a pane
+  has it started through WMI, so it is never in the pane's job. It and its session went on when the pane
+  was closed, and the Claude in the pane ended. Not checked: `←` and `/background` in a running session,
+  commands that such a session took along, and macOS.
+- **`wi` crashing** ends no more than before: the terminals close, and what doesn't depend on them stays.
 
 ### 4.3 Sidebar
 
@@ -536,6 +591,7 @@ Settled when building it (`sidebar`, `sidebar_view`, `app::sidebar`; milestone 2
   (also a task that isn't open), and a task being opened has `◌`; the workspace in the main pane has `◀` after its name. `!` and
   `✓ all done` wait for attention flags (milestone 5). Long names are cut with `…`. Projects start
   unfolded, and folding lasts until `wi` quits.
+- **`x`:** closes the session of the selected task or agent (§4.2 "Closing").
 - **Selection:** follows its project or task by id (by file while it has none) through tracker
   changes. If it goes, the one now at that place is selected; a task moved into a folded project
   selects the project. The first time the sidebar is focused it selects the workspace shown.
@@ -606,6 +662,7 @@ and in INSERT they are typed as usual):
 | `h` / `l` | Focus the pane to the left / right: sidebar, the panes of the main area, subagent column |
 | `j` / `k` | Next / previous within the focused column, wrapping: sidebar entries, or subagents as `s` / `S` (column order, collapsed rows included). In the main area, the pane below / above |
 | `z` | Zoom the focused pane of the main area, and back (§4.2) |
+| `x` | Close the focused pane, or on Claude's pane and in the sidebar the session, after a second `x` (§4.2) |
 | `Ctrl-d` / `Ctrl-u` | Scroll the focused pane half its height down / up. In the sidebar, move the selection that far |
 | `g` / `G` | The focused pane's top / back to following the latest output. In the sidebar, the first / last entry |
 | `⏎` | In the sidebar, fold a project, or show or open a task (§4.3) |
@@ -636,11 +693,10 @@ and in INSERT they are typed as usual):
   full-screen program may use those keys for something else, so there these do nothing (agreed with
   the user on 2026-12-30).
 - The letters count only without Ctrl or Alt, and `d` / `u` only with Ctrl alone (not AltGr).
-- The status line's COMMAND hints list `q quit`, `N new task`, the mode keys, `hjkl` and
+- The status line's COMMAND hints list `q quit`, `x close`, `N new`, `i insert`, `hjkl` and
   scrolling first, since a narrow window cuts the end. With several panes in the main area `z zoom` is
-  among them, and `N new task` is `N new`, so that they still fit in 80 columns. While the sidebar is
-  focused they give
-  `⏎ open/fold`, `v read` and `g/G jump`; while the viewer or its list is open, its own keys
+  among them, and `N new` comes after scrolling, so that they still fit in 80 columns. While the sidebar
+  is focused they give `x close`, `N new task`, `⏎ open/fold`, `v read` and `g/G jump`; while the viewer or its list is open, its own keys
   (§4.1). In COMMAND the session id is shown only in a window of 104 columns or more, so that in a
   narrower one the hints have the whole line.
 - While the viewer is open it is the focused pane (§4.1 "Reading from the sidebar").
@@ -748,8 +804,8 @@ feeds it before the usual key handling. Settled when building it:
   the first time this is known the notice `Double-tap Ctrl unavailable (<why>): Ctrl-a for
   COMMAND` shows (once per run).
 - **Key hints:** while it is available (or not yet known) the status line shows `Ctrl Ctrl /
-  Ctrl-a command` in INSERT and `i/Esc/Ctrl Ctrl insert` in COMMAND; otherwise only `Ctrl-a` and
-  `i/Esc`.
+  Ctrl-a command` in INSERT and `i/Ctrl Ctrl insert` in COMMAND; otherwise only `Ctrl-a` and
+  `i`. `Esc` does what `i` does, but isn't in the hints.
 - **Times** are when `wi` handles each event (neither console records nor crossterm events carry
   a timestamp), so events queued during a stall longer than the gesture look closer together than
   they were. Frames take far less than 350 ms, so this is accepted.
