@@ -3,11 +3,11 @@
 ## Metadata
 
 - **Agent:** Claude Code (Opus 5.6)
-- **Timestamp:** 2026-12-29
-- **Branch:** `m3/tiling` (not pushed), from `main`.
+- **Timestamp:** 2026-12-30
+- **Branch:** `m3/claude-scroll`, from `main`.
 - **Status:** milestones 1 and 2 are merged. Milestone 3 (shell, viewer and editor panes) has an
-  agreed plan, `docs/plans/milestone-3.md`. Steps 0 and 1 are merged and hand-tested; step 2, several
-  panes in a workspace, is on this branch, to be reviewed and tested by hand.
+  agreed plan, `docs/plans/milestone-3.md`. Steps 0 to 2 are merged and hand-tested. This branch
+  makes the scroll keys work on a full-screen Claude, to be tested by hand; step 3 follows.
 
 ## Objective
 
@@ -151,7 +151,7 @@ The user runs real work in `wi`, several instances at once. How they will share 
 settled in SPEC §3.4.
 
 **Installed binary** (`~/.cargo/bin`): `wi.exe` is `755d10b` (PR 4). `wi-next.exe` is
-`ef4b671` (milestone 2 complete). `cargo install` can't replace a running `wi.exe`; `cargo build` is
+`004ce0c` (milestone 3, step 2). After each merge to `main`, whichever isn't running is updated. `cargo install` can't replace a running `wi.exe`; `cargo build` is
 fine, and `cargo run --bin wi` tests a branch without installing it.
 
 1. **Following session changes:** done (`/clear`, `/resume`, `wi --resume <id>`).
@@ -184,9 +184,12 @@ fine, and `cargo run --bin wi` tests a branch without installing it.
      https://github.com/wolfclostermann/wolf-ide/pull/17) and **step 1** (`v` in the sidebar,
      https://github.com/wolfclostermann/wolf-ide/pull/18) are merged and hand-tested. Line breaks in
      Markdown follow standard Markdown: the user's decision.
-   - **Step 2** (several panes, SPEC §4.2 "Tiling the main area") is on `m3/tiling`. Nothing in the UI
-     opens a second pane yet, so by hand only one pane can be tested: nothing may have changed except
-     that `z` shows a notice.
+   - **Step 2** (several panes, SPEC §4.2 "Tiling the main area") is merged
+     (https://github.com/wolfclostermann/wolf-ide/pull/19) and hand-tested. Nothing in the UI opens a
+     second pane yet, so by hand only one pane could be tested.
+   - **Scroll keys on a full-screen Claude** (SPEC §4.4 "Full screen"): the user runs Claude with
+     `"tui": "fullscreen"`, where `Ctrl-u`, `Ctrl-d`, `g` and `G` did nothing in its pane. They now
+     send Claude's own keys.
    - **Next: step 3** (`x` and `wi` without a session), then 4 to 6.
 
 ## What steps 3 to 6 need from step 2

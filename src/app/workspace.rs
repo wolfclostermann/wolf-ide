@@ -12,7 +12,7 @@ use std::thread::JoinHandle;
 use std::time::{Instant, SystemTime};
 
 use anyhow::{Context, Result, anyhow, ensure};
-use ratatui::crossterm::event::{KeyEvent, MouseEvent, MouseEventKind};
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
 use ratatui::layout::Rect;
 use uuid::Uuid;
 
@@ -46,6 +46,19 @@ pub enum Scroll {
     Top,
     /// Back to following the latest output.
     Follow,
+}
+
+impl Scroll {
+    /// The key that scrolls a full-screen Claude Code's conversation like this (its defaults).
+    fn claude_key(self) -> KeyEvent {
+        let (code, modifiers) = match self {
+            Scroll::HalfUp => (KeyCode::PageUp, KeyModifiers::NONE),
+            Scroll::HalfDown => (KeyCode::PageDown, KeyModifiers::NONE),
+            Scroll::Top => (KeyCode::Home, KeyModifiers::CONTROL),
+            Scroll::Follow => (KeyCode::End, KeyModifiers::CONTROL),
+        };
+        KeyEvent::new(code, modifiers)
+    }
 }
 
 /// What a mouse event in a workspace asks of the app.
@@ -470,7 +483,8 @@ impl Workspace {
     }
 
     /// `Ctrl-d`, `Ctrl-u`, `g`, `G`: scroll the focused pane, with the panes in `areas` at
-    /// `now`. Nothing is ever sent to the program.
+    /// `now`. A full-screen Claude keeps its history to itself, so it is sent its own keys for
+    /// this; no other program is ever sent anything.
     pub fn scroll_focused(&mut self, scroll: Scroll, areas: &ui::Areas, now: SystemTime) {
         // A pane holds still while a selection is dragged, as it does for the wheel.
         if self.mouse.selecting().is_some() {
@@ -479,6 +493,10 @@ impl Workspace {
         let half = |height: u16| (height as isize / 2).max(1);
         let Some(id) = self.column.focused().map(str::to_owned) else {
             let pane = self.focused_pane();
+            if pane.id() == self.panes[0].id() && pane.full_screen() {
+                self.type_key(&scroll.claude_key());
+                return;
+            }
             let tiles = self.tiles(areas);
             let tile = tiles.iter().find(|t| t.id == pane.id());
             if tile.is_some_and(|t| pane.scroll(scroll, t.inner().height)) {
@@ -817,6 +835,19 @@ mod tests {
 
     /// After `/clear` the column shows the new session's subagents, not the old one's, and the
     /// status line its id (SPEC §7.3).
+    #[test]
+    fn scrolling_a_full_screen_claude_sends_its_default_keys() {
+        for (scroll, bytes) in [
+            (Scroll::HalfUp, "\x1b[5~"),
+            (Scroll::HalfDown, "\x1b[6~"),
+            (Scroll::Top, "\x1b[1;5H"),
+            (Scroll::Follow, "\x1b[1;5F"),
+        ] {
+            let sent = crate::keys::encode_key(&scroll.claude_key(), false);
+            assert_eq!(sent, bytes.as_bytes(), "{scroll:?}");
+        }
+    }
+
     #[test]
     fn a_reported_session_change_replaces_the_column() {
         let root = std::env::temp_dir().join(format!("wi-test-follow-{}", Uuid::new_v4()));
