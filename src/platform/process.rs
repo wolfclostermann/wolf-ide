@@ -106,47 +106,33 @@ fn collect(
 #[cfg(windows)]
 mod tree {
     use std::io;
-    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use std::os::windows::io::AsRawHandle;
     use std::os::windows::process::CommandExt;
     use std::process::{Child, Command};
 
-    use windows_sys::Win32::System::JobObjects::{
-        AssignProcessToJobObject, CreateJobObjectW, TerminateJobObject,
-    };
     use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 
+    use crate::platform::job::Job;
+
     /// The job the program and everything it starts are in. Closing the handle doesn't end them.
-    pub struct Tree(OwnedHandle);
+    pub struct Tree(Job);
 
     /// The program is put in its job right after it was created, long before it has loaded and can
     /// start anything. (Creating it suspended would leave no gap at all, but if `wi` quits before
     /// resuming it, it stays suspended for ever. Creating it in the job needs an unstable std API.)
     pub fn spawn(command: &mut Command) -> io::Result<(Child, Tree)> {
-        let job = job()?;
+        let job = Job::new()?;
         let child = command.creation_flags(CREATE_NO_WINDOW).spawn()?;
         // Fails if the program has ended already. Otherwise `kill` still ends the program itself.
-        // SAFETY: both handles are open.
-        unsafe { AssignProcessToJobObject(job.as_raw_handle(), child.as_raw_handle()) };
+        let _ = job.assign(child.as_raw_handle());
         Ok((child, Tree(job)))
     }
 
     impl Tree {
         pub fn kill(&self, child: &mut Child) {
-            // SAFETY: the job handle is open.
-            unsafe { TerminateJobObject(self.0.as_raw_handle(), 1) };
+            self.0.terminate();
             // In case it isn't in the job; harmless if it has ended.
             let _ = child.kill();
-        }
-    }
-
-    fn job() -> io::Result<OwnedHandle> {
-        // SAFETY: no attributes and no name are allowed; the handle is checked, then owned.
-        unsafe {
-            let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
-            if job.is_null() {
-                return Err(io::Error::last_os_error());
-            }
-            Ok(OwnedHandle::from_raw_handle(job))
         }
     }
 }

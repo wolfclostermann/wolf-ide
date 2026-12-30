@@ -7,8 +7,8 @@
 //!   next read once the references are gone.
 //! - a **writer** that owns the PTY input, fed over a channel, so a child that stops reading its
 //!   input can't stall the UI. It exits when the `Term` drops the sender.
-//! - on drop, a short-lived **reaper** that kills the child, waits for it and only then closes the
-//!   PTY (closing a ConPTY can block).
+//! - on drop, a short-lived **reaper** that ends the child and what it started
+//!   ([`Descendants`]), waits for it and only then closes the PTY (closing a ConPTY can block).
 //!
 //! Exit is noticed in two ways: the reader's EOF (Unix, once the slave side is closed) and
 //! [`Term::poll_exit`], called every tick (ConPTY gives no EOF until the pseudoconsole is closed).
@@ -22,6 +22,8 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow};
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
+
+use crate::platform::descendants::Descendants;
 
 /// Output within this long counts as Working (clanker-wrangler §4.3).
 pub const WORKING_WINDOW: Duration = Duration::from_millis(1500);
@@ -164,6 +166,7 @@ impl Size {
 /// The parts that must outlive the `Term` long enough to be shut down off the UI thread.
 struct Process {
     child: Box<dyn Child + Send + Sync>,
+    descendants: Descendants,
     master: Box<dyn MasterPty + Send>,
 }
 
@@ -217,6 +220,9 @@ impl Term {
             .slave
             .spawn_command(cmd)
             .with_context(|| format!("starting {program}"))?;
+        // At once, and on Windows before anything answers the query below that the console makes
+        // before it lets the child run: until then it can't have started anything.
+        let descendants = Descendants::of(&*child);
         // The child has its own handle to the slave; holding ours would keep the PTY open.
         drop(pair.slave);
 
@@ -246,6 +252,7 @@ impl Term {
             size,
             process: Some(Process {
                 child,
+                descendants,
                 master: pair.master,
             }),
             #[cfg(test)]
@@ -355,8 +362,9 @@ impl Term {
         std::mem::take(&mut self.parser().callbacks_mut().bell)
     }
 
-    /// Kill the child and close the PTY on a background thread. Join the handle to be sure the
-    /// child is gone (e.g. before the app exits); dropping a `Term` does the same detached.
+    /// End the child with what it started, also if it has exited itself, and close the PTY, on a
+    /// background thread. Join the handle to be sure they are gone (e.g. before the app exits);
+    /// dropping a `Term` does the same detached.
     /// `until_gone` is dropped once the child is gone.
     pub fn close(mut self, until_gone: impl Send + 'static) -> Option<JoinHandle<()>> {
         self.process.take().and_then(|p| reap(p, until_gone))
@@ -371,18 +379,17 @@ impl Drop for Term {
     }
 }
 
-/// Kill, wait (no zombies), then close the PTY, all off the calling thread.
+/// End all, wait (no zombies), then close the PTY, all off the calling thread.
 fn reap(p: Process, until_gone: impl Send + 'static) -> Option<JoinHandle<()>> {
-    let Process { mut child, master } = p;
+    let Process {
+        mut child,
+        descendants,
+        master,
+    } = p;
     thread::Builder::new()
         .name("pty-reaper".into())
         .spawn(move || {
-            // Unix: SIGHUP, up to 200 ms grace, SIGKILL. Windows: TerminateProcess.
-            if !matches!(child.try_wait(), Ok(Some(_))) {
-                let _ = child.kill();
-            }
-            let _ = child.wait();
-            drop(until_gone);
+            descendants.end(&mut *child, until_gone);
             drop(master);
         })
         .ok()
@@ -444,6 +451,9 @@ fn spawn_writer(mut writer: Box<dyn Write + Send>) -> Result<Sender<Vec<u8>>> {
         .context("starting the PTY writer thread")?;
     Ok(tx)
 }
+
+#[cfg(test)]
+pub mod tree_tests;
 
 #[cfg(test)]
 mod tests {
