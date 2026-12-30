@@ -20,12 +20,12 @@ fn dim() -> Style {
 }
 
 /// Draw the sidebar. `focused` says it gets the keys, in COMMAND or (`command` false) once back
-/// in it; `shown` is the workspace in the main pane.
+/// in it; `shown` is the workspace in the main pane, if any.
 pub fn draw(
     frame: &mut Frame,
     sidebar: &Sidebar,
     area: Rect,
-    shown: WorkspaceId,
+    shown: Option<WorkspaceId>,
     focused: bool,
     command: bool,
 ) {
@@ -45,7 +45,7 @@ pub fn draw(
     let width = usize::from(inner.width);
     let rows = sidebar.rows().iter().enumerate().skip(sidebar.top());
     for ((i, row), y) in rows.zip(inner.top()..inner.bottom()) {
-        let mut line = row_line(row, row.workspace == Some(shown), width);
+        let mut line = row_line(row, shown.is_some() && row.workspace == shown, width);
         if focused && sidebar.selected() == Some(i) {
             let mut style = Style::new().add_modifier(Modifier::REVERSED);
             if command {
@@ -203,7 +203,7 @@ mod tests {
         sidebar.toggle_fold();
         let mut terminal = Terminal::new(TestBackend::new(24, 10)).unwrap();
         terminal
-            .draw(|f| draw(f, &sidebar, f.area(), WorkspaceId(0), true, true))
+            .draw(|f| draw(f, &sidebar, f.area(), Some(WorkspaceId(0)), true, true))
             .unwrap();
         assert_eq!(
             screen(&terminal),

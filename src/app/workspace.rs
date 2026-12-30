@@ -70,6 +70,14 @@ pub enum Effect {
     Copy(String),
 }
 
+/// A pane that was closed.
+pub struct Closed {
+    /// Finishes once its program is gone; `None` if it had none.
+    pub reaper: Option<JoinHandle<()>>,
+    /// A mouse button was down on it: the rest of that drag belongs to nobody.
+    pub held: bool,
+}
+
 /// What a workspace starts with.
 pub struct Start<'a> {
     pub cwd: &'a Path,
@@ -346,6 +354,46 @@ impl Workspace {
         self.zoomed = false;
         self.view_seq += 1;
         Ok(slot.id)
+    }
+
+    /// Close pane `id`, ending its program and what that started. The focus falls to the one
+    /// focused before it. `None` for the orchestrator's: that goes with the workspace.
+    pub fn close_pane(&mut self, id: PaneId) -> Option<Closed> {
+        let index = self.panes.iter().position(|p| p.id() == id)?;
+        if index == 0 {
+            return None;
+        }
+        let mut held = false;
+        if self.mouse.pane() == Some(id) {
+            held = self.on_hidden();
+            self.mouse.clear_selection();
+        }
+        // One zoomed stays so, while there is another to zoom it over.
+        if self.focused_pane().id() == id || self.panes.len() == 2 {
+            self.zoomed = false;
+        }
+        let reaper = self.panes.remove(index).close(());
+        // Until the next frame, nothing is where it was drawn.
+        self.drawn.clear();
+        self.view_seq += 1;
+        Some(Closed { reaper, held })
+    }
+
+    /// Close the panes beside the orchestrator's whose program has ended.
+    pub fn close_ended(&mut self) -> Vec<Closed> {
+        let ended = |p: &&Pane| p.term().is_some_and(|t| t.status() == Status::Exited);
+        let beside = self.panes.iter().skip(1);
+        let ids: Vec<PaneId> = beside.filter(ended).map(Pane::id).collect();
+        ids.into_iter()
+            .filter_map(|id| self.close_pane(id))
+            .collect()
+    }
+
+    /// Whether the orchestrator runs, and in how many panes beside it a program does.
+    pub fn running(&self) -> (bool, usize) {
+        let runs = |p: &Pane| p.term().is_some_and(|t| t.status() != Status::Exited);
+        let others = self.panes.iter().skip(1).filter(|p| runs(p)).count();
+        (runs(&self.panes[0]), others)
     }
 
     /// The size that the orchestrator taking the place of this one's gets in `areas`, `focused` or
@@ -793,7 +841,7 @@ impl Workspace {
         None
     }
 
-    /// Kill every program off the UI thread; the returned handles finish once they are gone. Only
+    /// End every program, with what it started, off the UI thread; the returned handles finish once they are gone. Only
     /// once the orchestrator is may another instance have the task.
     pub fn close(self) -> Vec<JoinHandle<()>> {
         let mut lock = self.lock;

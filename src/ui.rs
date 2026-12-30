@@ -12,11 +12,12 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, Paragraph};
 use tui_term::widget::{Cursor, PseudoTerminal};
 
-use crate::app::{App, Content, Mode, Pane};
+use crate::app::{App, Content, Mode, Pane, Workspace};
 use crate::form_view;
 use crate::mouse;
 use crate::selection::Selection;
 use crate::sidebar_view;
+use crate::subagent::Column;
 use crate::subagent_view;
 use crate::term::{Size, Status, Term};
 use crate::viewer::{Page, Viewer};
@@ -26,6 +27,11 @@ use crate::viewer_view;
 const MIN_PANES_WIDTH: u16 = 80;
 /// The narrowest window where the session id is drawn over the end of the COMMAND hints.
 const SESSION_WIDTH: u16 = 104;
+/// What the main area says while no session is open.
+const NO_SESSION: [&str; 2] = [
+    "No session is open.",
+    "⏎ on a task in the sidebar opens it, N makes a new one, q quits.",
+];
 /// The most rows a long notice takes.
 const NOTICE_ROWS: u16 = 8;
 
@@ -110,26 +116,33 @@ fn pane_block() -> Block<'static> {
 }
 
 pub fn draw(frame: &mut Frame, app: &App, areas: &Areas, now: SystemTime) {
-    for tile in app.shown().tiles(areas) {
-        if let Some(pane) = app.shown().pane(tile.id) {
-            if tile.open {
-                draw_pane(frame, app, pane, tile.area);
-            } else {
-                frame.render_widget(Paragraph::new(row_line(pane)), tile.area);
+    let command = app.mode() == Mode::Command;
+    // Beside the sidebar, where that lies over the pane.
+    let left = areas.sidebar.right().max(areas.main.x);
+    let area = Rect {
+        x: left,
+        width: areas.main.right().saturating_sub(left),
+        ..areas.main
+    };
+    if let Some(workspace) = app.current() {
+        for tile in workspace.tiles(areas) {
+            if let Some(pane) = workspace.pane(tile.id) {
+                if tile.open {
+                    draw_pane(frame, app, workspace, pane, tile.area);
+                } else {
+                    frame.render_widget(Paragraph::new(row_line(pane)), tile.area);
+                }
             }
         }
+        subagent_view::draw(frame, workspace.column(), areas.subagents, now, command);
+    } else {
+        draw_no_session(frame, area);
+        // Its frame stays, so that opening a task moves nothing.
+        let none = Column::new(Default::default());
+        subagent_view::draw(frame, &none, areas.subagents, now, command);
     }
-    let command = app.mode() == Mode::Command;
-    subagent_view::draw(frame, app.shown().column(), areas.subagents, now, command);
     let preview = app.preview();
     if let Some((project, task)) = preview {
-        // Beside the sidebar, where that lies over the pane.
-        let left = areas.sidebar.right().max(areas.main.x);
-        let area = Rect {
-            x: left,
-            width: areas.main.right().saturating_sub(left),
-            ..areas.main
-        };
         sidebar_view::draw_preview(frame, project, task, area);
     }
     if let Some(viewer) = app.viewer() {
@@ -138,11 +151,12 @@ pub fn draw(frame: &mut Frame, app: &App, areas: &Areas, now: SystemTime) {
     let covered = preview.is_some() || app.viewer().is_some();
     let at = Instant::now();
     if app.form().is_none()
-        && let Some((area, selection)) = app.shown().selection()
+        && let Some(workspace) = app.current()
+        && let Some((area, selection)) = workspace.selection()
         // Not over the preview or the viewer, which cover the main pane's cells.
         && !(covered && area.intersects(areas.main))
     {
-        if app.shown().flashing(at) {
+        if workspace.flashing(at) {
             flash(frame.buffer_mut(), area, &selection);
         } else {
             highlight(frame.buffer_mut(), area, &selection);
@@ -153,7 +167,7 @@ pub fn draw(frame: &mut Frame, app: &App, areas: &Areas, now: SystemTime) {
         frame,
         app.sidebar(),
         areas.sidebar,
-        app.shown().id(),
+        app.current().map(Workspace::id),
         app.sidebar_focused(),
         command,
     );
@@ -234,8 +248,19 @@ fn row_line(pane: &Pane) -> Line<'static> {
     Line::from(line).dark_gray()
 }
 
-fn draw_pane(frame: &mut Frame, app: &App, pane: &Pane, area: Rect) {
-    let workspace = app.shown();
+/// The main area while no session is open.
+fn draw_no_session(frame: &mut Frame, area: Rect) {
+    let block = pane_block().border_style(Style::new().fg(Color::DarkGray));
+    let width = usize::from(block.inner(area).width);
+    let lines: Vec<Line> = NO_SESSION
+        .iter()
+        .flat_map(|text| subagent_view::wrap(text, width))
+        .map(|line| Line::raw(line).dark_gray())
+        .collect();
+    frame.render_widget(Paragraph::new(lines).block(block), area);
+}
+
+fn draw_pane(frame: &mut Frame, app: &App, workspace: &Workspace, pane: &Pane, area: Rect) {
     let focused = workspace.focused_pane().id() == pane.id();
     let mut title = title_spans(pane);
     let mut note = |text: String| {
@@ -295,20 +320,24 @@ fn draw_status_line(frame: &mut Frame, app: &App, area: Rect, now: Instant) {
         Mode::Command => (
             Span::styled(" COMMAND ", Style::new().black().on_yellow()),
             if tap {
-                "  q quit · N new task · i/Esc/Ctrl Ctrl insert · hjkl move · ^d/^u g/G scroll · s/S subagent · f full/messages · Ctrl-a send Ctrl-a"
+                "  q quit · x close · N new · i/Ctrl Ctrl insert · hjkl move · ^d/^u g/G scroll · s/S subagent · f full/messages · Ctrl-a send Ctrl-a"
             } else {
-                "  q quit · N new task · i/Esc insert · hjkl move · ^d/^u g/G scroll · s/S subagent · f full/messages · Ctrl-a send Ctrl-a"
+                "  q quit · x close · N new · i insert · hjkl move · ^d/^u g/G scroll · s/S subagent · f full/messages · Ctrl-a send Ctrl-a"
             },
         ),
     };
     let keys = match app.mode() {
         // What matters still fits in 80 columns.
-        Mode::Command if app.shown().pane_count() > 1 && !app.sidebar_focused() => &keys
-            .replace("N new task", "N new")
-            .replace("hjkl move", "hjkl move · z zoom"),
-        Mode::Command if app.sidebar_focused() => {
-            "  q quit · N new task · ⏎ open/fold · v read · i/Esc insert · hjkl move · ^d/^u g/G jump"
+        Mode::Command if app.current().is_none() => {
+            "  q quit · N new task · ⏎ open/fold · v read · j/k move · ^d/^u g/G jump"
         }
+        Mode::Command if app.sidebar_focused() => {
+            "  q quit · x close · N new task · ⏎ open/fold · v read · i insert · hjkl move · ^d/^u g/G jump"
+        }
+        Mode::Command if app.current().is_some_and(|w| w.pane_count() > 1) => &keys
+            .replace(" · N new", "")
+            .replace("hjkl move", "hjkl move · z zoom")
+            .replace("scroll", "scroll · N new"),
         _ => keys,
     };
     let keys = match app.viewer().map(Viewer::page) {
@@ -338,13 +367,15 @@ fn draw_status_line(frame: &mut Frame, app: &App, area: Rect, now: Instant) {
         left.push_span(format!("  {opening} ·").yellow());
     }
     left.push_span(keys);
-    let session = app.shown().launch().session_id.to_string();
-    let right = Line::from(format!("session {} ", &session[..8]))
-        .dark_gray()
-        .right_aligned();
     frame.render_widget(Paragraph::new(left), area);
     // In a narrow window the hints need the room more (SPEC §4.4).
-    if app.mode() == Mode::Insert || area.width >= SESSION_WIDTH {
+    if let Some(workspace) = app.current()
+        && (app.mode() == Mode::Insert || area.width >= SESSION_WIDTH)
+    {
+        let session = workspace.launch().session_id.to_string();
+        let right = Line::from(format!("session {} ", &session[..8]))
+            .dark_gray()
+            .right_aligned();
         frame.render_widget(Paragraph::new(right), area);
     }
 }

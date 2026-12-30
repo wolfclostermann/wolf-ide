@@ -52,7 +52,7 @@ impl App {
         });
         self.form_count += 1;
         // A drag in progress ends here: the rest of it would be the form's.
-        self.ignore_drag |= self.shown_mut().on_hidden();
+        self.end_drag();
         self.double_tap.interrupt();
     }
 

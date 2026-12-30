@@ -233,7 +233,7 @@ fn n_in_insert_is_typed_and_the_hints_name_it() {
         let screen = Rect::new(0, 0, 80, 24);
         let shown = text(&draw(&mut app, screen));
         let status = shown.lines().last().unwrap();
-        for hint in ["q quit", "N new task", "insert"] {
+        for hint in ["q quit", "x close", "N new", "insert"] {
             assert!(status.contains(hint), "{status}");
         }
     }

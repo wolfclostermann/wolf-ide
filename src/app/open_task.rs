@@ -18,8 +18,8 @@ use crate::tracker::{self, Task};
 
 /// How long another `Enter` counts as the answer to a warning.
 const CONFIRM: Duration = Duration::from_secs(10);
-/// An `Enter` this soon after the last one is a held key or a double press, not an answer.
-const REPEAT: Duration = Duration::from_millis(500);
+/// An `Enter` (or `x`, for closing) this soon after the last one is a held key or a double press, not an answer.
+pub(super) const REPEAT: Duration = Duration::from_millis(500);
 /// How long to wait for the tracker to find a task whose folder was just renamed.
 const MOVED: Duration = Duration::from_secs(10);
 
@@ -34,7 +34,7 @@ pub(super) struct Opening {
     job: Job,
     lock: Option<TaskLock>,
     /// The workspace whose orchestrator has exited, which the new one takes the place of.
-    replaces: Option<WorkspaceId>,
+    pub(super) replaces: Option<WorkspaceId>,
     /// When the worktrees were ready.
     done: Option<Instant>,
 }
@@ -325,6 +325,8 @@ impl App {
     /// number if it isn't shown.
     fn place(&mut self, mut new: Workspace, replaces: Option<WorkspaceId>) -> Option<usize> {
         let may_show = self.may_show();
+        // With the main area to itself, but under what the user is reading.
+        let unseen = self.workspaces.is_empty() && !may_show;
         let old = replaces.and_then(|id| self.workspaces.iter().position(|w| w.id() == id));
         let index = match old {
             Some(index) => {
@@ -341,7 +343,7 @@ impl App {
                 let old = std::mem::replace(old, new);
                 self.closing.extend(old.close());
                 if was_shown {
-                    self.shown_mut().on_shown();
+                    self.workspaces[index].on_shown();
                 }
                 index
             }
@@ -356,7 +358,7 @@ impl App {
             self.sidebar_focused = false;
         }
         self.refresh_sidebar();
-        (index != self.shown).then_some(index + 1)
+        (index != self.shown || unseen).then_some(index + 1)
     }
 }
 

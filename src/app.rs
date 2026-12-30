@@ -2,6 +2,7 @@
 //! which one is shown, mode, every user action. Owns all UI state on the main thread. What belongs
 //! to one orchestrator is in [`workspace`].
 
+mod closing;
 mod form;
 mod mouse;
 mod open_task;
@@ -47,6 +48,7 @@ use workspace::{Effect, Scroll, Start};
 pub use workspace::{Workspace, WorkspaceId};
 
 const NOTHING_TO_ZOOM: &str = "z zooms one of several panes: this one has the main area to itself";
+const NOTHING_TO_TYPE_INTO: &str = "No session is open to type into: \u{23ce} on a task opens one";
 
 /// How long to wait for input before the next tick.
 const EVENT_POLL: Duration = Duration::from_millis(50);
@@ -71,9 +73,9 @@ pub enum Mode {
 /// changes (or once a second).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct FrameKey {
-    /// The workspace shown. The fields up to `flash` are its own: one in the background must not
+    /// The workspace shown, if any is open. The fields up to `flash` are its own: one in the background must not
     /// cause redraws.
-    pub workspace: WorkspaceId,
+    pub workspace: Option<WorkspaceId>,
     /// The panes drawn in its main area, collapsed ones included.
     pub panes: Vec<PaneKey>,
     /// Bumped when the subagent column changes (new transcript lines, focus, mode).
@@ -113,13 +115,14 @@ pub fn poll_due(since_last: Option<Duration>, fast: bool) -> bool {
 }
 
 pub struct App {
-    /// The open workspaces; `1`–`9` go by position. Never empty once [`App::new`] returns.
+    /// The open workspaces; `1`–`9` go by position. Once the last one is closed it is empty:
+    /// then the mode is COMMAND, and the sidebar is focused unless the viewer is open.
     workspaces: Vec<Workspace>,
-    /// Index of the workspace shown.
+    /// Index of the workspace shown; 0 without any.
     shown: usize,
     /// The number the next workspace's id gets.
     next_id: u64,
-    /// Killing the orchestrators of closed workspaces, until they are gone.
+    /// Ending the programs of closed panes and workspaces, until they are gone.
     closing: Vec<JoinHandle<()>>,
     mode: Mode,
     quit: bool,
@@ -161,6 +164,8 @@ pub struct App {
     opening_seq: u64,
     /// The task that a warning was given for, which another `Enter` opens anyway.
     confirm: Option<Confirm>,
+    /// The session that `x` was pressed on, which another `x` closes.
+    confirm_close: Option<closing::Confirm>,
 }
 
 impl App {
@@ -202,6 +207,7 @@ impl App {
             openings: Vec::new(),
             opening_seq: 0,
             confirm: None,
+            confirm_close: None,
         };
         app.open(cwd, launch, command_override)?;
         Ok(app)
@@ -245,51 +251,44 @@ impl App {
         self.close_viewer();
         self.leave_shown();
         self.shown = index;
-        self.shown_mut().on_shown();
+        if let Some(workspace) = self.current_mut() {
+            workspace.on_shown();
+        }
     }
 
     /// The workspace shown is about to go into the background, or away.
     fn leave_shown(&mut self) {
         // It wrote these while it was shown.
         self.forward_clipboard();
-        self.ignore_drag |= self.shown_mut().on_hidden();
+        self.end_drag();
     }
 
-    /// Close a workspace, killing its orchestrator in the background, and return whether it did.
-    /// If it was shown, the one after it is shown, else the one before. The last workspace stays:
-    /// what `wi` shows without one is not settled yet.
-    #[allow(dead_code)] // Only the tests close one until closing a pane has a key.
-    pub fn close_workspace(&mut self, id: WorkspaceId) -> bool {
-        let Some(index) = self.workspaces.iter().position(|w| w.id() == id) else {
-            return false;
-        };
-        if self.workspaces.len() == 1 {
-            return false;
+    /// A drag in progress in the workspace shown ends here: something else takes the mouse.
+    fn end_drag(&mut self) {
+        if let Some(workspace) = self.current_mut() {
+            let held = workspace.on_hidden();
+            self.ignore_drag |= held;
         }
-        let was_shown = index == self.shown;
-        if was_shown {
-            self.close_viewer();
-            self.leave_shown();
-        }
-        self.closing.extend(self.workspaces.remove(index).close());
-        if index < self.shown || self.shown == self.workspaces.len() {
-            self.shown -= 1;
-        }
-        if was_shown {
-            self.shown_mut().on_shown();
-            self.sidebar_focused = false;
-        }
-        self.refresh_sidebar();
-        true
     }
 
-    /// The workspace on the screen, which keys and the mouse go to.
+    /// The workspace on the screen, which keys and the mouse go to; `None` while none is open.
+    pub fn current(&self) -> Option<&Workspace> {
+        self.workspaces.get(self.shown)
+    }
+
+    fn current_mut(&mut self) -> Option<&mut Workspace> {
+        self.workspaces.get_mut(self.shown)
+    }
+
+    /// [`App::current`] where a test has one open.
+    #[cfg(test)]
     pub fn shown(&self) -> &Workspace {
-        &self.workspaces[self.shown]
+        self.current().expect("a workspace is open")
     }
 
+    #[cfg(test)]
     fn shown_mut(&mut self) -> &mut Workspace {
-        &mut self.workspaces[self.shown]
+        self.current_mut().expect("a workspace is open")
     }
 
     pub fn mode(&self) -> Mode {
@@ -317,6 +316,7 @@ impl App {
             }
         }
         self.forward_clipboard();
+        self.close_ended();
         self.closing.retain(|reaper| !reaper.is_finished());
         self.refresh_sidebar();
         self.poll_form(now);
@@ -333,7 +333,10 @@ impl App {
     /// Forward the clipboard writes of the panes on the screen to the real terminal
     /// (clanker-wrangler §3.3).
     fn forward_clipboard(&mut self) {
-        for (selector, data) in self.shown().take_clipboard(&self.areas) {
+        let Some(workspace) = self.current() else {
+            return;
+        };
+        for (selector, data) in workspace.take_clipboard(&self.areas) {
             if let Some(seq) = clipboard::forward(&selector, &data) {
                 self.to_terminal.extend(seq);
             }
@@ -383,13 +386,23 @@ impl App {
         self.bare_modifiers = support;
     }
 
-    fn toggle_mode(&mut self) {
-        self.mode = match self.mode {
-            Mode::Insert => Mode::Command,
-            Mode::Command => Mode::Insert,
-        };
-        if self.mode == Mode::Insert {
-            self.close_viewer();
+    fn toggle_mode(&mut self, now: Instant) {
+        self.cancel_close(now);
+        match self.mode {
+            Mode::Insert => self.mode = Mode::Command,
+            Mode::Command => {
+                self.close_viewer();
+                self.insert(now);
+            }
+        }
+    }
+
+    /// To INSERT, if there is a program to type into.
+    fn insert(&mut self, now: Instant) {
+        if self.current().is_some() {
+            self.mode = Mode::Insert;
+        } else {
+            self.notices.show(NOTHING_TO_TYPE_INTO, now);
         }
     }
 
@@ -399,15 +412,17 @@ impl App {
 
     /// The frame key for a frame drawn at `now`.
     pub fn frame_key_at(&self, now: Instant) -> FrameKey {
-        let workspace = self.shown();
+        let workspace = self.current();
         FrameKey {
-            workspace: workspace.id(),
+            workspace: workspace.map(Workspace::id),
             // Covered by the viewer, the panes don't redraw the screen.
-            panes: workspace.pane_keys(&self.areas, self.viewer.is_some()),
-            column_seq: workspace.column_seq(),
-            clocks: workspace.running_seconds(),
-            view_seq: workspace.view_seq(),
-            flash: workspace.flashing(now),
+            panes: workspace.map_or_else(Vec::new, |w| {
+                w.pane_keys(&self.areas, self.viewer.is_some())
+            }),
+            column_seq: workspace.map_or(0, Workspace::column_seq),
+            clocks: workspace.map_or(0, Workspace::running_seconds),
+            view_seq: workspace.map_or(0, Workspace::view_seq),
+            flash: workspace.is_some_and(|w| w.flashing(now)),
             mode: self.mode,
             double_tap: self.double_tap_enabled(),
             notice: self.notices.key(now),
@@ -427,7 +442,10 @@ impl App {
         let rows = areas.main.height.saturating_sub(2);
         self.sidebar.set_height(usize::from(rows));
         // The rest of a drag whose pane is gone from the screen is nobody's.
-        self.ignore_drag |= self.shown_mut().layout_frame(areas, now);
+        if let Some(workspace) = self.current_mut() {
+            let held = workspace.layout_frame(areas, now);
+            self.ignore_drag |= held;
+        }
         if let Some(viewer) = &mut self.viewer {
             let inner = areas.main_inner();
             viewer.set_size(usize::from(inner.width), usize::from(inner.height));
@@ -448,6 +466,7 @@ impl App {
             self.form_event(event, now);
             return;
         }
+        self.before_event(&event, now);
         match &event {
             Event::Key(_) | Event::Resize(..) => {}
             Event::Mouse(m) if m.kind == MouseEventKind::Moved => {}
@@ -459,13 +478,15 @@ impl App {
                 // The detector sees every key event, releases included (SPEC §4.4). A bare Ctrl
                 // encodes to nothing, so the taps themselves never reach the pane.
                 if self.double_tap_enabled() && self.double_tap.key(&key, now) {
-                    self.toggle_mode();
+                    self.toggle_mode(now);
                 } else if keys::is_press(&key) {
                     self.handle_key(key, now);
                 }
             }
             Event::Paste(text) if self.mode == Mode::Insert => {
-                self.shown_mut().paste(&text);
+                if let Some(workspace) = self.current_mut() {
+                    workspace.paste(&text);
+                }
             }
             // COMMAND-mode keys drive the UI, so a paste goes nowhere; say so (SPEC §4.4).
             Event::Paste(_) => self.notices.show("Paste ignored in COMMAND mode", now),
@@ -492,7 +513,10 @@ impl App {
     /// Let the shown workspace handle `ev`, with its main area `covered` by something else or not.
     fn pass_to_workspace(&mut self, ev: &MouseEvent, covered: bool, now: Instant) {
         let areas = self.areas;
-        for effect in self.shown_mut().handle_mouse(ev, &areas, covered, now) {
+        let Some(workspace) = self.current_mut() else {
+            return;
+        };
+        for effect in workspace.handle_mouse(ev, &areas, covered, now) {
             match effect {
                 Effect::Insert => {
                     self.mode = Mode::Insert;
@@ -507,9 +531,15 @@ impl App {
             }
         }
         // A click on a subagent took the focus.
-        if self.shown().column().focused().is_some() {
+        if self.in_column() {
             self.sidebar_focused = false;
         }
+    }
+
+    /// Whether a subagent of the workspace shown is focused, or would be but for the sidebar.
+    fn in_column(&self) -> bool {
+        self.current()
+            .is_some_and(|w| w.column().focused().is_some())
     }
 
     fn handle_key(&mut self, key: KeyEvent, now: Instant) {
@@ -517,8 +547,8 @@ impl App {
             Mode::Insert => {
                 if keys::is_command_key(&key) {
                     self.mode = Mode::Command;
-                } else {
-                    self.shown_mut().type_key(&key);
+                } else if let Some(workspace) = self.current_mut() {
+                    workspace.type_key(&key);
                 }
             }
             Mode::Command => {
@@ -527,10 +557,10 @@ impl App {
                     // when it was typed.
                     if self.viewer.is_some() {
                         self.close_viewer();
-                    } else {
-                        self.shown().focused_pane().write(vec![0x01]);
+                    } else if let Some(workspace) = self.current() {
+                        workspace.focused_pane().write(vec![0x01]);
                     }
-                    self.mode = Mode::Insert;
+                    self.insert(now);
                     return;
                 }
                 if self.viewer_key(key, now) {
@@ -543,29 +573,34 @@ impl App {
                     KeyCode::Char('q') => self.quit = true,
                     KeyCode::Char('N') if plain => self.open_form(),
                     KeyCode::Char('v') if plain => self.open_viewer(now),
-                    KeyCode::Char('i') | KeyCode::Esc => self.mode = Mode::Insert,
+                    KeyCode::Char('x') if plain => self.close_focused(now),
+                    KeyCode::Char('i') | KeyCode::Esc => self.insert(now),
                     KeyCode::Enter if self.sidebar_focused => self.activate(now),
                     KeyCode::Char('h') if plain && !self.sidebar_focused => {
-                        if self.shown().column().focused().is_some() {
-                            self.shown_mut().focus_main();
+                        if self.in_column() {
+                            self.focus_main();
                         } else if !self.move_focus(Direction::Left) {
                             self.focus_sidebar();
                         }
                     }
                     KeyCode::Char('l') if plain => {
                         if self.sidebar_focused {
-                            self.sidebar_focused = false;
-                        } else if self.shown().column().focused().is_none()
+                            // Without a session there is nothing else to focus.
+                            self.sidebar_focused = self.workspaces.is_empty();
+                        } else if !self.in_column()
                             && !self.move_focus(Direction::Right)
+                            && let Some(workspace) = self.current_mut()
                         {
-                            self.shown_mut().focus_column();
+                            workspace.focus_column();
                         }
                     }
                     KeyCode::Char(c @ ('j' | 'k')) if plain => {
                         if self.sidebar_focused {
                             self.sidebar.step(c == 'j');
-                        } else if self.shown().column().focused().is_some() {
-                            self.shown_mut().step_in_column(c == 'j');
+                        } else if self.in_column() {
+                            if let Some(workspace) = self.current_mut() {
+                                workspace.step_in_column(c == 'j');
+                            }
                         } else if c == 'j' {
                             self.move_focus(Direction::Down);
                         } else {
@@ -588,7 +623,9 @@ impl App {
                     KeyCode::Char('s') => self.step_subagent(Column::focus_next),
                     KeyCode::Char('S') => self.step_subagent(Column::focus_prev),
                     KeyCode::Char('f') => {
-                        self.shown_mut().change_column(|c| c.toggle_focused_mode());
+                        if let Some(workspace) = self.current_mut() {
+                            workspace.change_column(|c| c.toggle_focused_mode());
+                        }
                     }
                     KeyCode::Char(n @ '1'..='9') => {
                         let index = n as usize - '1' as usize;
@@ -603,26 +640,39 @@ impl App {
         }
     }
 
+    /// Leave the subagent column of the workspace shown for its main area.
+    fn focus_main(&mut self) {
+        if let Some(workspace) = self.current_mut() {
+            workspace.focus_main();
+        }
+    }
+
     /// Focus the pane that way in the main area; whether there is one.
     fn move_focus(&mut self, direction: Direction) -> bool {
         let areas = self.areas;
-        self.shown_mut().move_focus(direction, &areas)
+        self.current_mut()
+            .is_some_and(|w| w.move_focus(direction, &areas))
     }
 
     /// `z`: zoom the focused pane of the main area, or back.
     fn toggle_zoom(&mut self, now: Instant) {
-        let elsewhere = self.sidebar_focused || self.shown().column().focused().is_some();
-        if elsewhere {
-            self.notices.show("z zooms a pane of the main area", now);
-        } else if !self.shown_mut().toggle_zoom() {
-            self.notices.show(NOTHING_TO_ZOOM, now);
+        let elsewhere = self.sidebar_focused || self.in_column();
+        match self.current_mut() {
+            Some(workspace) if !elsewhere => {
+                if !workspace.toggle_zoom() {
+                    self.notices.show(NOTHING_TO_ZOOM, now);
+                }
+            }
+            _ => self.notices.show("z zooms a pane of the main area", now),
         }
     }
 
     /// `s` / `S`: focus a subagent, from wherever the focus is.
     fn step_subagent(&mut self, step: fn(&mut Column)) {
-        self.shown_mut().change_column(step);
-        if self.shown().column().focused().is_some() {
+        if let Some(workspace) = self.current_mut() {
+            workspace.change_column(step);
+        }
+        if self.in_column() {
             self.sidebar_focused = false;
         }
     }
@@ -630,12 +680,13 @@ impl App {
     /// Scroll the shown workspace's focused pane, where it was last drawn.
     fn scroll_focused(&mut self, scroll: Scroll) {
         let areas = self.areas;
-        self.shown_mut()
-            .scroll_focused(scroll, &areas, SystemTime::now());
+        if let Some(workspace) = self.current_mut() {
+            workspace.scroll_focused(scroll, &areas, SystemTime::now());
+        }
     }
 
-    /// Kill every orchestrator, all at once, and stop following the tracker. The returned handles,
-    /// including those of workspaces closed just before, finish once their process is gone. Tasks
+    /// End every program with what it started, all at once, and stop following the tracker. The returned handles,
+    /// including those of what was closed just before, finish once their processes are gone. Tasks
     /// being opened are given up: a git command under way still finishes (`git::Job`).
     pub fn close(self) -> Vec<JoinHandle<()>> {
         let mut closing = self.closing;
@@ -737,7 +788,7 @@ mod tests {
     fn key(seq: u64, status: Status) -> FrameKey {
         static PANE: std::sync::OnceLock<PaneId> = std::sync::OnceLock::new();
         FrameKey {
-            workspace: WorkspaceId(0),
+            workspace: Some(WorkspaceId(0)),
             panes: vec![PaneKey {
                 id: *PANE.get_or_init(PaneId::next),
                 output_seq: seq,
@@ -1357,8 +1408,8 @@ mod tests {
         finish(app);
     }
 
-    /// At 80 columns the hints have the whole status line in COMMAND: a new task, the mode, moving and
-    /// scrolling.
+    /// At 80 columns the hints have the whole status line in COMMAND: closing, a new task, the mode, moving
+    /// and scrolling.
     #[test]
     fn the_command_hints_that_matter_fit_in_80_columns() {
         use ratatui::Terminal;
@@ -1376,7 +1427,7 @@ mod tests {
         let line: String = (0..80).map(|x| buf[(x, 23)].symbol()).collect();
         assert!(
             line.starts_with(
-                " COMMAND   q quit · N new task · i/Esc insert · hjkl move · ^d/^u g/G scroll"
+                " COMMAND   q quit · x close · N new · i insert · hjkl move · ^d/^u g/G scroll"
             ),
             "{line}"
         );
@@ -1724,7 +1775,6 @@ mod tests {
             shows(app.shown().term(), "ping-456") && app.closing.is_empty()
         });
         assert_ne!(app.shown().term().status(), Status::Exited);
-        assert!(!app.close_workspace(second), "the only one stays");
 
         // The number belongs to the position, the id to the workspace.
         let fourth = open(&mut app);

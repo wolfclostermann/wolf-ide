@@ -7,7 +7,7 @@ use std::time::Instant;
 use ratatui::crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::{Position, Rect};
 
-use super::{App, Mode};
+use super::{App, Mode, Workspace};
 use crate::form::Choice;
 use crate::mouse::WHEEL_LINES;
 use crate::sidebar::{Kind, Open, Sidebar};
@@ -81,10 +81,11 @@ impl App {
 
     /// `h` from the main pane, or a click: the sidebar gets the COMMAND keys.
     pub(super) fn focus_sidebar(&mut self) {
-        self.shown_mut().focus_main();
+        self.focus_main();
         self.sidebar_focused = true;
-        let shown = self.shown().id();
-        self.sidebar.select_workspace_if_none(shown);
+        if let Some(shown) = self.current().map(Workspace::id) {
+            self.sidebar.select_workspace_if_none(shown);
+        }
     }
 
     /// `Enter` in the sidebar.
@@ -119,7 +120,7 @@ impl App {
         let areas = self.areas;
         let in_sidebar = areas.sidebar.contains(at);
         let in_preview = !in_sidebar && self.preview().is_some() && areas.main.contains(at);
-        if !(in_sidebar || in_preview) || self.shown().forwarding() {
+        if !(in_sidebar || in_preview) || self.current().is_some_and(Workspace::forwarding) {
             return false;
         }
         if !matches!(
@@ -141,7 +142,7 @@ impl App {
             }
             Down(MouseButton::Left) if in_sidebar => self.click_sidebar(ev),
             // As a click on the main pane: to it, and to INSERT.
-            Down(_) if in_preview => {
+            Down(_) if in_preview && self.current().is_some() => {
                 self.sidebar_focused = false;
                 self.mode = Mode::Insert;
             }

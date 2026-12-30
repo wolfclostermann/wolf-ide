@@ -654,3 +654,97 @@ fn starting_claude_again_keeps_the_panes_beside_it() {
     assert_eq!(app.shown().term().resized().0, 0);
     finish(app);
 }
+
+/// Press `x` on the selected or focused session, and again as an answer.
+fn x_twice(app: &mut App) {
+    let key = Event::Key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
+    let now = Instant::now();
+    app.handle_event_at(key.clone(), now);
+    app.handle_event_at(key, now + REPEAT);
+}
+
+/// Closing the last session, a task's: its lock goes, and it can be opened again at once.
+#[test]
+fn a_closed_task_lets_its_lock_go_and_opens_again() {
+    let f = Fixture::new(&[("sowing", &["web"])]);
+    let mut app = f.app();
+    app.close_workspace(app.shown().id());
+    assert!(app.current().is_none());
+    open(&mut app, "sowing");
+    opened(&mut app);
+    f.starts(1);
+    assert_eq!(app.shown().task(), Some("sowing"));
+    assert!(!app.sidebar_focused(), "it is shown and focused");
+    assert_eq!(f.files("data/open").len(), 1);
+
+    x_twice(&mut app);
+    assert!(app.current().is_none() && app.sidebar_focused());
+    assert!(app.preview().is_some(), "it is still selected");
+    // At once, so while the old Claude may still be ending.
+    enter_at(&mut app, Instant::now());
+    opened(&mut app);
+    f.starts(2);
+    let row = app.sidebar.selected_row().unwrap();
+    assert_eq!(row.workspace, Some(app.shown().id()));
+    assert_eq!(f.files("data/open").len(), 1);
+    let warned = notices(&app).iter().any(|n| n.contains("another wi"));
+    assert!(!warned, "{:?}", notices(&app));
+
+    x_twice(&mut app);
+    until(&mut app, "the lock to go", |app| app.closing.is_empty());
+    assert_eq!(f.files("data/open"), [""; 0]);
+    finish(app);
+}
+
+/// A task that is ready while a file is being read over the empty main area.
+#[test]
+fn a_task_opened_behind_the_viewer_is_there_afterwards() {
+    let f = Fixture::new(&[("sowing", &["web"])]);
+    f.hold("web");
+    let mut app = f.app();
+    app.close_workspace(app.shown().id());
+    open(&mut app, "sowing");
+    f.until_held(&mut app);
+    let key = |app: &mut App, c| {
+        app.handle_event(Event::Key(KeyEvent::new(
+            KeyCode::Char(c),
+            KeyModifiers::NONE,
+        )));
+    };
+    key(&mut app, 'x');
+    let warning = "Still opening \u{201c}sowing\u{201d}";
+    assert_eq!(app.notice(Instant::now()), Some(warning));
+    key(&mut app, 'v');
+    f.release();
+    opened(&mut app);
+    assert!(app.viewer().is_some());
+    let background = "Opened \u{201c}sowing\u{201d} in the background, as number 1";
+    let all = notices(&app);
+    assert!(all.iter().any(|n| n == background), "{all:?}");
+    key(&mut app, 'v');
+    assert!(app.sidebar_focused());
+    assert!(draw(&mut app).contains(" orchestrator "));
+    finish(app);
+}
+
+/// The new Claude is to have the old one's place and lock.
+#[test]
+fn a_task_being_started_again_is_not_closed() {
+    let f = Fixture::new(&[("sowing", &["web"])]);
+    let mut app = f.app();
+    open(&mut app, "sowing");
+    opened(&mut app);
+    f.starts(1);
+    exit(&mut app);
+    open(&mut app, "sowing");
+    if !app.openings.is_empty() {
+        let key = KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE);
+        app.handle_event(Event::Key(key));
+        let warning = "Still opening \u{201c}sowing\u{201d}";
+        assert_eq!(app.notice(Instant::now()), Some(warning));
+    }
+    opened(&mut app);
+    assert_eq!(app.workspaces.len(), 2);
+    assert_eq!(f.files("data/open").len(), 1);
+    finish(app);
+}
