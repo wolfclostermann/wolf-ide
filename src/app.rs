@@ -1269,26 +1269,6 @@ mod tests {
     }
 
     #[test]
-    fn scroll_keys_do_nothing_on_the_alternate_screen() {
-        let mut app = command_app();
-        app.shown()
-            .term()
-            .parser()
-            .process(b"\x1b[?1049h\x1b[Hfull screen");
-        let before = app.shown().term().parser().screen().contents();
-        let seq = app.shown().view_seq();
-        ctrl(&mut app, 'u');
-        ctrl(&mut app, 'd');
-        plain(&mut app, 'g');
-        plain(&mut app, 'G');
-        // An echoing program would show anything written to it.
-        std::thread::sleep(Duration::from_millis(300));
-        assert_eq!(app.shown().term().parser().screen().contents(), before);
-        assert_eq!(app.shown().view_seq(), seq);
-        finish(app);
-    }
-
-    #[test]
     fn a_pane_being_selected_in_holds_still() {
         let mut app = command_app();
         feed_lines(app.shown().term());

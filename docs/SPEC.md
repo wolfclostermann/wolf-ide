@@ -628,8 +628,13 @@ and in INSERT they are typed as usual):
   no subagents do nothing. Each workspace remembers its own; `/clear` and
   `/resume` forget it.
 - Scrolling is as with the wheel (below): the same positions and limits, and reaching the end
-  follows the latest output again. On the main pane's alternate screen, which has no scrollback,
-  these keys do nothing. While a selection is being dragged they do nothing either.
+  follows the latest output again. While a selection is being dragged these keys do nothing.
+- **Full screen** (the alternate screen, which has no scrollback): Claude Code's `fullscreen` mode
+  keeps the conversation's history itself, so its pane is sent Claude's own default keys:
+  `PgUp` / `PgDn` (half a screen) for `Ctrl-u` / `Ctrl-d`, `Ctrl-Home` / `Ctrl-End` for `g` / `G`.
+  That counts as typing for a selection, which goes, but the mode stays COMMAND. Any other
+  full-screen program may use those keys for something else, so there these do nothing (agreed with
+  the user on 2026-12-30).
 - The letters count only without Ctrl or Alt, and `d` / `u` only with Ctrl alone (not AltGr).
 - The status line's COMMAND hints list `q quit`, `N new task`, the mode keys, `hjkl` and
   scrolling first, since a narrow window cuts the end. With several panes in the main area `z zoom` is

@@ -461,6 +461,49 @@ fn hjkl_go_by_direction_and_on_to_the_sidebar_and_the_column() {
     finish(app);
 }
 
+/// Only Claude is known to scroll with these keys; elsewhere they could do anything.
+#[test]
+fn scroll_keys_go_to_a_full_screen_claude_and_to_no_other_program() {
+    let mut app = app(20, 5);
+    let shell = shell_pane(&mut app, "shell");
+    let claude = claude(&app);
+    draw(&mut app, SCREEN);
+    settle(&mut app, &[claude, shell]);
+    for id in [claude, shell] {
+        // The cursor stays where the program believes it is.
+        let (row, col) = term(&app, id).parser().screen().cursor_position();
+        let full_screen = format!("\x1b[?1049h\x1b[{};{}H", row + 1, col + 1);
+        feed(&app, id, full_screen.as_bytes());
+        term(&app, id).write(b"draft".to_vec());
+        wait_for(&mut app, id, "draft");
+    }
+    let before = text(&app, shell);
+
+    app.mode = Mode::Command;
+    press(&mut app, 'u', KeyModifiers::CONTROL);
+    press(&mut app, 'd', KeyModifiers::CONTROL);
+    press(&mut app, 'G', KeyModifiers::SHIFT);
+    press(&mut app, 'g', KeyModifiers::NONE);
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(text(&app, shell), before);
+
+    // Ctrl-Home clears the line in cmd.exe; cat's terminal echoes it.
+    app.shown_mut().focus_pane(claude);
+    press(&mut app, 'g', KeyModifiers::NONE);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let arrived = |text: String| match cfg!(windows) {
+        true => !text.contains("draft"),
+        false => text.contains("^[[1;5H"),
+    };
+    while !arrived(text(&app, claude)) {
+        assert!(Instant::now() < deadline, "{}", text(&app, claude));
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(app.mode, Mode::Command);
+    assert_eq!(text(&app, shell), before);
+    finish(app);
+}
+
 #[test]
 fn only_the_focused_pane_stands_out() {
     let mut app = app(30, 12);

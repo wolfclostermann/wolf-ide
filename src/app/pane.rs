@@ -186,14 +186,19 @@ impl Pane {
         }
     }
 
+    /// Whether its program draws on the alternate screen, which has no scrollback.
+    pub fn full_screen(&self) -> bool {
+        self.term()
+            .is_some_and(|term| term.parser().screen().alternate_screen())
+    }
+
     /// Scroll by a key, with the pane `height` lines high inside its border. Whether that moved
     /// anything.
     pub fn scroll(&self, scroll: Scroll, height: u16) -> bool {
         let Some(term) = self.term() else {
             return false;
         };
-        // The alternate screen has no scrollback.
-        if term.parser().screen().alternate_screen() {
+        if self.full_screen() {
             return false;
         }
         let half = (height as isize / 2).max(1);
