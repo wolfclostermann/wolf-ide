@@ -3,10 +3,11 @@
 ## Metadata
 
 - **Agent:** Claude Code (Opus 5.6)
-- **Timestamp:** 2026-12-28
-- **Branch:** `main`.
+- **Timestamp:** 2026-12-29
+- **Branch:** `m3/tiling` (not pushed), from `main`.
 - **Status:** milestones 1 and 2 are merged. Milestone 3 (shell, viewer and editor panes) has an
-  agreed plan, `docs/plans/milestone-3.md`; steps 0 and 1 are being built.
+  agreed plan, `docs/plans/milestone-3.md`. Steps 0 and 1 are merged and hand-tested; step 2, several
+  panes in a workspace, is on this branch, to be reviewed and tested by hand.
 
 ## Objective
 
@@ -168,7 +169,7 @@ fine, and `cargo run --bin wi` tests a branch without installing it.
    - Two tasks on the same repo at once, each on its own branch.
    - The trust prompt on the first start of a task with several repos (SPEC §7.1).
    - `config` is loaded at start. Not read by anything yet: `restore_panes`,
-     `[keys]` names and the `[layout]` settings other than `sidebar_width`.
+     `[keys]` names and `layout.collapse_empty_workspaces`.
    - Nothing closes a workspace yet (`App::close_workspace` is only used by tests), and it
      refuses the last one. Decided: closing that leaves the sidebar and an empty main pane (SPEC
      §4.2). Build that before closing gets a key.
@@ -178,6 +179,39 @@ fine, and `cargo run --bin wi` tests a branch without installing it.
      when the user is in INSERT; what `⏎` does when Claude has exited; how notices queue.
    - The tests of `app::open_task` run real git and a script in place of Claude. The data folder
      can't be redirected on Windows, so running the `wi` binary uses the real one.
-5. **Milestone 3:** `docs/plans/milestone-3.md`, starting with steps 0 and 1.
+5. **Milestone 3:** `docs/plans/milestone-3.md`.
+   - **Step 0** (the form picks a project's only repo,
+     https://github.com/wolfclostermann/wolf-ide/pull/17) and **step 1** (`v` in the sidebar,
+     https://github.com/wolfclostermann/wolf-ide/pull/18) are merged and hand-tested. Line breaks in
+     Markdown follow standard Markdown: the user's decision.
+   - **Step 2** (several panes, SPEC §4.2 "Tiling the main area") is on `m3/tiling`. Nothing in the UI
+     opens a second pane yet, so by hand only one pane can be tested: nothing may have changed except
+     that `z` shows a notice.
+   - **Next: step 3** (`x` and `wi` without a session), then 4 to 6.
+
+## What steps 3 to 6 need from step 2
+
+- **Pieces:** `tiling` (pure: `tile` lays out, `towards` finds the pane in a direction), `app::pane`
+  (`Pane`, with a `Content`), `app::workspace` (the panes, focus, zoom, what was drawn where),
+  `app::mouse` (routing by `PaneId`; one drag at a time in the workspace).
+- **Opening (4, 5, 6):** `Workspace::open_pane(name, areas, |size| content)` gives the size the pane will
+  be drawn at and focuses it. Its `expect(dead_code)` turns into a warning once something uses it: remove
+  it then. It knows nothing of the mode or the sidebar, so the caller sets `App::sidebar_focused` and
+  `mode`. Use `App::areas(…)`'s last result, `self.areas`.
+- **Closing (3):** remove the pane from `Workspace::panes`; the focus falls to the one focused before it,
+  as `focused_pane` is the highest `focused_at`. Also clear `zoomed`, bump `view_seq`, and if
+  `mouse.pane()` is the one closed, end the drag as `layout_frame` does (call `on_hidden` first and set
+  `App::ignore_drag`). Index 0 is always Claude's; closing that closes the workspace.
+  `Pane::close` returns the handle to put in `App::closing`.
+- **`wi` without a session (3):** `App::shown` and `shown_mut` index the list, so they are what has to
+  change.
+- **Shells and editors (4, 6):** `Content::Term`. A pane doesn't keep its folder: `!` needs that, so add
+  it to `Pane`. To close one when its program ends, look at `Pane::key().status` or `term().status()`
+  after `Workspace::tick`, not for index 0.
+- **Viewer panes (5):** add a `Content` variant with the `Viewer`; the test-only `Content::Text` shows
+  every place that needs an arm. Its `seq` goes in `PaneKey::output_seq`, its size in `Pane::fit`,
+  scrolling in `Pane::scroll` and `scroll_lines` (the wheel arrives there already). `j`/`k` go to the
+  neighbouring pane, so scrolling by a line needs a decision. What typing in INSERT does there too: now
+  it goes nowhere.
 
 Branch new work from `main`.

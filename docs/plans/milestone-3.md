@@ -1,7 +1,7 @@
 # Milestone 3 plan: viewer, shell and editor panes
 
 **Status: agreed with the user on 2026-12-28.** `docs/SPEC.md` is the source of truth; the decisions below
-are recorded there (§4.1, §4.2).
+are recorded there (§4.1, §4.2). Steps 0 and 1 are merged; step 2 is on `m3/tiling`.
 
 **Goal:** read and edit a task's file, and run commands in its worktree, without leaving `wi`.
 

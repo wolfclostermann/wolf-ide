@@ -173,6 +173,9 @@ pub struct Term {
     input: Sender<Vec<u8>>,
     size: Size,
     process: Option<Process>,
+    /// How often the PTY was resized.
+    #[cfg(test)]
+    resizes: usize,
 }
 
 /// Lock, ignoring poisoning: a panicking reader thread must not take the UI down with it.
@@ -245,6 +248,8 @@ impl Term {
                 child,
                 master: pair.master,
             }),
+            #[cfg(test)]
+            resizes: 0,
         })
     }
 
@@ -268,6 +273,10 @@ impl Term {
             return;
         }
         self.size = size;
+        #[cfg(test)]
+        {
+            self.resizes += 1;
+        }
         lock(&self.activity).grace_until = Some(Instant::now() + RESIZE_GRACE);
         lock(&self.parser)
             .screen_mut()
@@ -276,6 +285,14 @@ impl Term {
             // A failed resize leaves the program drawing at the old size; not worth failing for.
             let _ = p.master.resize(size.pty());
         }
+    }
+
+    /// How often the PTY was resized, and the size it has.
+    #[cfg(test)]
+    pub fn resized(&self) -> (usize, (u16, u16)) {
+        let master = &self.process.as_ref().unwrap().master;
+        let size = master.get_size().unwrap();
+        (self.resizes, (size.rows, size.cols))
     }
 
     /// Check (without blocking) whether the child has exited, and record it.

@@ -603,3 +603,54 @@ fn what_is_typed_meanwhile_stays_in_its_pane() {
     assert_ne!(app.workspaces[1].term().status(), Status::Exited);
     finish(app);
 }
+
+/// The panes beside an exited Claude stay when it is started again, running, and the new one starts
+/// at the size it gets beside them.
+#[test]
+fn starting_claude_again_keeps_the_panes_beside_it() {
+    use crate::app::Content;
+    use crate::term::Term;
+    let f = Fixture::new(&[("sowing", &["web"])]);
+    let mut app = f.app();
+    app.config.layout.min_pane_width = 10;
+    app.config.layout.min_pane_height = 5;
+    open(&mut app, "sowing");
+    opened(&mut app);
+    let cwd = std::env::current_dir().unwrap();
+    let areas = app.areas;
+    let shell = |size| {
+        let program = shell::echoing_program();
+        Ok(Content::Term(Term::spawn(&cwd, &program, &[], size, 100)?))
+    };
+    let pane = app.shown_mut().open_pane("shell", &areas, shell).unwrap();
+    draw(&mut app);
+    exit(&mut app);
+
+    open(&mut app, "sowing");
+    opened(&mut app);
+    let shown = app.shown();
+    assert_ne!(shown.term().status(), Status::Exited);
+    assert_eq!(shown.panes().len(), 2);
+    assert_eq!(shown.focused_pane().id(), shown.panes()[0].id());
+    let kept = shown.pane(pane).unwrap().term().unwrap();
+    kept.write(b"still-here\r".to_vec());
+    until(&mut app, "the shell", |app| {
+        let kept = app.shown().pane(pane).unwrap().term().unwrap();
+        kept.parser().screen().contents().contains("still-here")
+    });
+    draw(&mut app);
+    assert_eq!(app.shown().term().resized().0, 0, "the right size at once");
+
+    // Typing in the shell meanwhile goes on there.
+    exit(&mut app);
+    open(&mut app, "sowing");
+    app.sidebar_focused = false;
+    app.shown_mut().focus_pane(pane);
+    app.mode = Mode::Insert;
+    opened(&mut app);
+    assert_ne!(app.shown().term().status(), Status::Exited);
+    assert_eq!(app.shown().focused_pane().id(), pane);
+    draw(&mut app);
+    assert_eq!(app.shown().term().resized().0, 0);
+    finish(app);
+}

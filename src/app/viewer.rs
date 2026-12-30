@@ -5,12 +5,11 @@
 use std::time::Instant;
 
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
-use ratatui::layout::{Position, Rect};
+use ratatui::layout::Position;
 
 use super::App;
 use crate::mouse::WHEEL_LINES;
 use crate::sidebar::Kind;
-use crate::ui;
 use crate::viewer::{Motion, Owner, Viewer};
 
 const NOTHING_TO_READ: &str = "v reads a file: select a task or a project in the sidebar";
@@ -126,11 +125,7 @@ impl App {
             _ => {
                 // The workspace still finishes a selection dragged from a subagent pane, without
                 // the pane underneath seeing anything.
-                let under = ui::Areas {
-                    main: Rect::ZERO,
-                    ..areas
-                };
-                self.pass_to_workspace(ev, &under, now);
+                self.pass_to_workspace(ev, true, now);
             }
         }
         true

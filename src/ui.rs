@@ -1,5 +1,5 @@
 //! Drawing everything: the task layout (SPEC §4.2): the sidebar on the left, the shown
-//! workspace's orchestrator in the main area and its subagent column on the right, and the bottom
+//! workspace's panes in the main area and its subagent column on the right, and the bottom
 //! status line.
 
 use std::time::{Instant, SystemTime};
@@ -12,13 +12,13 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, Paragraph};
 use tui_term::widget::{Cursor, PseudoTerminal};
 
-use crate::app::{App, Mode};
+use crate::app::{App, Content, Mode, Pane};
 use crate::form_view;
 use crate::mouse;
 use crate::selection::Selection;
 use crate::sidebar_view;
 use crate::subagent_view;
-use crate::term::{Size, Status};
+use crate::term::{Size, Status, Term};
 use crate::viewer::{Page, Viewer};
 use crate::viewer_view;
 
@@ -35,7 +35,7 @@ pub struct Areas {
     /// The sidebar, border included; empty when it isn't shown. In a narrow window it lies over
     /// the left of the panes.
     pub sidebar: Rect,
-    /// The orchestrator pane, border included.
+    /// The main area: one pane's, border included, or shared by several.
     pub main: Rect,
     /// The subagent column.
     pub subagents: Rect,
@@ -44,7 +44,7 @@ pub struct Areas {
 }
 
 impl Areas {
-    /// The orchestrator's terminal size: the main pane inside its border.
+    /// The size of a terminal that has the main area to itself.
     pub fn main_term_size(&self) -> Size {
         let inner = self.main_inner();
         Size {
@@ -61,7 +61,7 @@ impl Areas {
         }
     }
 
-    /// The orchestrator's screen: the main pane inside its border.
+    /// The inside of a pane that has the main area to itself.
     pub fn main_inner(&self) -> Rect {
         pane_block().inner(self.main)
     }
@@ -110,7 +110,15 @@ fn pane_block() -> Block<'static> {
 }
 
 pub fn draw(frame: &mut Frame, app: &App, areas: &Areas, now: SystemTime) {
-    draw_orchestrator(frame, app, areas.main);
+    for tile in app.shown().tiles(areas) {
+        if let Some(pane) = app.shown().pane(tile.id) {
+            if tile.open {
+                draw_pane(frame, app, pane, tile.area);
+            } else {
+                frame.render_widget(Paragraph::new(row_line(pane)), tile.area);
+            }
+        }
+    }
     let command = app.mode() == Mode::Command;
     subagent_view::draw(frame, app.shown().column(), areas.subagents, now, command);
     let preview = app.preview();
@@ -191,8 +199,7 @@ pub fn flash(buf: &mut Buffer, area: Rect, selection: &Selection) {
     }
 }
 
-fn status_span(app: &App) -> Span<'static> {
-    let term = app.shown().term();
+fn status_span(term: &Term) -> Span<'static> {
     match term.status() {
         Status::Working => "working".green(),
         Status::Idle => "idle".dark_gray(),
@@ -203,45 +210,75 @@ fn status_span(app: &App) -> Span<'static> {
     }
 }
 
-fn draw_orchestrator(frame: &mut Frame, app: &App, area: Rect) {
-    let term = app.shown().term();
-    let mut title = vec![Span::raw(" orchestrator ")];
+/// What starts a pane's title: its name, and its program's title and status.
+fn title_spans(pane: &Pane) -> Vec<Span<'static>> {
+    let mut title = vec![Span::raw(format!(" {} ", pane.name()))];
+    let Some(term) = pane.term() else {
+        return title;
+    };
     if let Some(t) = term.title() {
         title.push(Span::raw("· "));
         title.push(Span::raw(t).italic());
         title.push(Span::raw(" "));
     }
     title.push(Span::raw("· "));
-    title.push(status_span(app));
+    title.push(status_span(term));
     title.push(Span::raw(" "));
+    title
+}
 
-    let parser = term.parser();
-    let scrolled = parser.screen().scrollback();
-    if scrolled > 0 {
+/// A collapsed pane.
+fn row_line(pane: &Pane) -> Line<'static> {
+    let mut line = vec![Span::raw("▸")];
+    line.extend(title_spans(pane));
+    Line::from(line).dark_gray()
+}
+
+fn draw_pane(frame: &mut Frame, app: &App, pane: &Pane, area: Rect) {
+    let workspace = app.shown();
+    let focused = workspace.focused_pane().id() == pane.id();
+    let mut title = title_spans(pane);
+    let mut note = |text: String| {
         title.push(Span::raw("· "));
-        title.push(format!("scrolled ↑{scrolled}").yellow());
+        title.push(text.yellow());
         title.push(Span::raw(" "));
+    };
+    let scrolled = pane.term().map_or(0, |t| t.parser().screen().scrollback());
+    if scrolled > 0 {
+        note(format!("scrolled ↑{scrolled}"));
+    }
+    if workspace.zoomed() {
+        note("zoomed".to_string());
     }
 
     // One border is coloured: the pane that gets the keys (SPEC §4.4 "Focus colours").
     let border = match app.mode() {
+        _ if !focused => Style::new().fg(Color::DarkGray),
         Mode::Insert => Style::new().fg(Color::Cyan),
-        Mode::Command if app.sidebar_focused() || app.shown().column().focused().is_some() => {
+        Mode::Command if app.sidebar_focused() || workspace.column().focused().is_some() => {
             Style::new().fg(Color::DarkGray)
         }
         Mode::Command => Style::new().fg(Color::Yellow),
     };
     let block = pane_block().title(Line::from(title)).border_style(border);
-    // While a selection is dragged the pane holds still; only the title stays live.
-    let screen = app.shown().frozen_screen().unwrap_or(parser.screen());
-    let mut widget = PseudoTerminal::new(screen).block(block);
-    if scrolled > 0 {
-        // The cursor belongs to the live screen, not the scrollback being shown.
-        let mut cursor = Cursor::default();
-        cursor.hide();
-        widget = widget.cursor(cursor);
+    match pane.content() {
+        Content::Term(term) => {
+            let parser = term.parser();
+            // While a selection is dragged the pane holds still; only the title stays live.
+            let screen = pane.frozen_screen().unwrap_or(parser.screen());
+            let mut widget = PseudoTerminal::new(screen).block(block);
+            // The cursor belongs to the live screen, not the scrollback being shown, and says where
+            // typing goes.
+            if scrolled > 0 || !focused {
+                let mut cursor = Cursor::default();
+                cursor.hide();
+                widget = widget.cursor(cursor);
+            }
+            frame.render_widget(widget, area);
+        }
+        #[cfg(test)]
+        Content::Text(text) => frame.render_widget(Paragraph::new(*text).block(block), area),
     }
-    frame.render_widget(widget, area);
 }
 
 fn draw_status_line(frame: &mut Frame, app: &App, area: Rect, now: Instant) {
@@ -265,6 +302,10 @@ fn draw_status_line(frame: &mut Frame, app: &App, area: Rect, now: Instant) {
         ),
     };
     let keys = match app.mode() {
+        // What matters still fits in 80 columns.
+        Mode::Command if app.shown().pane_count() > 1 && !app.sidebar_focused() => &keys
+            .replace("N new task", "N new")
+            .replace("hjkl move", "hjkl move · z zoom"),
         Mode::Command if app.sidebar_focused() => {
             "  q quit · N new task · ⏎ open/fold · v read · i/Esc insert · hjkl move · ^d/^u g/G jump"
         }
