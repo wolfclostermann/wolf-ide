@@ -1,57 +1,81 @@
-//! `x` and closing (SPEC §4.2 "Closing"): a pane, a whole session, and `wi` without any. Ending the
-//! programs happens off the UI thread; [`App::tick`] forgets the threads that are done.
+//! `x` and `X` (SPEC §4.2 "Hiding and closing"): hiding a session and bringing it back, ending one,
+//! closing a pane, and `wi` without any session on the screen. Ending the programs happens off the UI
+//! thread; [`App::tick`] forgets the threads that are done.
 
 use std::time::{Duration, Instant};
 
-use ratatui::crossterm::event::{Event, KeyCode, MouseEventKind};
+use ratatui::crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers, MouseEventKind};
 
 use super::open_task::REPEAT;
-use super::{App, Mode, WorkspaceId};
+use super::{App, Mode, Workspace, WorkspaceId};
 use crate::keys;
 use crate::notice;
 use crate::sidebar::Kind;
 
-/// How long another `x` counts as the answer to the warning: as long as that is on the screen.
+/// How long another `X` counts as the answer to the warning: as long as that is on the screen.
 const CONFIRM: Duration = notice::LIFETIME;
 
 const NOT_A_SUBAGENT: &str =
-    "x closes a pane of the main area or a session: a subagent ends with its Claude";
-const NOTHING_SELECTED: &str = "x closes a session: select one that is open";
+    "x and X are for a session or a pane of the main area: a subagent ends with its Claude";
+const NOTHING_SELECTED: &str = "x hides a session and X ends it: select one that is open";
 
-/// A warning that another `x` on the session overrides.
+/// A warning that another `X` on the session overrides.
 pub(super) struct Confirm {
     session: WorkspaceId,
     warned: Instant,
     last: Instant,
 }
 
+fn quoted(workspace: &Workspace) -> String {
+    format!("\u{201c}{}\u{201d}", workspace.name())
+}
+
+/// Whether `key` is `c` alone. A capital comes with or without Shift, depending on the terminal.
+fn is_plain(key: &KeyEvent, c: char) -> bool {
+    key.code == KeyCode::Char(c) && key.modifiers.difference(KeyModifiers::SHIFT).is_empty()
+}
+
 impl App {
-    /// `x`: close the focused pane of the main area. On Claude's, or in the sidebar, the session.
-    pub(super) fn close_focused(&mut self, now: Instant) {
-        if self.sidebar_focused {
-            if let Some(id) = self.selected_session(now) {
-                self.close_session(id, now);
-            }
-            return;
+    /// `x`: close the focused pane of the main area. On Claude's, or in the sidebar, hide the
+    /// session.
+    pub(super) fn hide_focused(&mut self, now: Instant) {
+        if let Some(id) = self.focused_session(now) {
+            self.hide_session(id, now);
         }
-        let Some(workspace) = self.current_mut() else {
-            return;
-        };
+    }
+
+    /// `X`: as `x`, but the session is ended.
+    pub(super) fn end_focused(&mut self, now: Instant) {
+        if let Some(id) = self.focused_session(now) {
+            self.end_session(id, now);
+        }
+    }
+
+    /// The session that `x` or `X` is for. If it is for a pane beside Claude's that is closed here,
+    /// and if it is for nothing a notice says so.
+    fn focused_session(&mut self, now: Instant) -> Option<WorkspaceId> {
+        // A held key must not go on to the session shown next, and close a pane there.
+        if let Some(last) = &mut self.session_left
+            && now.saturating_duration_since(*last) < REPEAT
+        {
+            *last = now.max(*last);
+            return None;
+        }
+        if self.sidebar_focused {
+            return self.selected_session(now);
+        }
+        let workspace = self.current_mut()?;
         if workspace.column().focused().is_some() {
             self.notices.show(NOT_A_SUBAGENT, now);
-            return;
+            return None;
         }
         let pane = workspace.focused_pane().id();
-        match workspace.close_pane(pane) {
-            Some(closed) => {
-                self.closing.extend(closed.reaper);
-                self.ignore_drag |= closed.held;
-            }
-            None => {
-                let id = workspace.id();
-                self.close_session(id, now);
-            }
-        }
+        let Some(closed) = workspace.close_pane(pane) else {
+            return Some(workspace.id());
+        };
+        self.closing.extend(closed.reaper);
+        self.ignore_drag |= closed.held;
+        None
     }
 
     /// The open session selected in the sidebar; a notice says so if there is none.
@@ -73,21 +97,68 @@ impl App {
         id
     }
 
-    /// Close session `id`, if nothing runs in it. Else a warning says what does, and the next `x`
-    /// closes it.
-    fn close_session(&mut self, id: WorkspaceId, now: Instant) {
-        let confirm = self.confirm_close.take().filter(|c| c.session == id);
-        let Some(workspace) = self.workspaces.iter().find(|w| w.id() == id) else {
+    /// Whether session `id` is being started again. Its place, panes and lock are promised to the
+    /// Claude about to start, so it is left alone, and a notice says so.
+    fn is_starting_again(&mut self, id: WorkspaceId, name: &str, now: Instant) -> bool {
+        let starting = self.openings.iter().any(|o| o.replaces == Some(id));
+        if starting {
+            self.notices.show(format!("Still opening {name}"), now);
+        }
+        starting
+    }
+
+    /// Hide session `id`: it goes on, off the screen and without a number. An ad-hoc agent in which
+    /// nothing runs any more is closed: it couldn't be started again.
+    fn hide_session(&mut self, id: WorkspaceId, now: Instant) {
+        let Some(workspace) = self.session(id) else {
             return;
         };
-        let name = format!("\u{201c}{}\u{201d}", workspace.name());
-        // Its place, panes and lock are promised to the Claude about to start.
-        if self.openings.iter().any(|o| o.replaces == Some(id)) {
-            self.notices.show(format!("Still opening {name}"), now);
+        let name = quoted(workspace);
+        let over = workspace.task().is_none() && workspace.running() == (false, 0);
+        if self.is_starting_again(id, &name, now) {
             return;
         }
+        let Some(index) = self.workspaces.iter().position(|w| w.id() == id) else {
+            let text = format!("{name} is hidden already: \u{23ce} brings it back, X ends it");
+            self.notices.show(text, now);
+            return;
+        };
+        self.session_left = Some(now);
+        if over {
+            self.close_workspace(id);
+            return;
+        }
+        let workspace = self.take_out(index);
+        self.hidden.push(workspace);
+        self.refresh_sidebar();
+        let text = format!("{name} is hidden: \u{23ce} on it in the sidebar brings it back");
+        self.notices.show(text, now);
+    }
+
+    /// Put hidden session `id` back among the others, after them, and return its index.
+    pub(super) fn bring_back(&mut self, id: WorkspaceId) -> Option<usize> {
+        let at = self.hidden.iter().position(|w| w.id() == id)?;
+        let mut workspace = self.hidden.remove(at);
+        // Here, as `show` does nothing for the only one.
+        workspace.on_shown();
+        self.workspaces.push(workspace);
+        Some(self.workspaces.len() - 1)
+    }
+
+    /// End session `id`, hidden or not, if nothing runs in it. Else a warning says what does, and
+    /// the next `X` ends it.
+    fn end_session(&mut self, id: WorkspaceId, now: Instant) {
+        let confirm = self.confirm_end.take().filter(|c| c.session == id);
+        let Some(workspace) = self.session(id) else {
+            return;
+        };
+        let name = quoted(workspace);
         let (claude, others) = workspace.running();
+        if self.is_starting_again(id, &name, now) {
+            return;
+        }
         if !claude && others == 0 {
+            self.session_left = Some(now);
             self.close_workspace(id);
             return;
         }
@@ -97,10 +168,11 @@ impl App {
             if now.saturating_duration_since(confirm.warned) < CONFIRM {
                 if answer {
                     self.notices.clear_feedback(now);
+                    self.session_left = Some(now);
                     self.close_workspace(id);
                 } else {
                     confirm.last = now;
-                    self.confirm_close = Some(confirm);
+                    self.confirm_end = Some(confirm);
                 }
                 return;
             }
@@ -112,24 +184,21 @@ impl App {
         let ends = match (claude, others) {
             (true, 0) => "Claude".to_string(),
             (true, _) => format!("Claude and {panes}"),
-            (false, _) => format!("{panes}, though Claude has exited"),
+            (false, _) => format!("{panes} (Claude has exited)"),
         };
-        let text = format!("x again closes {name}, ending {ends}");
+        let text = format!("X again ends {name}, with {ends}");
         self.notices.show(text, now);
-        self.confirm_close = Some(Confirm {
+        self.confirm_end = Some(Confirm {
             session: id,
             warned: now,
             last: now,
         });
     }
 
-    /// `event` arrives. Anything done other than another `x` takes the warning back.
+    /// `event` arrives. Anything done other than another `X` takes the warning back.
     pub(super) fn before_event(&mut self, event: &Event, now: Instant) {
-        let keep = match event {
-            Event::Key(key) => {
-                !keys::is_press(key)
-                    || matches!(key.code, KeyCode::Char('x') | KeyCode::Modifier(_))
-            }
+        let idle = match event {
+            Event::Key(key) => !keys::is_press(key) || matches!(key.code, KeyCode::Modifier(_)),
             Event::Mouse(ev) => matches!(
                 ev.kind,
                 MouseEventKind::Moved | MouseEventKind::Drag(_) | MouseEventKind::Up(_)
@@ -137,48 +206,69 @@ impl App {
             Event::Paste(_) => false,
             _ => true,
         };
-        if !keep {
-            self.cancel_close(now);
+        if idle {
+            return;
+        }
+        let is = |c| matches!(event, Event::Key(key) if is_plain(key, c));
+        if !is('X') {
+            self.cancel_end(now);
+        }
+        // Neither key is being held.
+        if !is('X') && !is('x') {
+            self.session_left = None;
         }
     }
 
-    pub(super) fn cancel_close(&mut self, now: Instant) {
-        if self.confirm_close.take().is_some() {
+    pub(super) fn cancel_end(&mut self, now: Instant) {
+        if self.confirm_end.take().is_some() {
             self.notices.clear_feedback(now);
         }
     }
 
-    /// Close a workspace, ending its programs in the background, and return whether there was one.
-    /// If it was shown, the one after it is shown, else the one before. Without any left the sidebar
-    /// has the focus, in COMMAND: there is nothing to type into.
+    /// Close a workspace, hidden or not, ending its programs in the background, and return whether
+    /// there was one.
     pub fn close_workspace(&mut self, id: WorkspaceId) -> bool {
-        let Some(index) = self.workspaces.iter().position(|w| w.id() == id) else {
+        let is = |w: &Workspace| w.id() == id;
+        let workspace = if let Some(at) = self.hidden.iter().position(is) {
+            self.hidden.remove(at)
+        } else if let Some(index) = self.workspaces.iter().position(is) {
+            self.take_out(index)
+        } else {
             return false;
         };
+        self.closing.extend(workspace.close());
+        self.refresh_sidebar();
+        true
+    }
+
+    /// Take the workspace at `index` off the list, for the caller to keep or close. If it was shown,
+    /// the one after it is, else the one before. Without any left the sidebar has the focus, in
+    /// COMMAND: there is nothing to type into. The sidebar is to be refreshed afterwards.
+    fn take_out(&mut self, index: usize) -> Workspace {
         let was_shown = index == self.shown;
         if was_shown {
             self.close_viewer();
             self.leave_shown();
         }
         if self.workspaces.len() == 1 {
-            // So that the keys go on from there; a task closed can be opened again with `Enter`.
-            self.sidebar.select_workspace_if_none(id);
+            // So that the keys go on from there: `Enter` opens it again or brings it back.
+            self.sidebar
+                .select_workspace_if_none(self.workspaces[index].id());
             self.sidebar_focused = true;
             self.mode = Mode::Command;
         }
-        self.closing.extend(self.workspaces.remove(index).close());
+        let workspace = self.workspaces.remove(index);
         if index < self.shown || (index == self.workspaces.len() && index > 0 && was_shown) {
             self.shown -= 1;
         }
         let sidebar = self.sidebar_focused;
-        if was_shown && let Some(workspace) = self.current_mut() {
-            workspace.on_shown();
+        if was_shown && let Some(next) = self.current_mut() {
+            next.on_shown();
             if sidebar {
-                workspace.focus_main();
+                next.focus_main();
             }
         }
-        self.refresh_sidebar();
-        true
+        workspace
     }
 
     /// Close the panes whose program has ended, except for Claude's.
@@ -188,6 +278,10 @@ impl App {
                 self.closing.extend(closed.reaper);
                 self.ignore_drag |= closed.held && i == self.shown;
             }
+        }
+        for workspace in &mut self.hidden {
+            let closed = workspace.close_ended().into_iter();
+            self.closing.extend(closed.filter_map(|c| c.reaper));
         }
     }
 }

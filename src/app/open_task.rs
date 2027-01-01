@@ -18,7 +18,8 @@ use crate::tracker::{self, Task};
 
 /// How long another `Enter` counts as the answer to a warning.
 const CONFIRM: Duration = Duration::from_secs(10);
-/// An `Enter` (or `x`, for closing) this soon after the last one is a held key or a double press, not an answer.
+/// An `Enter` (or `X`, for ending a session) this soon after the last one is a held key or a double
+/// press, not an answer.
 pub(super) const REPEAT: Duration = Duration::from_millis(500);
 /// How long to wait for the tracker to find a task whose folder was just renamed.
 const MOVED: Duration = Duration::from_secs(10);
@@ -79,10 +80,8 @@ impl App {
             return;
         }
         // Starting it again, this instance has the lock already.
-        let held = replaces.is_some_and(|id| {
-            let mut all = self.workspaces.iter_mut();
-            all.any(|w| w.id() == id && w.lock_mut().is_some())
-        });
+        let replaced = replaces.and_then(|id| self.session_mut(id));
+        let held = replaced.is_some_and(|w| w.lock_mut().is_some());
         let lock = if held {
             None
         } else {
@@ -254,10 +253,7 @@ impl App {
         });
         let session = opening.replaces.and_then(|id| self.session_to_resume(id));
         // Beside the panes that stay, if there are any.
-        let replaced = self
-            .workspaces
-            .iter()
-            .find(|w| Some(w.id()) == opening.replaces);
+        let replaced = opening.replaces.and_then(|id| self.session(id));
         let size = replaced.map_or(self.areas.main_term_size(), |w| {
             w.next_orchestrator_size(&self.areas, self.may_show())
         });
@@ -306,9 +302,8 @@ impl App {
     /// The session that the exited orchestrator of workspace `id` was in, if it can be resumed. Not
     /// one that another workspace has gone over to with `/resume`.
     fn session_to_resume(&mut self, id: WorkspaceId) -> Option<Uuid> {
-        let old = self.workspaces.iter_mut().find(|w| w.id() == id)?;
-        let session = old.session_to_resume()?;
-        let in_use = self.workspaces.iter().any(|w| {
+        let session = self.session_mut(id)?.session_to_resume()?;
+        let in_use = self.sessions().any(|w| {
             w.id() != id && w.launch().session_id == session && w.term().status() != Status::Exited
         });
         (!in_use).then_some(session)
@@ -319,15 +314,18 @@ impl App {
         self.mode == Mode::Command && self.form.is_none() && self.viewer.is_none()
     }
 
-    /// Put a task's new workspace in the place of `replaces`, or after the others. It is shown if
-    /// the user is still in COMMAND and not reading a file: in INSERT or the form, what is typed
-    /// must not end up in another program. Returns its
-    /// number if it isn't shown.
+    /// Put a task's new workspace in the place of `replaces`, or after the others if that is hidden or
+    /// there is none. It is shown if the user is still in COMMAND and not reading a file: in INSERT
+    /// or the form, what is typed must not end up in another program. Returns its number if it isn't
+    /// shown.
     fn place(&mut self, mut new: Workspace, replaces: Option<WorkspaceId>) -> Option<usize> {
         let may_show = self.may_show();
         // With the main area to itself, but under what the user is reading.
         let unseen = self.workspaces.is_empty() && !may_show;
-        let old = replaces.and_then(|id| self.workspaces.iter().position(|w| w.id() == id));
+        let old = replaces.and_then(|id| {
+            self.bring_back(id)
+                .or_else(|| self.workspaces.iter().position(|w| w.id() == id))
+        });
         let index = match old {
             Some(index) => {
                 let was_shown = index == self.shown;

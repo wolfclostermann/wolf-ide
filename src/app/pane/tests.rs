@@ -641,10 +641,15 @@ fn the_hints_have_zoom_once_there_are_several_panes() {
     app.mode = Mode::Command;
     let narrow = Rect::new(0, 0, 80, 24);
     assert!(!line(&draw(&mut app, narrow), 23).contains("zoom"));
-    shell_pane(&mut app, "shell");
-    assert_eq!(
-        line(&draw(&mut app, narrow), 23),
-        " COMMAND   q quit · x close · i insert · hjkl move · z zoom · ^d/^u g/G scroll ·"
-    );
+    let shell = shell_pane(&mut app, "shell");
+    // What `x` does depends on the pane.
+    let claude = claude(&app);
+    for (pane, x) in [(shell, "x close"), (claude, "x hide")] {
+        app.shown_mut().focus_pane(pane);
+        let hints =
+            format!(" COMMAND   q quit · {x} · i insert · hjkl move · z zoom · ^d/^u scroll · ");
+        let status = line(&draw(&mut app, narrow), 23);
+        assert!(status.starts_with(&hints), "{status}");
+    }
     finish(app);
 }

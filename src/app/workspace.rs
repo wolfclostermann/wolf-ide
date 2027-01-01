@@ -389,6 +389,11 @@ impl Workspace {
             .collect()
     }
 
+    /// Whether the focused pane of the main area is the orchestrator's.
+    pub fn orchestrator_focused(&self) -> bool {
+        self.focused_pane().id() == self.panes[0].id()
+    }
+
     /// Whether the orchestrator runs, and in how many panes beside it a program does.
     pub fn running(&self) -> (bool, usize) {
         let runs = |p: &Pane| p.term().is_some_and(|t| t.status() != Status::Exited);
@@ -541,7 +546,7 @@ impl Workspace {
         let half = |height: u16| (height as isize / 2).max(1);
         let Some(id) = self.column.focused().map(str::to_owned) else {
             let pane = self.focused_pane();
-            if pane.id() == self.panes[0].id() && pane.full_screen() {
+            if self.orchestrator_focused() && pane.full_screen() {
                 self.type_key(&scroll.claude_key());
                 return;
             }
@@ -710,7 +715,7 @@ impl Workspace {
         writes
     }
 
-    /// Another workspace is shown from now on. A drag in progress ends: a selection is dropped
+    /// It isn't shown from now on: another is, or it was hidden with `x`. A drag in progress ends: a selection is dropped
     /// uncopied, and the program gets the releases of the buttons pressed on it. A finished
     /// selection, the scrollback position and the subagent focus stay. Returns whether a button
     /// was held, so its drags and release still to come belong to nobody.

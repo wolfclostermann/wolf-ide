@@ -655,9 +655,9 @@ fn starting_claude_again_keeps_the_panes_beside_it() {
     finish(app);
 }
 
-/// Press `x` on the selected or focused session, and again as an answer.
-fn x_twice(app: &mut App) {
-    let key = Event::Key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
+/// Press `X` on the selected or focused session, and again as an answer.
+fn end_twice(app: &mut App) {
+    let key = Event::Key(KeyEvent::new(KeyCode::Char('X'), KeyModifiers::NONE));
     let now = Instant::now();
     app.handle_event_at(key.clone(), now);
     app.handle_event_at(key, now + REPEAT);
@@ -677,7 +677,7 @@ fn a_closed_task_lets_its_lock_go_and_opens_again() {
     assert!(!app.sidebar_focused(), "it is shown and focused");
     assert_eq!(f.files("data/open").len(), 1);
 
-    x_twice(&mut app);
+    end_twice(&mut app);
     assert!(app.current().is_none() && app.sidebar_focused());
     assert!(app.preview().is_some(), "it is still selected");
     // At once, so while the old Claude may still be ending.
@@ -690,7 +690,7 @@ fn a_closed_task_lets_its_lock_go_and_opens_again() {
     let warned = notices(&app).iter().any(|n| n.contains("another wi"));
     assert!(!warned, "{:?}", notices(&app));
 
-    x_twice(&mut app);
+    end_twice(&mut app);
     until(&mut app, "the lock to go", |app| app.closing.is_empty());
     assert_eq!(f.files("data/open"), [""; 0]);
     finish(app);
@@ -729,7 +729,7 @@ fn a_task_opened_behind_the_viewer_is_there_afterwards() {
 
 /// The new Claude is to have the old one's place and lock.
 #[test]
-fn a_task_being_started_again_is_not_closed() {
+fn a_task_being_started_again_is_neither_hidden_nor_closed() {
     let f = Fixture::new(&[("sowing", &["web"])]);
     let mut app = f.app();
     open(&mut app, "sowing");
@@ -738,13 +738,168 @@ fn a_task_being_started_again_is_not_closed() {
     exit(&mut app);
     open(&mut app, "sowing");
     if !app.openings.is_empty() {
-        let key = KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE);
-        app.handle_event(Event::Key(key));
-        let warning = "Still opening \u{201c}sowing\u{201d}";
-        assert_eq!(app.notice(Instant::now()), Some(warning));
+        for c in ['x', 'X'] {
+            app.notices = Default::default();
+            press(&mut app, c);
+            let warning = "Still opening \u{201c}sowing\u{201d}";
+            assert_eq!(app.notice(Instant::now()), Some(warning));
+        }
     }
     opened(&mut app);
-    assert_eq!(app.workspaces.len(), 2);
+    assert_eq!((app.workspaces.len(), app.hidden.len()), (2, 0));
     assert_eq!(f.files("data/open").len(), 1);
+    finish(app);
+}
+
+fn press(app: &mut App, c: char) {
+    let key = KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE);
+    app.handle_event(Event::Key(key));
+}
+
+/// The Claude of a hidden task runs on, with its lock, and `Enter` starts no second one.
+#[test]
+fn enter_on_a_hidden_task_brings_the_same_claude_back() {
+    let f = Fixture::new(&[("sowing", &["web"])]);
+    let mut app = f.app();
+    open(&mut app, "sowing");
+    opened(&mut app);
+    f.starts(1);
+    let id = app.shown().id();
+    let session = app.shown().launch().session_id;
+    press(&mut app, 'x');
+    assert_eq!((app.workspaces.len(), app.hidden.len()), (1, 1));
+    app.tick();
+    assert_eq!(f.files("data/open").len(), 1, "still locked");
+    let other = TaskLock::take(&f.path("data/open"), "sowing", Uuid::new_v4()).unwrap();
+    assert!(other.elsewhere().unwrap(), "another wi sees it is open");
+    drop(other);
+
+    open(&mut app, "sowing");
+    assert!(app.openings.is_empty() && app.hidden.is_empty());
+    assert_eq!((app.shown().id(), app.shown), (id, 1));
+    assert_eq!(app.shown().launch().session_id, session);
+    assert_ne!(app.shown().term().status(), Status::Exited);
+    assert_eq!(f.starts(1).len(), 1);
+    finish(app);
+    assert_eq!(f.files("data/open"), [""; 0]);
+}
+
+/// `/exit` and then `x`, or the other way round: `Enter` resumes the conversation. After `X` it
+/// starts a new one.
+#[test]
+fn enter_resumes_a_hidden_task_whose_claude_has_exited() {
+    let f = Fixture::new(&[("sowing", &["web"])]);
+    let mut app = f.app();
+    open(&mut app, "sowing");
+    opened(&mut app);
+    f.starts(1);
+    let session = app.shown().launch().session_id;
+    f.write(&format!("claude/x/{session}.jsonl"), "{}");
+    for hidden_first in [true, false] {
+        let old = app.shown().id();
+        if hidden_first {
+            press(&mut app, 'x');
+            let program = app.session(old).unwrap().term();
+            program.write(shell::end_echoing_program());
+            until(&mut app, "exit", |app| {
+                app.session(old).unwrap().term().status() == Status::Exited
+            });
+        } else {
+            exit(&mut app);
+            press(&mut app, 'x');
+        }
+        assert_eq!(app.hidden.len(), 1);
+        assert!(draw(&mut app).contains("× sowing ◁"));
+        assert_eq!(f.files("data/open").len(), 1, "still locked");
+
+        open(&mut app, "sowing");
+        if !app.openings.is_empty() {
+            assert_eq!(app.hidden.len(), 1, "until it starts");
+            open(&mut app, "sowing");
+            assert_eq!(app.openings.len(), 1, "not twice");
+        }
+        opened(&mut app);
+        assert!(app.hidden.is_empty());
+        assert_eq!((app.workspaces.len(), app.shown), (2, 1));
+        assert_ne!(app.shown().id(), old);
+        let launch = app.shown().launch();
+        let resumed = launch.resume && launch.session_id == session;
+        // The second one was resuming and never reported: then it isn't tried again.
+        assert_eq!(resumed, hidden_first);
+        assert_eq!(f.files("data/open").len(), 1);
+        f.starts(if hidden_first { 2 } else { 3 });
+    }
+
+    exit(&mut app);
+    press(&mut app, 'X');
+    assert!(app.hidden.is_empty() && app.workspaces.len() == 1);
+    open(&mut app, "sowing");
+    opened(&mut app);
+    assert!(!app.shown().launch().resume, "a new conversation");
+    f.starts(4);
+    finish(app);
+    assert_eq!(f.files("data/open"), [""; 0]);
+}
+
+/// The one started again comes back behind what the user is typing, with the last number.
+#[test]
+fn a_hidden_task_started_again_while_typing_comes_back_in_the_background() {
+    let f = Fixture::new(&[("sowing", &["web"]), ("frost", &[])]);
+    let mut app = f.app();
+    open(&mut app, "sowing");
+    opened(&mut app);
+    f.starts(1);
+    exit(&mut app);
+    press(&mut app, 'x');
+    open(&mut app, "frost");
+    f.starts(2);
+    // Held up, so that typing comes first.
+    fs::remove_dir_all(f.worktree("sowing/web")).unwrap();
+    run(&f.0.repo("web"), &["worktree", "prune"]);
+    f.hold("web");
+    open(&mut app, "sowing");
+    f.until_held(&mut app);
+    app.mode = Mode::Insert;
+    f.release();
+    opened(&mut app);
+    assert_eq!((app.workspaces.len(), app.shown), (3, 1));
+    assert!(app.hidden.is_empty());
+    let background = "Opened \u{201c}sowing\u{201d} in the background, as number 3";
+    let all = notices(&app);
+    assert!(all.iter().any(|n| n == background), "{all:?}");
+    assert_ne!(app.workspaces[2].term().status(), Status::Exited);
+    assert_eq!(f.files("data/open").len(), 2);
+    finish(app);
+}
+
+/// A hidden session may have gone over to it with `/resume`.
+#[test]
+fn a_session_that_a_hidden_one_is_in_is_not_resumed() {
+    let f = Fixture::new(&[("sowing", &[]), ("frost", &[])]);
+    let mut app = f.app();
+    open(&mut app, "sowing");
+    let sowing = app.shown().id();
+    let session = app.shown().launch().session_id;
+    f.write(&format!("claude/x/{session}.jsonl"), "{}");
+    open(&mut app, "frost");
+    f.starts(2);
+    // As Claude reports it.
+    let pane = Uuid::new_v4();
+    let dir = f.path("reports");
+    let file = session_hook::SessionFile::create(&dir, pane, Path::new("wi")).unwrap();
+    let input = format!(r#"{{"session_id":"{session}"}}"#);
+    session_hook::record(input.as_bytes(), &dir.join(format!("{pane}.json"))).unwrap();
+    app.shown_mut().set_session_file(file);
+    press(&mut app, 'x');
+    until(&mut app, "the report", |app| {
+        app.hidden[0].launch().session_id == session
+    });
+    app.show(1);
+    assert_eq!(app.shown().id(), sowing);
+    exit(&mut app);
+    open(&mut app, "sowing");
+    opened(&mut app);
+    let launch = app.shown().launch();
+    assert!(!launch.resume && launch.session_id != session);
     finish(app);
 }

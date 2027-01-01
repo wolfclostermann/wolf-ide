@@ -5,6 +5,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::app::WorkspaceId;
+use crate::term::Status;
 use crate::tracker::{Project, Task};
 
 /// Which project or task a row is for, across tracker changes: by id, or by file while it has
@@ -44,7 +45,10 @@ pub struct Open {
     pub name: String,
     /// The id of the task it is for; `None` for an ad-hoc agent.
     pub task: Option<String>,
-    pub working: bool,
+    /// What its Claude is doing.
+    pub status: Status,
+    /// Hidden with `x`: it isn't among the numbered ones.
+    pub hidden: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -64,9 +68,12 @@ pub struct Row {
     pub entry: Option<Entry>,
     pub kind: Kind,
     pub title: String,
-    pub working: bool,
     /// The open workspace of an agent or task.
     pub workspace: Option<WorkspaceId>,
+    /// What the Claude in it is doing.
+    pub status: Option<Status>,
+    /// The workspace is hidden.
+    pub hidden: bool,
     /// A task being opened.
     pub opening: bool,
 }
@@ -365,8 +372,9 @@ impl Sidebar {
                 entry: Some(Entry::Project(Key::new(&project.doc.id, &project.path))),
                 kind: Kind::Project { folded },
                 title: project.doc.title.clone(),
-                working: false,
                 workspace: None,
+                status: None,
+                hidden: false,
                 opening: false,
             });
             if folded {
@@ -381,8 +389,9 @@ impl Sidebar {
                     entry: Some(Entry::Task(Key::new(&task.doc.id, &task.path))),
                     kind: Kind::Task,
                     title: task.doc.title.clone(),
-                    working: open.is_some_and(|o| o.working),
                     workspace: open.map(|o| o.id),
+                    status: open.map(|o| o.status),
+                    hidden: open.is_some_and(|o| o.hidden),
                     opening: task
                         .doc
                         .id
@@ -395,8 +404,9 @@ impl Sidebar {
             entry: None,
             kind: Kind::Heading,
             title: "Agents".to_string(),
-            working: false,
             workspace: None,
+            status: None,
+            hidden: false,
             opening: false,
         });
         // A workspace whose task the tracker doesn't list (yet) is still reachable.
@@ -412,8 +422,9 @@ impl Sidebar {
                 entry: Some(Entry::Agent(open.id)),
                 kind: Kind::Agent,
                 title: open.name.clone(),
-                working: open.working,
                 workspace: Some(open.id),
+                status: Some(open.status),
+                hidden: open.hidden,
                 opening: false,
             });
         }
@@ -517,7 +528,12 @@ pub mod tests {
             id: WorkspaceId(n),
             name: format!("agent{n}"),
             task: task.map(str::to_string),
-            working,
+            status: if working {
+                Status::Working
+            } else {
+                Status::Idle
+            },
+            hidden: false,
         }
     }
 
@@ -564,8 +580,9 @@ pub mod tests {
             ["one", "a", "b", "two", "c", "Agents", "agent0"]
         );
         let row = &s.rows()[2];
-        assert_eq!((row.working, row.workspace), (true, Some(WorkspaceId(1))));
-        assert!(!s.rows()[1].working);
+        let working = Some(Status::Working);
+        assert_eq!((row.status, row.workspace), (working, Some(WorkspaceId(1))));
+        assert_eq!((s.rows()[1].status, s.rows()[1].workspace), (None, None));
         // Its task isn't listed: it stays reachable under Agents.
         s.set_projects(vec![]);
         assert_eq!(titles(&s), ["Agents", "agent0", "agent1"]);

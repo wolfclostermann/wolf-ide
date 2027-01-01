@@ -64,17 +64,16 @@ impl App {
                     .set_projects(Choice::all(self.sidebar.projects()));
             }
         }
-        let open = self
-            .workspaces
-            .iter()
-            .map(|w| Open {
-                id: w.id(),
-                name: w.name().to_string(),
-                task: w.task().map(str::to_string),
-                working: w.term().status() == Status::Working,
-            })
-            .collect();
-        self.sidebar.set_open(open);
+        let open = |w: &Workspace, hidden| Open {
+            id: w.id(),
+            name: w.name().to_string(),
+            task: w.task().map(str::to_string),
+            status: w.term().status(),
+            hidden,
+        };
+        let numbered = self.workspaces.iter().map(|w| open(w, false));
+        let hidden = self.hidden.iter().map(|w| open(w, true));
+        self.sidebar.set_open(numbered.chain(hidden).collect());
         let opening = self.openings.iter().map(|o| o.task.clone()).collect();
         self.sidebar.set_opening(opening);
     }
@@ -97,15 +96,21 @@ impl App {
             (Kind::Project { .. }, _) => self.sidebar.toggle_fold(),
             (Kind::Task, None) => self.open_task(None, now),
             (kind, Some(id)) => {
-                let Some(index) = self.workspaces.iter().position(|w| w.id() == id) else {
+                let Some(workspace) = self.session(id) else {
                     return;
                 };
-                let exited = self.workspaces[index].term().status() == Status::Exited;
-                if kind == Kind::Task && exited {
+                if kind == Kind::Task && workspace.term().status() == Status::Exited {
+                    // One hidden stays so until its Claude starts.
                     self.open_task(Some(id), now);
-                } else {
+                    return;
+                }
+                let index = self.bring_back(id);
+                if let Some(index) =
+                    index.or_else(|| self.workspaces.iter().position(|w| w.id() == id))
+                {
                     self.show(index);
                     self.sidebar_focused = false;
+                    self.refresh_sidebar();
                 }
             }
             _ => {}

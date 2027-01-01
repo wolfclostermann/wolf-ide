@@ -10,6 +10,7 @@ use crate::app::WorkspaceId;
 use crate::markdown;
 use crate::sidebar::{Kind, Row, Sidebar};
 use crate::subagent_view::{fit, wrap};
+use crate::term::Status;
 use crate::tracker::{Project, Task};
 
 /// The most of a task's text that the preview renders.
@@ -65,10 +66,12 @@ fn row_line(row: &Row, shown: bool, width: usize) -> Line<'static> {
     let status = || {
         if row.opening {
             Span::styled("◌ ", Style::new().fg(Color::Yellow))
-        } else if row.working {
-            Span::styled("● ", Style::new().fg(Color::Green))
         } else {
-            Span::styled("○ ", dim())
+            match row.status {
+                Some(Status::Working) => Span::styled("● ", Style::new().fg(Color::Green)),
+                Some(Status::Exited) => Span::styled("× ", Style::new().fg(Color::Red)),
+                Some(Status::Idle) | None => Span::styled("○ ", dim()),
+            }
         }
     };
     let (lead, style) = match row.kind {
@@ -80,7 +83,11 @@ fn row_line(row: &Row, shown: bool, width: usize) -> Line<'static> {
         Kind::Heading => (Vec::new(), dim().add_modifier(Modifier::BOLD)),
     };
     let mut line = Line::from(lead);
-    let mark = if shown { " ◀" } else { "" };
+    let mark = match (shown, row.hidden) {
+        (true, _) => " ◀",
+        (false, true) => " ◁",
+        (false, false) => "",
+    };
     let room = width.saturating_sub(line.width() + Span::raw(mark).width());
     line.push_span(Span::styled(fit(&row.title, room), style));
     line.push_span(Span::raw(mark));
@@ -184,13 +191,22 @@ mod tests {
                 id: WorkspaceId(0),
                 name: "wolf-ide".into(),
                 task: None,
-                working: true,
+                status: Status::Working,
+                hidden: false,
             },
             Open {
                 id: WorkspaceId(1),
                 name: "scratch".into(),
                 task: None,
-                working: false,
+                status: Status::Idle,
+                hidden: true,
+            },
+            Open {
+                id: WorkspaceId(2),
+                name: "a name too long for it".into(),
+                task: None,
+                status: Status::Exited,
+                hidden: true,
             },
         ]);
         sidebar
@@ -215,8 +231,8 @@ mod tests {
                 "│▸ wolf-ide            │",
                 "│Agents                │",
                 "│  ● wolf-ide ◀        │",
-                "│  ○ scratch           │",
-                "│                      │",
+                "│  ○ scratch ◁         │",
+                "│  × a name too long… ◁│",
                 "└──────────────────────┘",
             ]
         );

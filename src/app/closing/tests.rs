@@ -1,4 +1,4 @@
-//! `x`, and `wi` without a session, with real programs that echo what is typed.
+//! `x` and `X`, and `wi` without a session, with real programs that echo what is typed.
 
 use std::time::SystemTime;
 
@@ -19,6 +19,7 @@ use crate::input::BareModifiers;
 use crate::platform::descendants::start::Child;
 use crate::platform::shell;
 use crate::session::Launch;
+use crate::sidebar::Row;
 use crate::sidebar::tests::project;
 use crate::term::Status;
 use crate::term::tree_tests::Tree;
@@ -28,15 +29,49 @@ fn key_at(app: &mut App, code: KeyCode, now: Instant) {
     app.handle_event_at(Event::Key(KeyEvent::new(code, KeyModifiers::NONE)), now);
 }
 
-fn x_at(app: &mut App, now: Instant) {
-    key_at(app, KeyCode::Char('x'), now);
+fn end_at(app: &mut App, now: Instant) {
+    key_at(app, KeyCode::Char('X'), now);
 }
 
-/// Press `x` twice, as an answer to the warning.
-fn x_twice(app: &mut App) {
+/// Press `X` twice, as an answer to the warning.
+fn end_twice(app: &mut App) {
     let now = Instant::now();
-    x_at(app, now);
-    x_at(app, now + REPEAT);
+    end_at(app, now);
+    end_at(app, now + REPEAT);
+}
+
+/// Select the row of session `id` in the sidebar, in COMMAND.
+fn select(app: &mut App, id: WorkspaceId) {
+    app.mode = Mode::Command;
+    app.focus_sidebar();
+    press(app, 'g', KeyModifiers::NONE);
+    let rows = app.sidebar.rows();
+    let at = rows.iter().position(|r| r.workspace == Some(id)).unwrap();
+    app.sidebar.select(at);
+}
+
+fn enter(app: &mut App) {
+    key_at(app, KeyCode::Enter, Instant::now());
+}
+
+fn row(app: &App, id: WorkspaceId) -> Row {
+    let mut rows = app.sidebar.rows().iter();
+    rows.find(|r| r.workspace == Some(id)).unwrap().clone()
+}
+
+fn add_agent(app: &mut App) {
+    app.shown_mut().change_column(|c| {
+        let line = r#"{"type":"user","message":{"role":"user","content":"go"}}"#;
+        let records = crate::transcript::parse_line(line);
+        let agent_id = "agent".to_string();
+        let update = crate::transcript::Update::Records { agent_id, records };
+        c.apply(vec![update], SystemTime::now());
+    });
+}
+
+fn contents(app: &App, id: WorkspaceId) -> String {
+    let term = app.session(id).unwrap().term();
+    term.parser().screen().contents()
 }
 
 fn open(app: &mut App) -> WorkspaceId {
@@ -124,7 +159,8 @@ fn the_focus_falls_to_the_pane_focused_before() {
     // Zoomed: the other comes back, not zoomed.
     command(&mut app, "z");
     assert!(app.shown().zoomed());
-    command(&mut app, "x");
+    // For a pane beside Claude's `X` is the same.
+    command(&mut app, "X");
     assert_eq!((focused(&app), app.shown().zoomed()), (claude, false));
     assert_sizes(&app);
     finish(app);
@@ -213,32 +249,32 @@ fn a_drag_in_the_pane_being_closed_ends() {
 }
 
 #[test]
-fn a_session_needs_a_second_x() {
+fn ending_a_session_needs_a_second_press() {
     let mut app = app(80, 12);
     let first = app.shown().id();
     let second = open(&mut app);
     app.mode = Mode::Command;
     let t0 = Instant::now();
     let ms = |n| t0 + Duration::from_millis(n);
-    x_at(&mut app, t0);
+    end_at(&mut app, t0);
     let warning = app.notice(t0).unwrap().to_string();
-    assert!(warning.contains("x again closes \u{201c}"), "{warning}");
-    assert!(warning.ends_with(", ending Claude"), "{warning}");
+    assert!(warning.contains("X again ends \u{201c}"), "{warning}");
+    assert!(warning.ends_with(", with Claude"), "{warning}");
     // A held key isn't an answer.
     for n in 1..20 {
-        x_at(&mut app, ms(n * 50));
+        end_at(&mut app, ms(n * 50));
     }
     assert_eq!(app.workspaces.len(), 2);
     // Nor is one after the warning went.
-    x_at(&mut app, ms(5100));
+    end_at(&mut app, ms(5100));
     assert_eq!(app.workspaces.len(), 2);
     assert!(app.notice(ms(5100)).is_some(), "it warns again");
-    x_at(&mut app, ms(5700));
+    end_at(&mut app, ms(5700));
     assert_eq!(app.shown().id(), first);
     assert!(app.notice(ms(5700)).is_none());
     assert_eq!((app.mode, app.sidebar_focused()), (Mode::Command, false));
     // Straight on: the one shown now asks for itself.
-    x_at(&mut app, ms(6300));
+    end_at(&mut app, ms(6300));
     assert_eq!(app.workspaces.len(), 1);
     assert!(app.notice(ms(6300)).is_some());
     assert!(!app.close_workspace(second), "gone already");
@@ -265,26 +301,27 @@ fn anything_else_takes_the_warning_back() {
         key(KeyCode::Char('g')),
         key(KeyCode::Char('?')),
         key(KeyCode::Char('i')),
+        Event::Key(KeyEvent::new(KeyCode::Char('X'), KeyModifiers::ALT)),
         click(MouseEventKind::Down(LEFT)),
         Event::Paste("p".into()),
     ];
     for event in others {
         app.mode = Mode::Command;
-        x_at(&mut app, t);
+        end_at(&mut app, t);
         let warning = app.notice(t).unwrap().to_string();
-        let ending = "ending Claude and 1 pane beside it";
+        let ending = "with Claude and 1 pane beside it";
         assert!(warning.contains(ending), "{warning}");
         app.handle_event_at(event.clone(), t);
         assert_ne!(app.notice(t), Some(&warning[..]), "{event:?}");
         app.mode = Mode::Command;
-        x_at(&mut app, t + REPEAT);
+        end_at(&mut app, t + REPEAT);
         assert_eq!(app.workspaces.len(), 1, "{event:?}");
         t += Duration::from_secs(60);
     }
     // A double tap of Ctrl.
     app.set_bare_modifiers(BareModifiers::Reported, t);
     app.mode = Mode::Command;
-    x_at(&mut app, t);
+    end_at(&mut app, t);
     for kind in [KeyEventKind::Press, KeyEventKind::Release].repeat(2) {
         let code = KeyCode::Modifier(ModifierKeyCode::LeftControl);
         let mut key = KeyEvent::new_with_kind(code, KeyModifiers::NONE, kind);
@@ -298,18 +335,39 @@ fn anything_else_takes_the_warning_back() {
     // Moving the mouse, letting go of a key and output don't.
     app.mode = Mode::Command;
     t += Duration::from_secs(60);
-    x_at(&mut app, t);
+    end_at(&mut app, t);
     app.handle_event_at(click(MouseEventKind::Moved), t);
     let up = KeyEvent::new_with_kind(
-        KeyCode::Char('x'),
+        KeyCode::Char('X'),
         KeyModifiers::NONE,
         KeyEventKind::Release,
     );
     app.handle_event_at(Event::Key(up), t);
     app.tick();
     assert!(app.shown().pane(shell).is_some());
-    x_at(&mut app, t + REPEAT);
-    assert!(app.current().is_none());
+    // A capital comes with Shift from some terminals, without it from others.
+    let shifted = KeyEvent::new(KeyCode::Char('X'), KeyModifiers::SHIFT);
+    app.handle_event_at(Event::Key(shifted), t + REPEAT);
+    assert!(app.current().is_none() && app.hidden.is_empty());
+    finish(app);
+}
+
+/// Also with `x`, which then does what it does.
+#[test]
+fn x_takes_the_warning_back_and_hides() {
+    let mut app = app(80, 12);
+    let first = app.shown().id();
+    app.mode = Mode::Command;
+    let t = Instant::now();
+    end_at(&mut app, t);
+    key_at(&mut app, KeyCode::Char('x'), t + REPEAT);
+    assert!(app.confirm_end.is_none());
+    assert_eq!((app.workspaces.len(), app.hidden.len()), (0, 1));
+    let said = app.notice(t + REPEAT).unwrap();
+    assert!(said.contains("is hidden: \u{23ce} on it"), "{said}");
+    // The next one only warns.
+    end_at(&mut app, t + 2 * REPEAT);
+    assert!(app.session(first).is_some());
     finish(app);
 }
 
@@ -325,20 +383,20 @@ fn an_exited_claude_closes_at_once_unless_a_pane_beside_it_runs() {
         app.shown().term().status() == Status::Exited
     });
     assert_eq!(app.shown().pane_count(), 2, "Claude's stays");
-    command(&mut app, "kx");
+    command(&mut app, "kX");
     let warning = notice(&app);
     assert!(warning.contains("Claude has exited"), "{warning}");
     assert_eq!(app.workspaces.len(), 1);
     app.shown_mut().focus_pane(shell);
     command(&mut app, "x");
     assert_eq!((focused(&app), app.shown().pane_count()), (claude, 1));
-    command(&mut app, "x");
-    assert!(app.current().is_none());
+    command(&mut app, "X");
+    assert!(app.current().is_none() && app.hidden.is_empty());
     finish(app);
 }
 
 #[test]
-fn x_in_the_sidebar_closes_the_session_selected() {
+fn capital_x_in_the_sidebar_ends_the_session_selected() {
     let mut app = app(80, 12);
     let first = app.shown().id();
     app.shown_mut().set_task("idb");
@@ -349,7 +407,9 @@ fn x_in_the_sidebar_closes_the_session_selected() {
     command(&mut app, "hg");
     for (key, expected) in [
         ("x", NOTHING_SELECTED),
+        ("X", NOTHING_SELECTED),
         ("jx", "\u{201c}a\u{201d} isn't open"),
+        ("X", "\u{201c}a\u{201d} isn't open"),
     ] {
         command(&mut app, key);
         assert_eq!(notice(&app), expected);
@@ -357,22 +417,19 @@ fn x_in_the_sidebar_closes_the_session_selected() {
     assert_eq!(app.workspaces.len(), 2);
     // The task `b`, in the background; the focus stays in the sidebar.
     command(&mut app, "j");
-    x_twice(&mut app);
-    assert!(app.workspaces.iter().all(|w| w.id() != first));
+    end_twice(&mut app);
+    assert!(app.session(first).is_none());
     assert_eq!(app.shown().id(), second);
     assert!(app.sidebar_focused());
     assert!(app.preview().is_some(), "no longer open, so previewed");
 
     // A subagent is part of its session.
-    app.shown_mut().change_column(|c| {
-        let line = r#"{"type":"user","message":{"role":"user","content":"go"}}"#;
-        let records = crate::transcript::parse_line(line);
-        let agent_id = "agent".to_string();
-        let update = crate::transcript::Update::Records { agent_id, records };
-        c.apply(vec![update], SystemTime::now());
-    });
-    command(&mut app, "sx");
-    assert_eq!(notice(&app), NOT_A_SUBAGENT);
+    add_agent(&mut app);
+    for key in ["sx", "X"] {
+        command(&mut app, key);
+        assert_eq!(notice(&app), NOT_A_SUBAGENT);
+        app.notices = Default::default();
+    }
     assert_eq!(app.workspaces.len(), 1);
     finish(app);
 }
@@ -387,7 +444,7 @@ fn without_a_session_wi_stays_usable() {
     app.sidebar
         .set_projects(vec![project("one", &[("alpha", "ida")])]);
     app.mode = Mode::Command;
-    x_twice(&mut app);
+    end_twice(&mut app);
     assert!(app.workspaces.is_empty());
     let state = |app: &App| (app.mode, app.sidebar_focused());
     let empty = (Mode::Command, true);
@@ -434,7 +491,7 @@ fn without_a_session_wi_stays_usable() {
     assert_eq!(notice(&app), NOTHING_TO_TYPE_INTO);
     app.toggle_mode(now);
     assert_eq!(state(&app), empty);
-    command(&mut app, "hlsSfzx19");
+    command(&mut app, "hlsSfzxX19");
     press(&mut app, 'd', KeyModifiers::CONTROL);
     app.handle_event(Event::Paste("p".into()));
     assert_eq!(notice(&app), "Paste ignored in COMMAND mode");
@@ -479,7 +536,7 @@ fn without_a_session_wi_stays_usable() {
     typed(&mut app, "again");
     wait_for(&mut app, pane, "again");
     app.mode = Mode::Command;
-    x_twice(&mut app);
+    end_twice(&mut app);
     press(&mut app, 'q', KeyModifiers::NONE);
     assert!(app.should_quit());
     finish(app);
@@ -514,5 +571,265 @@ fn a_pane_closes_when_its_program_ends() {
     });
     assert!(background.ended("child"));
     assert_eq!(app.workspaces.len(), 2);
+    finish(app);
+}
+
+/// It leaves the screen and its number, goes on, and comes back last, as it was but for the size.
+#[test]
+fn a_hidden_session_goes_on_and_comes_back_as_it_was() {
+    let mut app = app(80, 12);
+    let first = app.shown().id();
+    let claude = claude(&app);
+    let shell = shell_pane(&mut app, "shell");
+    draw(&mut app, SCREEN);
+    settle(&mut app, &[claude, shell]);
+    feed(&app, shell, "line\r\n".repeat(100).as_bytes());
+    term(&app, shell).scroll(10);
+    let scrolled = term(&app, shell).parser().screen().scrollback();
+    add_agent(&mut app);
+    let second = open(&mut app);
+    let third = open(&mut app);
+    app.show(0);
+    draw(&mut app, SCREEN);
+    app.shown_mut().focus_pane(claude);
+    command(&mut app, "zx");
+    assert_eq!(app.shown().id(), second, "the one after it is shown");
+    assert_eq!((app.mode, app.sidebar_focused()), (Mode::Command, false));
+    command(&mut app, "3");
+    assert_eq!(app.shown().id(), second, "only two have a number");
+    command(&mut app, "2");
+    assert_eq!(app.shown().id(), third);
+    assert!(row(&app, first).hidden && !row(&app, second).hidden);
+    assert!(app.closing.is_empty());
+
+    // It reads on, and neither its output nor the window's size touches it.
+    let size = app.session(first).unwrap().term().resized();
+    let larger = Rect::new(0, 0, 130, 50);
+    draw(&mut app, larger);
+    let write = |app: &App, text: &[u8]| {
+        let hidden = app.session(first).unwrap().term();
+        hidden.write(text.to_vec());
+    };
+    write(&app, b"while-hidden\r");
+    until(&mut app, "its output", |app| {
+        contents(app, first).contains("while-hidden")
+    });
+    assert_eq!(app.session(first).unwrap().term().resized(), size);
+    let copy = b"\x1b]52;c;aGk=\x07";
+    let hidden = app.session(first).unwrap().term();
+    hidden.parser().process(copy);
+    app.tick();
+
+    select(&mut app, first);
+    enter(&mut app);
+    assert_eq!(
+        (app.shown().id(), app.shown),
+        (first, 2),
+        "after the others"
+    );
+    assert!(app.hidden.is_empty() && !row(&app, first).hidden);
+    assert_eq!((app.mode, app.sidebar_focused()), (Mode::Command, false));
+    draw(&mut app, larger);
+    assert_sizes(&app);
+    assert!(app.take_terminal_output().is_empty(), "nothing copied");
+    assert_eq!((focused(&app), app.shown().zoomed()), (claude, true));
+    assert_eq!(app.shown().column().agents().len(), 1);
+    assert_eq!(term(&app, shell).parser().screen().scrollback(), scrolled);
+    // The console may be repainting for the new size.
+    wait_for(&mut app, claude, "while-hidden");
+    typed(&mut app, "goes-on");
+    wait_for(&mut app, claude, "goes-on");
+    assert_ne!(term(&app, shell).status(), Status::Exited);
+    finish(app);
+}
+
+#[test]
+fn hiding_the_last_session_leaves_the_sidebar_to_bring_it_back() {
+    let mut app = app(80, 12);
+    let id = app.shown().id();
+    let pane = claude(&app);
+    settle(&mut app, &[pane]);
+    app.set_bare_modifiers(BareModifiers::NotReported("test"), Instant::now());
+    command(&mut app, "x");
+    assert!(app.current().is_none());
+    assert_eq!((app.mode, app.sidebar_focused()), (Mode::Command, true));
+    assert_eq!(app.sidebar.selected_row().unwrap().workspace, Some(id));
+    app.notices = Default::default();
+    let drawn = draw(&mut app, SCREEN);
+    let all = screen_text(&drawn);
+    assert!(all.contains("No session is shown"), "{all}");
+    assert!(all.contains(" ◁"), "{all}");
+    let hints = " COMMAND   q quit · X end · N new task · ⏎ open/fold · ";
+    assert!(line(&drawn, 39).starts_with(hints), "{all}");
+    command(&mut app, "i1");
+    assert_eq!(notice(&app), NOTHING_TO_TYPE_INTO);
+    app.notices = Default::default();
+
+    // Its output redraws nothing once its row says what it is doing.
+    until(&mut app, "it to be idle", |app| {
+        row(app, id).status == Some(Status::Idle)
+    });
+    let key = app.frame_key();
+    let seq = app.session(id).unwrap().term().output_seq();
+    feed_hidden(&app, id);
+    app.tick();
+    assert_eq!(app.session(id).unwrap().term().output_seq(), seq);
+    assert_eq!(app.frame_key(), key);
+
+    command(&mut app, "x");
+    assert!(notice(&app).contains("is hidden already"));
+    assert_eq!(app.hidden.len(), 1);
+    enter(&mut app);
+    assert_eq!((app.shown().id(), app.sidebar_focused()), (id, false));
+    draw(&mut app, SCREEN);
+    assert_sizes(&app);
+    assert!(contents(&app, id).contains("unseen"));
+    typed(&mut app, "again");
+    wait_for(&mut app, pane, "again");
+    finish(app);
+}
+
+/// Text on the screen of `id`, without its program having to write it.
+fn feed_hidden(app: &App, id: WorkspaceId) {
+    let term = app.session(id).unwrap().term();
+    term.parser().process(b"unseen");
+}
+
+#[test]
+fn a_hidden_session_can_be_ended_and_quitting_ends_it() {
+    let mut app = app(80, 12);
+    let (ended, quit) = (Tree::new(), Tree::new());
+    let first = app.shown().id();
+    tree_pane(&mut app, &ended);
+    let second = open(&mut app);
+    tree_pane(&mut app, &quit);
+    let third = open(&mut app);
+    for id in [first, second] {
+        select(&mut app, id);
+        press(&mut app, 'x', KeyModifiers::NONE);
+        assert!(app.sidebar_focused(), "the focus stays");
+        assert_eq!(app.shown().id(), third);
+    }
+    assert_eq!((app.workspaces.len(), app.hidden.len()), (1, 2));
+    assert!(ended.running("program") && quit.running("child"));
+
+    select(&mut app, first);
+    end_at(&mut app, Instant::now());
+    let warning = notice(&app);
+    assert!(warning.contains("Claude and 1 pane beside it"), "{warning}");
+    assert_eq!(app.hidden.len(), 2);
+    end_at(&mut app, Instant::now() + REPEAT);
+    assert!(app.session(first).is_none() && app.session(second).is_some());
+    assert_eq!(app.shown().id(), third);
+    until(&mut app, "the reapers", |app| app.closing.is_empty());
+    assert!(ended.ended("program") && ended.ended("child"));
+    assert!(quit.running("program") && quit.running("child"));
+    finish(app);
+    assert!(quit.ended("program") && quit.ended("child"));
+}
+
+/// An agent without a task can't be started again, so there is nothing to keep once it has exited.
+#[test]
+fn an_exited_agent_without_a_task_is_closed_and_not_hidden() {
+    let mut app = app(80, 12);
+    let id = app.shown().id();
+    let pane = claude(&app);
+    let shell = shell_pane(&mut app, "shell");
+    draw(&mut app, SCREEN);
+    settle(&mut app, &[pane, shell]);
+    command(&mut app, "kx");
+    assert!(app.current().is_none());
+    // It ends while hidden, and the pane beside it after that.
+    let end = |app: &App, at: usize| {
+        let pane = &app.session(id).unwrap().panes()[at];
+        pane.term().unwrap().write(shell::end_echoing_program());
+    };
+    end(&app, 0);
+    until(&mut app, "its exit", |app| {
+        row(app, id).status == Some(Status::Exited)
+    });
+    end(&app, 1);
+    until(&mut app, "the pane to close", |app| {
+        app.session(id).unwrap().pane_count() == 1 && app.closing.is_empty()
+    });
+    assert!(row(&app, id).hidden, "it stays listed");
+    enter(&mut app);
+    assert_eq!(app.shown().id(), id, "what it left is there to read");
+    assert_eq!(app.shown().term().status(), Status::Exited);
+    command(&mut app, "x");
+    assert!(app.session(id).is_none());
+    finish(app);
+}
+
+/// A held key hides one session, and closes nothing in the one shown next.
+#[test]
+fn a_held_x_stops_at_one_session() {
+    for key in ['x', 'X'] {
+        let mut app = app(80, 12);
+        let shell = shell_pane(&mut app, "shell");
+        open(&mut app);
+        app.mode = Mode::Command;
+        let t0 = Instant::now();
+        let ms = |n| t0 + Duration::from_millis(n);
+        let code = KeyCode::Char(key);
+        if key == 'X' {
+            end_at(&mut app, t0);
+        }
+        key_at(&mut app, code, ms(500));
+        for n in 1..40 {
+            key_at(&mut app, code, ms(500 + n * 50));
+        }
+        assert_eq!((app.workspaces.len(), app.shown().pane_count()), (1, 2));
+        assert_eq!(app.hidden.len(), usize::from(key == 'x'));
+        // Once let go it counts again.
+        key_at(&mut app, code, ms(3000));
+        assert!(app.shown().pane(shell).is_none());
+        finish(app);
+    }
+}
+
+#[test]
+fn a_drag_in_the_session_being_hidden_ends() {
+    let mut app = app(80, 12);
+    let first = app.shown().id();
+    let second = open(&mut app);
+    let pane = claude(&app);
+    settle(&mut app, &[pane]);
+    for forwarded in [false, true] {
+        feed(&app, pane, b"\x1b[2J\x1b[Hsome text");
+        if forwarded {
+            feed(&app, pane, b"\x1b[?1002h\x1b[?1006h");
+        }
+        mouse(&mut app, MouseEventKind::Down(LEFT), 1, 1);
+        mouse(&mut app, MouseEventKind::Drag(LEFT), 5, 1);
+        assert_eq!(app.shown().forwarding(), forwarded);
+        command(&mut app, "x");
+        assert_eq!(app.shown().id(), first);
+        let hidden = app.session(second).unwrap();
+        assert!(hidden.selection().is_none() && !hidden.forwarding());
+        mouse(&mut app, MouseEventKind::Drag(LEFT), 9, 5);
+        mouse(&mut app, MouseEventKind::Up(LEFT), 9, 5);
+        assert!(app.shown().selection().is_none());
+        assert!(app.take_terminal_output().is_empty(), "nothing copied");
+        select(&mut app, second);
+        enter(&mut app);
+        assert_eq!(app.shown().id(), second);
+        draw(&mut app, SCREEN);
+    }
+    finish(app);
+}
+
+/// The keys are the viewer's while it is open.
+#[test]
+fn neither_key_reaches_a_session_under_the_viewer() {
+    let mut app = app(80, 12);
+    app.sidebar
+        .set_projects(vec![project("one", &[("alpha", "ida")])]);
+    command(&mut app, "hgjv");
+    assert!(app.viewer().is_some());
+    command(&mut app, "xX");
+    end_twice(&mut app);
+    assert!(app.viewer().is_some() && app.hidden.is_empty());
+    assert_eq!(app.workspaces.len(), 1);
     finish(app);
 }

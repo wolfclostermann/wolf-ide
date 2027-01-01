@@ -27,7 +27,12 @@ use crate::viewer_view;
 const MIN_PANES_WIDTH: u16 = 80;
 /// The narrowest window where the session id is drawn over the end of the COMMAND hints.
 const SESSION_WIDTH: u16 = 104;
-/// What the main area says while no session is open.
+/// What the main area says while no session is shown, but some are hidden.
+const ONLY_HIDDEN: [&str; 2] = [
+    "No session is shown, but hidden ones are open, marked ◁ in the sidebar.",
+    "⏎ brings the one selected back, or opens a task. X ends one, N makes a new task, q ends them all and quits.",
+];
+/// What it says while none is open.
 const NO_SESSION: [&str; 2] = [
     "No session is open.",
     "⏎ on a task in the sidebar opens it, N makes a new one, q quits.",
@@ -136,7 +141,9 @@ pub fn draw(frame: &mut Frame, app: &App, areas: &Areas, now: SystemTime) {
         }
         subagent_view::draw(frame, workspace.column(), areas.subagents, now, command);
     } else {
-        draw_no_session(frame, area);
+        let hidden = app.hidden_count() > 0;
+        let text = if hidden { ONLY_HIDDEN } else { NO_SESSION };
+        draw_no_session(frame, &text, area);
         // Its frame stays, so that opening a task moves nothing.
         let none = Column::new(Default::default());
         subagent_view::draw(frame, &none, areas.subagents, now, command);
@@ -248,11 +255,11 @@ fn row_line(pane: &Pane) -> Line<'static> {
     Line::from(line).dark_gray()
 }
 
-/// The main area while no session is open.
-fn draw_no_session(frame: &mut Frame, area: Rect) {
+/// The main area while no session is shown, saying `text`.
+fn draw_no_session(frame: &mut Frame, text: &[&str], area: Rect) {
     let block = pane_block().border_style(Style::new().fg(Color::DarkGray));
     let width = usize::from(block.inner(area).width);
-    let lines: Vec<Line> = NO_SESSION
+    let lines: Vec<Line> = text
         .iter()
         .flat_map(|text| subagent_view::wrap(text, width))
         .map(|line| Line::raw(line).dark_gray())
@@ -306,46 +313,103 @@ fn draw_pane(frame: &mut Frame, app: &App, workspace: &Workspace, pane: &Pane, a
     }
 }
 
+/// The keys that matter in COMMAND, most important first: a narrow window cuts the end.
+fn command_hints(app: &App) -> String {
+    let insert = if app.double_tap_enabled() {
+        "i/Ctrl Ctrl insert"
+    } else {
+        "i insert"
+    };
+    let hints: &[&str] = match app.current() {
+        // What matters still fits in 80 columns.
+        None => {
+            let end = if app.hidden_count() > 0 {
+                "q quit · X end"
+            } else {
+                "q quit"
+            };
+            &[
+                end,
+                "N new task",
+                "⏎ open/fold",
+                "v read",
+                "j/k move",
+                "^d/^u g/G jump",
+            ]
+        }
+        Some(_) if app.sidebar_focused() => &[
+            "q quit",
+            "x hide",
+            "X end",
+            "N new",
+            "⏎ open/fold",
+            "v read",
+            "i insert",
+            "hjkl move",
+            "^d/^u g/G jump",
+        ],
+        Some(workspace) => {
+            let start: &[&str] = match workspace.pane_count() {
+                1 => &[
+                    "x hide",
+                    "X end",
+                    "N new",
+                    insert,
+                    "hjkl move",
+                    "^d/^u scroll",
+                ],
+                _ if workspace.orchestrator_focused() => &[
+                    "x hide",
+                    insert,
+                    "hjkl move",
+                    "z zoom",
+                    "^d/^u scroll",
+                    "X end",
+                    "N new",
+                ],
+                _ => &[
+                    "x close",
+                    insert,
+                    "hjkl move",
+                    "z zoom",
+                    "^d/^u scroll",
+                    "N new",
+                ],
+            };
+            let rest = [
+                "g/G top/latest",
+                "s/S subagent",
+                "f full/messages",
+                "Ctrl-a send Ctrl-a",
+            ];
+            return format!("  q quit · {} · {}", start.join(" · "), rest.join(" · "));
+        }
+    };
+    format!("  {}", hints.join(" · "))
+}
+
 fn draw_status_line(frame: &mut Frame, app: &App, area: Rect, now: Instant) {
     let tap = app.double_tap_enabled();
     let (mode, keys) = match app.mode() {
         Mode::Insert => (
             Span::styled(" INSERT ", Style::new().black().on_cyan()),
             if tap {
-                "  Ctrl Ctrl / Ctrl-a command"
+                "  Ctrl Ctrl / Ctrl-a command".to_string()
             } else {
-                "  Ctrl-a command"
+                "  Ctrl-a command".to_string()
             },
         ),
         Mode::Command => (
             Span::styled(" COMMAND ", Style::new().black().on_yellow()),
-            if tap {
-                "  q quit · x close · N new · i/Ctrl Ctrl insert · hjkl move · ^d/^u g/G scroll · s/S subagent · f full/messages · Ctrl-a send Ctrl-a"
-            } else {
-                "  q quit · x close · N new · i insert · hjkl move · ^d/^u g/G scroll · s/S subagent · f full/messages · Ctrl-a send Ctrl-a"
-            },
+            command_hints(app),
         ),
-    };
-    let keys = match app.mode() {
-        // What matters still fits in 80 columns.
-        Mode::Command if app.current().is_none() => {
-            "  q quit · N new task · ⏎ open/fold · v read · j/k move · ^d/^u g/G jump"
-        }
-        Mode::Command if app.sidebar_focused() => {
-            "  q quit · x close · N new task · ⏎ open/fold · v read · i insert · hjkl move · ^d/^u g/G jump"
-        }
-        Mode::Command if app.current().is_some_and(|w| w.pane_count() > 1) => &keys
-            .replace(" · N new", "")
-            .replace("hjkl move", "hjkl move · z zoom")
-            .replace("scroll", "scroll · N new"),
-        _ => keys,
     };
     let keys = match app.viewer().map(Viewer::page) {
         Some(Page::File(_)) => {
             "  v/Esc close · j/k line · ^d/^u half page · g/G top/bottom · q quit"
         }
         Some(Page::List { .. }) => "  ⏎ open · j/k move · v/Esc cancel · q quit",
-        None => keys,
+        None => &keys,
     };
     let (mode, keys) = if app.form().is_some() {
         (
@@ -366,7 +430,7 @@ fn draw_status_line(frame: &mut Frame, app: &App, area: Rect, now: Instant) {
     if let Some(opening) = app.opening_text() {
         left.push_span(format!("  {opening} ·").yellow());
     }
-    left.push_span(keys);
+    left.push_span(keys.to_string());
     frame.render_widget(Paragraph::new(left), area);
     // In a narrow window the hints need the room more (SPEC §4.4).
     if let Some(workspace) = app.current()

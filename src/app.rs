@@ -115,9 +115,13 @@ pub fn poll_due(since_last: Option<Duration>, fast: bool) -> bool {
 }
 
 pub struct App {
-    /// The open workspaces; `1`–`9` go by position. Once the last one is closed it is empty:
-    /// then the mode is COMMAND, and the sidebar is focused unless the viewer is open.
+    /// The open workspaces that aren't hidden; `1`–`9` go by position. Once the last one is hidden
+    /// or closed it is empty: then the mode is COMMAND, and the sidebar is focused unless the viewer
+    /// is open.
     workspaces: Vec<Workspace>,
+    /// Those hidden with `x`, in that order (SPEC §4.2 "Hiding and closing"). They keep running and
+    /// are looked after like any in the background, but have no number and can't be shown.
+    hidden: Vec<Workspace>,
     /// Index of the workspace shown; 0 without any.
     shown: usize,
     /// The number the next workspace's id gets.
@@ -164,8 +168,10 @@ pub struct App {
     opening_seq: u64,
     /// The task that a warning was given for, which another `Enter` opens anyway.
     confirm: Option<Confirm>,
-    /// The session that `x` was pressed on, which another `x` closes.
-    confirm_close: Option<closing::Confirm>,
+    /// The session that `X` was pressed on, which another `X` ends.
+    confirm_end: Option<closing::Confirm>,
+    /// When `x` or `X` last hid or ended a session, or was pressed too soon after that.
+    session_left: Option<Instant>,
 }
 
 impl App {
@@ -181,6 +187,7 @@ impl App {
     ) -> Result<App> {
         let mut app = App {
             workspaces: Vec::new(),
+            hidden: Vec::new(),
             shown: 0,
             next_id: 0,
             closing: Vec::new(),
@@ -207,7 +214,8 @@ impl App {
             openings: Vec::new(),
             opening_seq: 0,
             confirm: None,
-            confirm_close: None,
+            confirm_end: None,
+            session_left: None,
         };
         app.open(cwd, launch, command_override)?;
         Ok(app)
@@ -280,6 +288,26 @@ impl App {
         self.workspaces.get_mut(self.shown)
     }
 
+    /// Every open workspace, those hidden last.
+    fn sessions(&self) -> impl Iterator<Item = &Workspace> {
+        self.workspaces.iter().chain(&self.hidden)
+    }
+
+    /// The open workspace `id`, hidden or not.
+    fn session(&self, id: WorkspaceId) -> Option<&Workspace> {
+        self.sessions().find(|w| w.id() == id)
+    }
+
+    fn session_mut(&mut self, id: WorkspaceId) -> Option<&mut Workspace> {
+        let mut all = self.workspaces.iter_mut().chain(&mut self.hidden);
+        all.find(|w| w.id() == id)
+    }
+
+    /// How many sessions are hidden.
+    pub fn hidden_count(&self) -> usize {
+        self.hidden.len()
+    }
+
     /// [`App::current`] where a test has one open.
     #[cfg(test)]
     pub fn shown(&self) -> &Workspace {
@@ -314,6 +342,10 @@ impl App {
                 // see (SPEC §4.4).
                 workspace.take_clipboard(&self.areas);
             }
+        }
+        for workspace in &mut self.hidden {
+            workspace.tick(false, now);
+            workspace.take_clipboard(&self.areas);
         }
         self.forward_clipboard();
         self.close_ended();
@@ -387,7 +419,7 @@ impl App {
     }
 
     fn toggle_mode(&mut self, now: Instant) {
-        self.cancel_close(now);
+        self.cancel_end(now);
         match self.mode {
             Mode::Insert => self.mode = Mode::Command,
             Mode::Command => {
@@ -573,7 +605,8 @@ impl App {
                     KeyCode::Char('q') => self.quit = true,
                     KeyCode::Char('N') if plain => self.open_form(),
                     KeyCode::Char('v') if plain => self.open_viewer(now),
-                    KeyCode::Char('x') if plain => self.close_focused(now),
+                    KeyCode::Char('x') if plain => self.hide_focused(now),
+                    KeyCode::Char('X') if plain => self.end_focused(now),
                     KeyCode::Char('i') | KeyCode::Esc => self.insert(now),
                     KeyCode::Enter if self.sidebar_focused => self.activate(now),
                     KeyCode::Char('h') if plain && !self.sidebar_focused => {
@@ -691,7 +724,8 @@ impl App {
     pub fn close(self) -> Vec<JoinHandle<()>> {
         let mut closing = self.closing;
         closing.extend(self.tracker.map(Watch::stop));
-        closing.extend(self.workspaces.into_iter().flat_map(Workspace::close));
+        let workspaces = self.workspaces.into_iter().chain(self.hidden);
+        closing.extend(workspaces.flat_map(Workspace::close));
         closing
     }
 }
@@ -1408,8 +1442,8 @@ mod tests {
         finish(app);
     }
 
-    /// At 80 columns the hints have the whole status line in COMMAND: closing, a new task, the mode, moving
-    /// and scrolling.
+    /// At 80 columns the hints have the whole status line in COMMAND: hiding and ending, a new task, the
+    /// mode, moving and scrolling.
     #[test]
     fn the_command_hints_that_matter_fit_in_80_columns() {
         use ratatui::Terminal;
@@ -1427,7 +1461,7 @@ mod tests {
         let line: String = (0..80).map(|x| buf[(x, 23)].symbol()).collect();
         assert!(
             line.starts_with(
-                " COMMAND   q quit · x close · N new · i insert · hjkl move · ^d/^u g/G scroll"
+                " COMMAND   q quit · x hide · X end · N new · i insert · hjkl move · ^d/^u scroll"
             ),
             "{line}"
         );
@@ -1582,14 +1616,28 @@ mod tests {
     /// workspace only (SPEC §5.1, §7.3).
     #[test]
     fn a_background_workspace_follows_its_own_session_and_subagents() {
+        follows_its_own_session(false);
+    }
+
+    #[test]
+    fn a_hidden_workspace_follows_its_own_session_and_subagents() {
+        follows_its_own_session(true);
+    }
+
+    fn follows_its_own_session(hidden: bool) {
         use crate::session_hook::{SessionFile, record};
         use uuid::Uuid;
 
         let root = std::env::temp_dir().join(format!("wi-test-bg-{}", Uuid::new_v4()));
-        let (mut app, _, _) = two_workspaces();
+        let (mut app, first, second) = two_workspaces();
         let pane = Uuid::new_v4();
         let file = SessionFile::create(&root, pane, Path::new("wi")).unwrap();
         app.workspaces[0].set_session_file(file);
+        if hidden {
+            app.show(0);
+            switch(&mut app, 'x');
+            assert_eq!((app.hidden.len(), app.shown().id()), (1, second));
+        }
         let t0 = Instant::now();
         app.tick_at(t0);
         let shown_session = app.shown().launch().session_id;
@@ -1610,8 +1658,9 @@ mod tests {
         .unwrap();
 
         app.tick_at(t0 + POLL_SLOW);
-        assert_eq!(app.workspaces[0].launch().session_id, session);
-        let ids: Vec<_> = app.workspaces[0].column().agents().iter().collect();
+        let other = app.session(first).unwrap();
+        assert_eq!(other.launch().session_id, session);
+        let ids: Vec<_> = other.column().agents().iter().collect();
         assert_eq!(ids.len(), 1);
         assert_eq!(ids[0].id, "one");
         assert_eq!(app.shown().launch().session_id, shown_session);

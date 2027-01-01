@@ -1,4 +1,4 @@
-//! Ending a pane's program together with what it started (SPEC §4.2 "Closing").
+//! Ending a pane's program together with what it started (SPEC §4.2 "Ending what a program started").
 //!
 //! What was started to outlive the program is left alone, going by what each platform has for that:
 //!
