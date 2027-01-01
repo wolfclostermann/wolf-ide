@@ -602,15 +602,23 @@ share, and a shell may start anything.
   editor started from a shell, would otherwise go too, with the user's work. `start cmd` and the like
   should count as having no window where Windows Terminal is the default (not tried). A program that has only
   just started and shows no window yet is ended.
-  - The job allows breakaway: a program that asks to be outside it is, and stays. Without that, asking
-    makes the start fail.
+  - Asking to be outside the job (breakaway) doesn't save a program without a window. Git Bash asks that
+    for everything it starts whenever the job allows it, so a dev server that Claude had started ran on.
+    A job that doesn't allow it makes such a start fail. So there are two jobs: the outer, without limits,
+    is the one that is ended; the inner allows breakaway, which then only leads out of the inner one. If
+    the inner can't be made, the outer allows it: rather a program left behind than one that won't start.
+  - This also ends helpers that a command left running for later: `ssh-agent`, `gpg-agent`, build
+    daemons. They start again when needed. Only what a service started, or a window, stays.
   - The gap between creating the program and putting it in the job: ConPTY doesn't let the program run
     before its cursor query is answered (§2.1), which `wi` does only afterwards. So nothing is known to
     get away; that this holds for every version of Windows isn't verified.
 - **macOS:** everything in the session (`setsid`) that the program leads. SIGHUP, up to 250 ms to tidy
-  up, then SIGKILL, also for programs started with `nohup`. What has a session of its own isn't found:
-  that is how programs detach, but also how Claude Code runs its commands there, so ending those is
-  up to Claude when it gets SIGHUP.
+  up, then SIGKILL, also for programs started with `nohup`. What has a session of its own is left alone,
+  as that is how programs detach, with one exception: shells in a session of their own that come from the
+  program, by parent, with what they started. That is how Claude Code runs its commands there. It ends
+  them itself on SIGHUP (read in 2.1.100: it lists the children with `pgrep`, level by level), but only
+  while it runs, which is 250 ms here. What a command left behind whose shell had already ended isn't
+  found, nor is any of it if Claude had exited before. Only type-checked on Windows; CI runs the tests.
 - **Claude Code's background service** (2.1.358, checked on Windows on 2026-12-30): `claude --bg` in a pane
   has it started through WMI, so it is never in the pane's job. It and its session went on when the pane
   was closed, and the Claude in the pane ended. Not checked: `←` and `/background` in a running session,

@@ -2,12 +2,14 @@
 //!
 //! What was started to outlive the program is left alone, going by what each platform has for that:
 //!
-//! - **Windows:** a job object. A program can start another outside it (`CREATE_BREAKAWAY_FROM_JOB`,
-//!   or through a service such as WMI, as Claude Code does its background service). A program with a
-//!   window on the screen stays as well, with what it started: closing a terminal doesn't close the
-//!   browser that was opened from it either.
-//! - **Unix:** the session that the program leads. A program that made a session of its own
-//!   (`setsid`), or was started by a service (`open`), isn't in it.
+//! - **Windows:** a job object. What a service started (such as WMI, by which Claude Code starts its
+//!   background service) isn't in it. Asking to be outside it (`CREATE_BREAKAWAY_FROM_JOB`) is not
+//!   enough: Git Bash asks that for everything it starts. A program with a window on the screen stays
+//!   as well, with what it started: closing a terminal doesn't close the browser that was opened from
+//!   it either.
+//! - **Unix:** the session that the program leads, and those of the shells it started in sessions of
+//!   their own, which is how Claude Code runs its commands. Any other program that made a session of
+//!   its own (`setsid`), or was started by a service (`open`), isn't in them.
 //!
 //! `wi` crashing ends nothing here. The terminal goes with it, as it always did.
 
@@ -44,12 +46,24 @@ mod os {
 
     impl Descendants {
         /// Of `child`, which was started just now: what it started before this isn't found.
+        ///
+        /// In a job that doesn't allow breaking away, a program that asks for it isn't started at
+        /// all. So there is a second job within the one that counts, and that is the one a program
+        /// breaks away from: it stays in the outer one.
         pub fn of(child: &dyn Child) -> Descendants {
             let job = || {
+                let process = child.as_raw_handle()?;
                 let job = Job::new().ok()?;
-                // Without it a program that wants to be left alone wouldn't start at all.
-                job.allow_breakaway().ok()?;
-                job.assign(child.as_raw_handle()?).ok()?;
+                job.assign(process).ok()?;
+                // Its handle isn't needed any more: it lasts as long as a process is in it.
+                let inner = Job::new().and_then(|inner| {
+                    inner.allow_breakaway()?;
+                    inner.assign(process)
+                });
+                if inner.is_err() {
+                    // Rather a program that outlives this one than one that can't be started.
+                    let _ = job.allow_breakaway();
+                }
                 Some(job)
             };
             Descendants(job())
@@ -175,13 +189,14 @@ mod os {
 
 #[cfg(unix)]
 mod os {
+    use std::collections::HashMap;
     use std::io;
     use std::time::{Duration, Instant};
 
     use super::Child;
 
-    /// How long programs have to tidy up after SIGHUP before they are killed. Claude Code ends
-    /// its own commands then, which are in sessions of their own.
+    /// How long programs have to tidy up after SIGHUP before they are killed. Claude Code begins
+    /// with ending its own commands then, but may not be done in time.
     const GRACE: Duration = Duration::from_millis(250);
     const PAUSE: Duration = Duration::from_millis(10);
     /// How often to look again for processes that were being started while the others were killed.
@@ -210,10 +225,15 @@ mod os {
             // session has anyone in it. So if there is a process with that pid now, the session has
             // ended, and one of that name is somebody else's.
             let ended = gone(child);
-            let members = || match ended && exists(leader) {
+            // Now, as a process whose parent has ended can't be traced back to it.
+            let mut sessions = match ended {
                 true => Vec::new(),
-                false => members(leader),
+                false => sessions_of_shells(leader),
             };
+            if !(ended && exists(leader)) {
+                sessions.push(leader);
+            }
+            let members = || members(&sessions);
             signal(&members(), libc::SIGHUP);
             let deadline = Instant::now() + GRACE;
             while !(gone(child) && members().is_empty()) && Instant::now() < deadline {
@@ -250,12 +270,91 @@ mod os {
         found || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
     }
 
-    /// The processes in the session `leader` leads or led.
-    fn members(leader: libc::pid_t) -> Vec<libc::pid_t> {
+    /// The processes in these sessions, each named by the pid of the one that leads or led it.
+    fn members(sessions: &[libc::pid_t]) -> Vec<libc::pid_t> {
         let mut pids = all_pids();
-        // SAFETY: a plain system call, which fails for a pid that has gone.
-        pids.retain(|&pid| pid > 1 && unsafe { libc::getsid(pid) } == leader);
+        pids.retain(|&pid| pid > 1 && sessions.contains(&session(pid)));
         pids
+    }
+
+    /// The session `pid` is in, or -1.
+    fn session(pid: libc::pid_t) -> libc::pid_t {
+        // SAFETY: a plain system call, which fails for a pid that has gone.
+        unsafe { libc::getsid(pid) }
+    }
+
+    /// The sessions of their own that the program's shells lead, and those of what such a shell
+    /// started. Claude Code runs each of its commands like that. Something else in a session of its
+    /// own is left alone: an editor, or Claude Code's background service.
+    fn sessions_of_shells(program: libc::pid_t) -> Vec<libc::pid_t> {
+        let processes: HashMap<libc::pid_t, Process> = all_pids()
+            .into_iter()
+            .filter(|&pid| pid > 1)
+            .filter_map(|pid| Some((pid, process(pid)?)))
+            .collect();
+        // Each with whether it is a shell in a session of its own, or comes from one.
+        let mut found = vec![(program, false)];
+        let mut next = 0;
+        while let Some(&(parent, of_shell)) = found.get(next) {
+            next += 1;
+            for (&pid, process) in processes.iter().filter(|(_, p)| p.parent == parent) {
+                let leads = session(pid) == pid;
+                let of_shell = of_shell || (leads && is_shell(&process.name));
+                // The list only grows by what isn't in it, so changing parents can't make it go on.
+                if (of_shell || !leads) && !found.iter().any(|&(known, _)| known == pid) {
+                    found.push((pid, of_shell));
+                }
+            }
+        }
+        let of_shells = found.iter().filter(|(_, of_shell)| *of_shell);
+        let mut sessions: Vec<_> = of_shells.map(|&(pid, _)| session(pid)).collect();
+        sessions.retain(|&session| session > 1);
+        sessions.sort_unstable();
+        sessions.dedup();
+        sessions
+    }
+
+    struct Process {
+        parent: libc::pid_t,
+        /// The file name of the program, possibly cut off.
+        name: String,
+    }
+
+    fn is_shell(name: &str) -> bool {
+        ["sh", "bash", "zsh", "dash", "ksh", "fish"].contains(&name)
+    }
+
+    /// `None` if it has gone, or is another user's.
+    #[cfg(target_vendor = "apple")]
+    fn process(pid: libc::pid_t) -> Option<Process> {
+        // SAFETY: all zeroes is a valid value of this struct of numbers.
+        let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+        let size = size_of_val(&info) as libc::c_int;
+        // SAFETY: the size given is the buffer's, which is what this flavour fills in.
+        let filled = unsafe {
+            libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, (&raw mut info).cast(), size)
+        };
+        if filled != size {
+            return None;
+        }
+        let name = info.pbi_comm.iter().map(|&c| c as u8);
+        let name: Vec<u8> = name.take_while(|&c| c != 0).collect();
+        Some(Process {
+            parent: info.pbi_ppid.try_into().ok()?,
+            name: String::from_utf8_lossy(&name).into_owned(),
+        })
+    }
+
+    /// `None` if it has gone.
+    #[cfg(not(target_vendor = "apple"))]
+    fn process(pid: libc::pid_t) -> Option<Process> {
+        // `pid (name) state parent …`, where the name can hold anything.
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        let (start, rest) = stat.rsplit_once(')')?;
+        Some(Process {
+            parent: rest.split_whitespace().nth(1)?.parse().ok()?,
+            name: start.split_once('(')?.1.to_string(),
+        })
     }
 
     #[cfg(target_vendor = "apple")]

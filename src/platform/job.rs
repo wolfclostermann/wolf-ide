@@ -32,7 +32,8 @@ impl Job {
     }
 
     /// Let a program start another outside the job, if it asks for that. Without this, asking
-    /// makes the start fail.
+    /// makes the start fail. A job that this one is within keeps the other, unless it allows this
+    /// as well.
     pub fn allow_breakaway(&self) -> io::Result<()> {
         let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
         limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_BREAKAWAY_OK;
@@ -60,7 +61,7 @@ impl Job {
         Ok(())
     }
 
-    /// End every process in it.
+    /// End every process in it, and in the jobs within it.
     pub fn terminate(&self) {
         // SAFETY: the job handle is open.
         unsafe { TerminateJobObject(self.0.as_raw_handle(), 1) };
@@ -84,7 +85,7 @@ impl Job {
         }
     }
 
-    /// The processes in it now.
+    /// The processes in it now, and in the jobs within it.
     pub fn pids(&self) -> io::Result<Vec<u32>> {
         let header = std::mem::offset_of!(JOBOBJECT_BASIC_PROCESS_ID_LIST, ProcessIdList);
         // Of `usize`, for the alignment of the list.

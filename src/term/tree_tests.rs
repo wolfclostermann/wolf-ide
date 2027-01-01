@@ -165,9 +165,27 @@ fn what_the_program_started_ends_with_it() {
     assert!(!outlives("Detached"));
 }
 
+/// It can be started, and is ended nonetheless.
+#[cfg(windows)]
 #[test]
-fn what_was_started_to_outlive_the_program_does() {
-    assert!(outlives("Outside"));
+fn what_breaks_away_from_its_job_ends_too() {
+    assert!(!outlives("Breakaway"));
+}
+
+#[test]
+fn what_a_shell_started_in_the_background_ends_too() {
+    #[cfg(windows)]
+    if start::git_bash().is_none() {
+        println!("skipped: Git Bash isn't installed");
+        return;
+    }
+    assert!(!outlives("Shell"));
+}
+
+#[cfg(unix)]
+#[test]
+fn what_made_a_session_of_its_own_stays() {
+    assert!(outlives("Session"));
 }
 
 /// Like the browser opened by following a link.

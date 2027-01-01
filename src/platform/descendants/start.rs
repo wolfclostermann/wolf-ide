@@ -1,6 +1,9 @@
 //! For tests: starting a program in each way that matters to ending it with its parent.
 
-use std::process::{Child as Started, Command};
+use std::path::Path;
+#[cfg(windows)]
+use std::path::PathBuf;
+use std::process::{Child as Started, Command, Stdio};
 
 /// How a program is started.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -11,8 +14,15 @@ pub enum Child {
     /// Without a console, as Claude Code starts its commands on Windows.
     #[cfg(windows)]
     Detached,
-    /// To outlive its parent: outside the job, or in a session of its own.
-    Outside,
+    /// Asking to be outside the job, as Git Bash does for what it starts.
+    #[cfg(windows)]
+    Breakaway,
+    /// In a session of its own.
+    #[cfg(unix)]
+    Session,
+    /// By a shell, in the background, as Claude Code's Bash tool does: Git Bash on Windows, a shell
+    /// in a session of its own elsewhere.
+    Shell,
 }
 
 impl Child {
@@ -21,10 +31,45 @@ impl Child {
             "Hidden" => Some(Child::Hidden),
             #[cfg(windows)]
             "Detached" => Some(Child::Detached),
-            "Outside" => Some(Child::Outside),
+            #[cfg(windows)]
+            "Breakaway" => Some(Child::Breakaway),
+            #[cfg(unix)]
+            "Session" => Some(Child::Session),
+            "Shell" => Some(Child::Shell),
             _ => None,
         }
     }
+}
+
+/// `shell` starting `command` in the background and waiting for it.
+fn through_shell(shell: &Path, command: &Command) -> Command {
+    let mut through = Command::new(shell);
+    through
+        .args(["-c", "\"$@\" & wait", "shell"])
+        .arg(command.get_program())
+        .args(command.get_args())
+        // So Git Bash passes on the arguments as they are.
+        .env("MSYS_NO_PATHCONV", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    for (name, value) in command.get_envs() {
+        match value {
+            Some(value) => through.env(name, value),
+            None => through.env_remove(name),
+        };
+    }
+    through
+}
+
+/// Git's own, if it is installed: a `bash` on the path may be the one of WSL.
+#[cfg(windows)]
+pub fn git_bash() -> Option<PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    let git = std::env::split_paths(&path).find(|dir| dir.join("git.exe").is_file())?;
+    // In `cmd`, `bin` or `mingw64\bin`.
+    let mut bash = git.ancestors().map(|dir| dir.join(r"bin\bash.exe"));
+    bash.find(|bash| bash.is_file())
 }
 
 #[cfg(windows)]
@@ -36,7 +81,11 @@ pub fn start(mut command: Command, child: Child) -> Started {
     let flags = match child {
         Child::Hidden => CREATE_NO_WINDOW,
         Child::Detached => DETACHED_PROCESS,
-        Child::Outside => DETACHED_PROCESS | CREATE_BREAKAWAY_FROM_JOB,
+        Child::Breakaway => DETACHED_PROCESS | CREATE_BREAKAWAY_FROM_JOB,
+        Child::Shell => {
+            command = through_shell(&git_bash().unwrap(), &command);
+            CREATE_NO_WINDOW
+        }
     };
     command.creation_flags(flags).spawn().unwrap()
 }
@@ -44,12 +93,15 @@ pub fn start(mut command: Command, child: Child) -> Started {
 #[cfg(unix)]
 pub fn start(mut command: Command, child: Child) -> Started {
     use std::os::unix::process::CommandExt;
+    if child == Child::Shell {
+        command = through_shell(Path::new("/bin/sh"), &command);
+    }
     match child {
         Child::Hidden => {
             command.process_group(0);
         }
         // SAFETY: setsid is async-signal-safe and touches no memory of the parent.
-        Child::Outside => unsafe {
+        Child::Session | Child::Shell => unsafe {
             command.pre_exec(|| match libc::setsid() {
                 -1 => Err(std::io::Error::last_os_error()),
                 _ => Ok(()),
