@@ -78,7 +78,8 @@ impl Fixture {
                 "@echo off\r\nset N=0\r\n:next\r\nset /a N+=1 > nul\r\nset F={starts}\\%N%\r\n\
                  mkdir \"%F%\" 2> nul || goto next\r\n\
                  (echo args %*& echo env %{var}%& echo cwd %CD%& mode con) > \"%F%.tmp\"\r\n\
-                 ren \"%F%.tmp\" *.txt\r\n:read\r\nset /p L=\r\nif \"%L%\"==\"exit\" exit\r\ngoto read\r\n"
+                 ren \"%F%.tmp\" *.txt\r\n:read\r\nset /p L=\r\nif \"%L%\"==\"exit 0\" exit 0\r\n\
+                 if \"%L%\"==\"exit 1\" exit 1\r\ngoto read\r\n"
             );
             self.write("stub.cmd", &script);
             let script = self.path("stub.cmd").display().to_string();
@@ -448,9 +449,9 @@ fn what_cannot_be_written_is_said_and_only_the_brief_stops_it() {
     finish(app);
 }
 
-/// End the shown task's program and wait for that to be noticed.
+/// Have the shown task's program fail, and wait for that to be noticed.
 fn exit(app: &mut App) {
-    app.shown().term().write(shell::end_echoing_program());
+    app.shown().term().write(shell::fail_echoing_program());
     until(app, "exit", |app| {
         app.shown().term().status() == Status::Exited
     });
@@ -751,6 +752,66 @@ fn a_task_being_started_again_is_neither_hidden_nor_closed() {
     finish(app);
 }
 
+/// `/exit` ends the session as `X` does, hidden or not: the lock goes, and `Enter` starts afresh.
+#[test]
+fn a_task_whose_claude_was_told_to_end_is_not_open_any_more() {
+    let f = Fixture::new(&[("sowing", &["web"])]);
+    let mut app = f.app();
+    for (n, hidden) in [(1, false), (2, true)] {
+        open(&mut app, "sowing");
+        opened(&mut app);
+        f.starts(n);
+        let id = app.shown().id();
+        let launch = app.shown().launch().clone();
+        assert!(!launch.resume, "a new conversation");
+        // There is something to resume.
+        f.write(&format!("claude/x/{}.jsonl", launch.session_id), "{}");
+        if hidden {
+            press(&mut app, 'x');
+        }
+        let program = app.session(id).unwrap().term();
+        program.write(shell::end_echoing_program());
+        until(&mut app, "its end", |app| app.session(id).is_none());
+        until(&mut app, "the reapers", |app| app.closing.is_empty());
+        assert_eq!(f.files("data/open"), [""; 0]);
+        assert_eq!((app.workspaces.len(), app.hidden.len()), (1, 0));
+        let ended = "Claude in \u{201c}sowing\u{201d} has ended";
+        let all = notices(&app);
+        assert!(all.iter().any(|n| n == ended), "{all:?}");
+    }
+    finish(app);
+}
+
+/// Its place is the next Claude's, even if it turns out that it ended on purpose.
+#[test]
+fn a_session_being_started_again_is_not_taken_away() {
+    // Two, so that the program isn't in the folder removed below.
+    let f = Fixture::new(&[("sowing", &["web", "api"])]);
+    let mut app = f.app();
+    open(&mut app, "sowing");
+    opened(&mut app);
+    f.starts(1);
+    let id = app.shown().id();
+    fs::remove_dir_all(f.worktree("sowing/web")).unwrap();
+    run(&f.0.repo("web"), &["worktree", "prune"]);
+    f.hold("web");
+    app.open_task(Some(id), Instant::now());
+    f.until_held(&mut app);
+    app.shown().term().write(shell::end_echoing_program());
+    until(&mut app, "its exit", |app| {
+        app.session(id).unwrap().term().exit_code() == Some(0)
+    });
+    app.tick();
+    assert!(app.session(id).is_some());
+    f.release();
+    opened(&mut app);
+    assert!(app.session(id).is_none());
+    assert_eq!(app.workspaces.len(), 2);
+    assert_ne!(app.shown().term().status(), Status::Exited);
+    assert_eq!(f.files("data/open").len(), 1);
+    finish(app);
+}
+
 fn press(app: &mut App, c: char) {
     let key = KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE);
     app.handle_event(Event::Key(key));
@@ -784,7 +845,7 @@ fn enter_on_a_hidden_task_brings_the_same_claude_back() {
     assert_eq!(f.files("data/open"), [""; 0]);
 }
 
-/// `/exit` and then `x`, or the other way round: `Enter` resumes the conversation. After `X` it
+/// A crash and then `x`, or the other way round: `Enter` resumes the conversation. After `X` it
 /// starts a new one.
 #[test]
 fn enter_resumes_a_hidden_task_whose_claude_has_exited() {
@@ -800,7 +861,7 @@ fn enter_resumes_a_hidden_task_whose_claude_has_exited() {
         if hidden_first {
             press(&mut app, 'x');
             let program = app.session(old).unwrap().term();
-            program.write(shell::end_echoing_program());
+            program.write(shell::fail_echoing_program());
             until(&mut app, "exit", |app| {
                 app.session(old).unwrap().term().status() == Status::Exited
             });

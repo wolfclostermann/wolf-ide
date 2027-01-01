@@ -1,5 +1,5 @@
 //! `x` and `X` (SPEC §4.2 "Hiding and closing"): hiding a session and bringing it back, ending one,
-//! closing a pane, and `wi` without any session on the screen. Ending the programs happens off the UI
+//! closing a pane, a session whose Claude has ended, and `wi` without any session on the screen. Ending the programs happens off the UI
 //! thread; [`App::tick`] forgets the threads that are done.
 
 use std::time::{Duration, Instant};
@@ -269,6 +269,57 @@ impl App {
             }
         }
         workspace
+    }
+
+    /// End the sessions whose Claude was told to end (`/exit`), as `X` would: it exited with 0. After
+    /// any other exit, or while the code isn't known, the pane stays, for what it says to be read.
+    pub(super) fn end_finished(&mut self, now: Instant) {
+        // One being started again has its place, panes and lock promised to the next Claude.
+        let replaced = |id| self.openings.iter().any(|o| o.replaces == Some(id));
+        let finished = self.sessions().filter(|w| w.term().exit_code() == Some(0));
+        let ids: Vec<WorkspaceId> = finished.map(Workspace::id).collect();
+        for id in ids
+            .into_iter()
+            .filter(|&id| !replaced(id))
+            .collect::<Vec<_>>()
+        {
+            let text = self.session(id).map(|w| {
+                let panes = match w.running().1 {
+                    0 => "",
+                    1 => ", and with it the pane beside it",
+                    _ => ", and with it the panes beside it",
+                };
+                format!("Claude in {} has ended{panes}", quoted(w))
+            });
+            if self.confirm_end.as_ref().is_some_and(|c| c.session == id) {
+                self.cancel_end(now);
+            }
+            let typing = self.mode == Mode::Insert && self.current().is_some_and(|w| w.id() == id);
+            // A file being read stays open. Without it, the sidebar would take the focus.
+            let viewer = self.viewer.take();
+            self.close_workspace(id);
+            if viewer.is_some() {
+                self.viewer = viewer;
+                self.sidebar_focused = false;
+            }
+            if typing {
+                self.mode = Mode::Command;
+                self.typing_cut_off = Some(now);
+            }
+            self.notices.queue(text.unwrap_or_default(), now);
+        }
+    }
+
+    /// Whether a key in COMMAND was meant for the program that the user was typing into: it ended, and
+    /// the typing goes on.
+    pub(super) fn is_typing_on(&mut self, now: Instant) -> bool {
+        match &mut self.typing_cut_off {
+            Some(last) if now.saturating_duration_since(*last) < REPEAT => {
+                *last = now.max(*last);
+                true
+            }
+            _ => false,
+        }
     }
 
     /// Close the panes whose program has ended, except for Claude's.

@@ -398,7 +398,8 @@ a file from the sidebar, below, and `x` and `X`, §4.2 "Hiding and closing", are
 - **Shell (`!`):** in the focused pane's folder. On a selected task that isn't open it only says so.
 - **Editor (`e`):** the file being viewed, or the selected task's or project's file. The program is the
   `editor` setting, else `$VISUAL`, else `$EDITOR`, else `edit` on Windows and `vi` on macOS.
-- A shell or editor pane closes when its program ends. Claude's stays, showing `exited`.
+- A shell or editor pane closes when its program ends. Claude told to end (`/exit`) takes its session
+  along (§4.2); after a failure its pane stays, showing `exited`.
 - **`x`** closes the focused pane, along with what its program started. On Claude's pane it hides the
   whole session, which goes on running. **`X`** ends the session, after a second `X` (§4.2 "Hiding and
   closing").
@@ -515,7 +516,8 @@ selection and scrollback, and the panes beside it (above); the mode and the noti
   folder doesn't exist (`portable-pty` would silently use the home folder), nothing changes.
 - **Hiding or ending** one moves the numbers of those after it down. If it was shown, the one after it
   is, else the one before ("Hiding and closing", below).
-- A Claude that exits by itself leaves its pane, showing `exited`.
+- A Claude that is told to end ends its session; one that fails leaves its pane, showing `exited`
+  ("Hiding and closing", below).
 - **Quitting** ends all of them at once, hidden ones too, with what they started, and waits at most 2 s in
   total.
 
@@ -544,6 +546,20 @@ Settled when building it:
   click, the wheel or a paste takes the warning back. Moving the mouse, a bare Shift, Ctrl or Alt and what
   programs do don't, but a double tap of Ctrl does.
 - **`X` without asking** if nothing runs in it any more: Claude has exited, and so has every pane beside it.
+- **Claude told to end is `X` without the question** (decided with the user on 2027-01-01): `/exit`, or
+  Ctrl-C or Ctrl-D twice. The session goes, with the panes beside Claude's and the lock, and `⏎` on its
+  task starts a new conversation. Also in the background, hidden, and without a task. A notice says so.
+  - Told to end is exit code 0. Real Claude does that for all three, and exits with 1 when it can't resume
+    (2.1.358 on Windows, `real_claude_exits_with_0_only_when_told_to`).
+  - **Any other exit** (a crash, a failed start, killed from outside) leaves the pane showing `exited`, for
+    what it says to be read, and `⏎` resumes (§4.3). So does one whose code isn't known: on macOS the end
+    of the output can come first, and the session then goes when the code does. A program ended by a
+    signal counts as code 1.
+  - In INSERT on that session, the mode becomes COMMAND, so that what is being typed can't land in the
+    session shown next. Nor are those keys commands (`q` would quit): they do nothing until none has
+    come for 0.5 s.
+  - Nothing else is disturbed: the form, a file being read, and another session stay as they are.
+  - One being started again (§4.3) stays until the next Claude has its place.
 - **In the sidebar** both act on the session of the selected task or agent, shown or not, and the sidebar
   stays focused. On anything else a notice says why they do nothing.
 - **On a subagent** they only give a notice: a subagent has no process of its own.
@@ -570,7 +586,7 @@ number or position can't reach one. What goes by session looks at both lists (`A
   size while hidden, whatever the window does, and are fitted just before the first frame.
 - **Opening its task** is what brings it back, so there is never a second Claude on it. Another task
   doesn't resume a conversation that a hidden session is in (§4.3).
-- **Claude exits while hidden:** it stays listed, and `⏎` does what it does for any exited one (§4.3): a task
+- **Claude fails while hidden:** it stays listed, and `⏎` does what it does for any exited one (§4.3): a task
   is started again, resuming its conversation. It stays hidden until the new Claude starts, and then
   comes back last, or in the background if the user is typing or reading. An agent without a task comes
   back showing `exited`.
@@ -638,8 +654,8 @@ Settled when building it (`sidebar`, `sidebar_view`, `app::sidebar`; milestone 2
 
 - **Rows:** each project (`▾` unfolded, `▸` folded) with its tasks under it, both in tracker order
   (priority, then title), then the heading `Agents` and the open workspaces that are no task's,
-  named after their folder. A task or agent has `●` while its orchestrator is working, a red `×` once
-  that has exited, else `○` (also a task that isn't open), and a task being opened has `◌`. After its name,
+  named after their folder. A task or agent has `●` while its orchestrator is working, a red `×` if
+  that has failed (§4.2), else `○` (also a task that isn't open), and a task being opened has `◌`. After its name,
   the workspace in the main pane has `◀` and a hidden one (§4.2) `◁`. `!` and
   `✓ all done` wait for attention flags (milestone 5). Long names are cut with `…`. Projects start
   unfolded, and folding lasts until `wi` quits.
@@ -648,7 +664,7 @@ Settled when building it (`sidebar`, `sidebar_view`, `app::sidebar`; milestone 2
   changes. If it goes, the one now at that place is selected; a task moved into a folded project
   selects the project. The first time the sidebar is focused it selects the workspace shown.
 - **`⏎`:** folds or unfolds a project; shows an open agent or task, hidden or not, and focuses the main pane;
-  opens a task that isn't open, or whose Claude has exited (below).
+  opens a task that isn't open, or whose Claude has failed (below).
 - **Preview:** while the sidebar is focused in COMMAND and a task that isn't open is selected, the
   main pane shows its title, project, priority, repos, progress and the text of TASK.md, rendered
   as the viewer does (§4.1) without its front matter and first `# ` heading, and cut at the bottom
@@ -684,7 +700,7 @@ Settled when building it (`sidebar`, `sidebar_view`, `app::sidebar`; milestone 2
   they are. They are left alone.
 - **If the brief can't be written** the task isn't opened, as Claude wouldn't know what it is for.
   Without the session files (§7.3) it opens, as any agent does.
-- **Claude has exited:** `⏎` does all of this again, except for the lock, which is still held, and
+- **Claude has exited**, other than by being told to (§4.2): `⏎` does all of this again, except for the lock, which is still held, and
   the new Claude takes the workspace's place and number (a hidden one's goes last). It resumes the session that the old one was
   in last (`/clear` and `/resume` included). It gets a new session if that one has no transcript
   (nothing was ever said), if another workspace is in it, or if the old Claude was itself resuming

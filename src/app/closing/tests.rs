@@ -378,7 +378,7 @@ fn an_exited_claude_closes_at_once_unless_a_pane_beside_it_runs() {
     let claude = claude(&app);
     let shell = shell_pane(&mut app, "shell");
     settle(&mut app, &[claude]);
-    term(&app, claude).write(shell::end_echoing_program());
+    term(&app, claude).write(shell::fail_echoing_program());
     until(&mut app, "its exit", |app| {
         app.shown().term().status() == Status::Exited
     });
@@ -728,6 +728,119 @@ fn a_hidden_session_can_be_ended_and_quitting_ends_it() {
     assert!(quit.ended("program") && quit.ended("child"));
 }
 
+/// `/exit` is `X` without the question.
+#[test]
+fn a_claude_told_to_end_takes_its_session_along() {
+    let mut app = app(80, 12);
+    let tree = Tree::new();
+    let first = app.shown().id();
+    tree_pane(&mut app, &tree);
+    let second = open(&mut app);
+    let third = open(&mut app);
+    let pane = claude(&app);
+    settle(&mut app, &[pane]);
+    let end = |app: &App, id| {
+        let term = app.session(id).unwrap().term();
+        term.write(shell::end_echoing_program());
+    };
+
+    // In the background, with a pane beside it. The typing isn't interrupted.
+    app.mode = Mode::Insert;
+    end(&app, first);
+    until(&mut app, "its end", |app| app.session(first).is_none());
+    assert_eq!((app.shown().id(), app.mode), (third, Mode::Insert));
+    let said = notice(&app);
+    assert!(
+        said.ends_with("has ended, and with it the pane beside it"),
+        "{said}"
+    );
+    until(&mut app, "the reapers", |app| app.closing.is_empty());
+    assert!(tree.ended("program") && tree.ended("child"));
+    typed(&mut app, "goes-on");
+    wait_for(&mut app, pane, "goes-on");
+    enter(&mut app);
+
+    // The one being typed into: what is still being typed goes nowhere, and does nothing.
+    app.mode = Mode::Insert;
+    end(&app, third);
+    until(&mut app, "its end", |app| app.session(third).is_none());
+    assert_eq!((app.shown().id(), app.mode), (second, Mode::Command));
+    let t = app.typing_cut_off.unwrap();
+    let ms = |n| t + Duration::from_millis(n);
+    for (n, c) in "quXxi".chars().enumerate() {
+        key_at(&mut app, KeyCode::Char(c), ms(300 * (n as u64 + 1)));
+    }
+    assert!(!app.should_quit() && app.confirm_end.is_none());
+    assert_eq!((app.workspaces.len(), app.mode), (1, Mode::Command));
+    assert!(!contents(&app, second).contains("qu"));
+    key_at(&mut app, KeyCode::Char('i'), ms(2000));
+    assert_eq!(app.mode, Mode::Insert, "a pause, and keys count again");
+
+    // The last one, hidden.
+    app.mode = Mode::Command;
+    app.hide_session(second, ms(3000));
+    end(&app, second);
+    until(&mut app, "its end", |app| app.session(second).is_none());
+    assert!(app.workspaces.is_empty() && app.hidden.is_empty());
+    assert_eq!((app.mode, app.sidebar_focused()), (Mode::Command, true));
+    finish(app);
+}
+
+/// Neither the form nor the viewer closes, even if it was the last session or the one behind them.
+#[test]
+fn a_claude_that_ends_leaves_the_form_and_the_viewer_open() {
+    let mut app = app(80, 12);
+    app.sidebar
+        .set_projects(vec![project("one", &[("alpha", "ida")])]);
+    open(&mut app);
+    for left in [1, 0] {
+        command(&mut app, "hgj");
+        command(&mut app, if left == 1 { "v" } else { "N" });
+        let id = app.shown().id();
+        let term = app.shown().term();
+        // Once it reads, on macOS.
+        term.write(shell::end_echoing_program());
+        until(&mut app, "its end", |app| app.session(id).is_none());
+        assert_eq!(app.workspaces.len(), left);
+        assert_eq!(app.viewer().is_some(), left == 1);
+        assert_eq!(app.form().is_some(), left == 0);
+        assert!(app.typing_cut_off.is_none());
+        draw(&mut app, SCREEN);
+        if left == 1 {
+            assert!(!app.sidebar_focused());
+            command(&mut app, "v");
+            assert!(app.viewer().is_none() && app.sidebar_focused());
+        }
+    }
+    app.form = None;
+    // And the viewer over nothing.
+    let last = open(&mut app);
+    command(&mut app, "hgjv");
+    app.shown().term().write(shell::end_echoing_program());
+    until(&mut app, "its end", |app| app.session(last).is_none());
+    assert!(app.viewer().is_some() && !app.sidebar_focused());
+    draw(&mut app, SCREEN);
+    command(&mut app, "v");
+    assert_eq!((app.mode, app.sidebar_focused()), (Mode::Command, true));
+    finish(app);
+}
+
+/// The warning was about a session that has gone: the next `X` is for another.
+#[test]
+fn a_warning_goes_with_the_session_it_was_for() {
+    let mut app = app(80, 12);
+    let first = app.shown().id();
+    open(&mut app);
+    app.mode = Mode::Command;
+    let t = Instant::now();
+    end_at(&mut app, t);
+    app.shown().term().write(shell::end_echoing_program());
+    until(&mut app, "its end", |app| app.workspaces.len() == 1);
+    end_at(&mut app, t + REPEAT);
+    assert_eq!(app.shown().id(), first);
+    finish(app);
+}
+
 /// An agent without a task can't be started again, so there is nothing to keep once it has exited.
 #[test]
 fn an_exited_agent_without_a_task_is_closed_and_not_hidden() {
@@ -742,7 +855,7 @@ fn an_exited_agent_without_a_task_is_closed_and_not_hidden() {
     // It ends while hidden, and the pane beside it after that.
     let end = |app: &App, at: usize| {
         let pane = &app.session(id).unwrap().panes()[at];
-        pane.term().unwrap().write(shell::end_echoing_program());
+        pane.term().unwrap().write(shell::fail_echoing_program());
     };
     end(&app, 0);
     until(&mut app, "its exit", |app| {

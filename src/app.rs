@@ -172,6 +172,9 @@ pub struct App {
     confirm_end: Option<closing::Confirm>,
     /// When `x` or `X` last hid or ended a session, or was pressed too soon after that.
     session_left: Option<Instant>,
+    /// When the program being typed into ended with its session, or a key was pressed too soon after
+    /// that.
+    typing_cut_off: Option<Instant>,
 }
 
 impl App {
@@ -216,6 +219,7 @@ impl App {
             confirm: None,
             confirm_end: None,
             session_left: None,
+            typing_cut_off: None,
         };
         app.open(cwd, launch, command_override)?;
         Ok(app)
@@ -348,6 +352,7 @@ impl App {
             workspace.take_clipboard(&self.areas);
         }
         self.forward_clipboard();
+        self.end_finished(now);
         self.close_ended();
         self.closing.retain(|reaper| !reaper.is_finished());
         self.refresh_sidebar();
@@ -511,7 +516,7 @@ impl App {
                 // encodes to nothing, so the taps themselves never reach the pane.
                 if self.double_tap_enabled() && self.double_tap.key(&key, now) {
                     self.toggle_mode(now);
-                } else if keys::is_press(&key) {
+                } else if keys::is_press(&key) && !matches!(key.code, KeyCode::Modifier(_)) {
                     self.handle_key(key, now);
                 }
             }
@@ -584,6 +589,9 @@ impl App {
                 }
             }
             Mode::Command => {
+                if self.is_typing_on(now) {
+                    return;
+                }
                 if keys::is_command_key(&key) {
                     // Pressed twice: send it through, but not to a pane that the viewer covered
                     // when it was typed.
@@ -1596,8 +1604,8 @@ mod tests {
         wait_until(&mut app, "output in the background", |app| {
             shows(app.workspaces[0].term(), "ping-123")
         });
-        let end = shell::end_echoing_program();
-        app.workspaces[0].term().write(end);
+        let fail = shell::fail_echoing_program();
+        app.workspaces[0].term().write(fail);
         wait_until(&mut app, "its exit", |app| {
             app.tick();
             app.workspaces[0].term().exit_code().is_some()
