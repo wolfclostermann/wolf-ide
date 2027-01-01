@@ -138,11 +138,14 @@ background panic in a running `wi`.
 - There is no Python on this machine; use Perl (Git Bash) or PowerShell for scripts.
 - Nested subagent (spawnDepth > 1) parent linking is unverified against real data.
 - Closing a pane ends what its program started (`platform::descendants`, SPEC §4.2), except what has a
-  window or detached itself. On macOS only CI runs that code. The same Unix code, but for how it lists
-  processes, was also run on Linux.
+  window or was started by a service, and on macOS what detached itself. Git Bash has everything break away
+  from a job that allows it, hence the two nested ones. On macOS only CI runs that code; that it finds the
+  commands of a real Claude there isn't tested.
 - **Parked by the user:** after exiting Claude and leaving the main pane empty, the user saw COMMAND
   without the hint bar and with a wrong border. Not reproduced: the real `wi` with a real Claude in a
   150x40 pseudo-terminal drew both correctly after `/exit` or two Ctrl-C, with Ctrl-a or a double tap.
+  The state it was seen in no longer arises after a normal exit, which ends the session now (SPEC §4.2); it
+  still does when Claude fails.
   Unknown: window size, task or ad-hoc session, several sessions, Windows Terminal itself.
 - With mouse capture on, Windows Terminal's own selection needs Shift.
 - CI's stable Rust can be newer than the local one, with new clippy lints: run `rustup update
@@ -166,7 +169,8 @@ fine, and `cargo run --bin wi` tests a branch without installing it.
    keys) because crossterm 0.29 doesn't parse "associated text", so they are opt-in
    (`WI_KITTY_KEYBOARD=1`, SPEC §2.1). Options: keep opt-in (recommended to the user, no answer yet),
    accept the loss, or read Unix input ourselves.
-4. **Milestone 2:** done. The user confirmed that `/exit` and then `⏎` resumes the conversation. Hand
+4. **Milestone 2:** done. Since milestone 3, step 3, `/exit` ends the session and `⏎` starts a new
+   conversation; only after a failure does it resume. Hand
    tests not reported on yet, with real Claude in Windows Terminal:
    - Two `wi` instances on one tracker: opening the same task in both (warning, second `⏎`), and a
      task created in one showing in the other.
@@ -192,12 +196,13 @@ fine, and `cargo run --bin wi` tests a branch without installing it.
      `"tui": "fullscreen"`, where `Ctrl-u`, `Ctrl-d`, `g` and `G` did nothing in its pane. They now
      send Claude's own keys.
    - **Step 3** (`x` hides a session, `X` ends it, and `wi` without a session; SPEC §4.2 "Hiding and closing")
-     is on `m3/closing` (https://github.com/wolfclostermann/wolf-ide/pull/21). By hand: `x` while Claude is
-     working and `⏎` on it later, also after resizing the window; `/exit`, `x`, `⏎`; `X` twice and `⏎`; hiding
-     the last one; and that a dev server Claude left running goes with `X`. The choices made when building
-     it are listed there.
-   - **A held key:** the 0.5 s after which another `X` (or `⏎`, §3.4) is an answer is about the delay before a
-     held key repeats on Windows by default. Its first repeat may count as one; not tried.
+     is on `m3/closing` (https://github.com/wolfclostermann/wolf-ide/pull/21). The user has tested hiding, `X` with its
+     question, the marks in the sidebar and quitting. Still to test by hand, added after that: a dev server
+     that Claude started goes with `X`; `/exit` ends the session, and `⏎` then starts a new conversation;
+     holding `X` for 1 s, and letting go before; the preview of a hidden task. The choices made when
+     building it are listed there.
+   - **A held key** is told from one pressed again by `keys::Held`. Use it for other questions that a second
+     press answers.
    - **Next: 4 to 6.**
 
 ## What steps 4 to 6 need from steps 2 and 3

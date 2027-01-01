@@ -17,8 +17,8 @@ are recorded there (§4.1, §4.2). Steps 0 to 2 are merged; step 3 is on `m3/clo
 3. **`e` edits** the file being viewed, or the selected task's file, in a pane. The program is the new
    `editor` setting, else `$VISUAL`, else `$EDITOR`, else `edit` on Windows (it comes with Windows 11)
    and `vi` on macOS.
-4. **A shell or editor pane closes** when its program ends. Claude's pane stays, showing `exited`, as
-   now.
+4. **A shell or editor pane closes** when its program ends. Claude told to end (`/exit`) is as `X` below,
+   without the question; after a failure its pane stays, showing `exited` (agreed on 2027-01-01).
 5. **Panes share the main area** of their task and never move to another workspace, since a workspace
    is a task: one fills it, more are tiled in at most two rows, none smaller than
    `min_pane_width` × `min_pane_height`. When another doesn't fit, the one focused longest ago
@@ -28,8 +28,8 @@ are recorded there (§4.1, §4.2). Steps 0 to 2 are merged; step 3 is on `m3/clo
    the subagent column. Typing in INSERT goes to the focused pane. Yellow and cyan borders mean what
    they do now. `z` zooms the focused pane and back.
 7. **`x` closes** the focused pane. On Claude's pane it hides the whole session, which goes on running, and
-   `⏎` in the sidebar brings it back. **`X` ends** the session, and asks for a second `X` first (agreed on
-   2027-01-01). Hiding or ending the last session leaves the sidebar and an empty main pane.
+   `⏎` in the sidebar brings it back. **`X` ends** the session, and asks for a second `X` first, or for
+   holding it 1 s (agreed on 2027-01-01). Hiding or ending the last session leaves the sidebar and an empty main pane.
 
 ## Steps
 
