@@ -3,6 +3,7 @@
 //! [`App::poll_openings`] writes the brief, starts Claude and shows it.
 
 use std::path::PathBuf;
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use uuid::Uuid;
@@ -31,7 +32,7 @@ pub(super) struct Opening {
     /// The folder of its worktrees.
     folder: PathBuf,
     job: Job,
-    lock: Option<TaskLock>,
+    lock: Option<Arc<TaskLock>>,
     /// The workspace whose orchestrator has exited, which the new one takes the place of.
     pub(super) replaces: Option<WorkspaceId>,
     /// When the worktrees were ready.
@@ -110,7 +111,7 @@ impl App {
         id: &str,
         title: &str,
         now: Instant,
-    ) -> Result<Option<TaskLock>, Warned> {
+    ) -> Result<Option<Arc<TaskLock>>, Warned> {
         let confirm = self.confirm.take().filter(|c| c.task == id);
         if let Some(mut confirm) = confirm {
             // A held key or a double press is no answer.
@@ -149,11 +150,19 @@ impl App {
         Err(Warned)
     }
 
-    fn take_lock(&self, id: &str) -> anyhow::Result<TaskLock> {
+    /// The lock on the task for this instance: the one it has already, if the Claude of a session just
+    /// ended isn't gone yet and so still holds it, which can take longer than a new one is tried for.
+    fn take_lock(&mut self, id: &str) -> anyhow::Result<Arc<TaskLock>> {
+        if let Some(lock) = self.locks.get(id).and_then(Weak::upgrade) {
+            return Ok(lock);
+        }
         let Some(data) = &self.data else {
             anyhow::bail!("no data folder");
         };
-        TaskLock::take(&data.join(task_lock::DIR), id, self.instance)
+        let lock = TaskLock::take(&data.join(task_lock::DIR), id, self.instance)?;
+        let lock = Arc::new(lock);
+        self.locks.insert(id.to_string(), Arc::downgrade(&lock));
+        Ok(lock)
     }
 
     /// What is being opened, for the status line.

@@ -12,8 +12,10 @@ mod sidebar;
 mod viewer;
 mod workspace;
 
+use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::Weak;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -35,6 +37,7 @@ use crate::panics;
 use crate::session::Launch;
 use crate::sidebar::Sidebar;
 use crate::subagent::Column;
+use crate::task_lock::TaskLock;
 use crate::tiling::Direction;
 use crate::tracker::watch::Watch;
 use crate::ui;
@@ -168,6 +171,8 @@ pub struct App {
     /// The tasks being opened, whose worktrees are being made.
     openings: Vec<Opening>,
     opening_seq: u64,
+    /// The locks on tasks that this instance holds, by task id; one that is gone has been let go.
+    locks: HashMap<String, Weak<TaskLock>>,
     /// The task that a warning was given for, which another `Enter` opens anyway.
     confirm: Option<Confirm>,
     /// The session that `X` was pressed on, which another `X` ends.
@@ -219,6 +224,7 @@ impl App {
             instance: Uuid::new_v4(),
             openings: Vec::new(),
             opening_seq: 0,
+            locks: HashMap::new(),
             confirm: None,
             confirm_end: None,
             session_left: None,

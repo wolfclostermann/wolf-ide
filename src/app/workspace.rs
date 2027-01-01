@@ -8,6 +8,7 @@
 //! [`Workspace::tick`] notices the exit and follows the session and its subagents.
 
 use std::path::Path;
+use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Instant, SystemTime};
 
@@ -151,7 +152,8 @@ pub struct Workspace {
     /// change; `None` for an ad-hoc agent.
     task: Option<String>,
     /// Tells other instances that the task is open here (SPEC §3.4).
-    lock: Option<TaskLock>,
+    /// Shared with a session of the task that takes over while this one's Claude is ending.
+    lock: Option<Arc<TaskLock>>,
     /// Removed with the workspace.
     _brief: Option<BriefFile>,
     /// How the orchestrator was started; its session id follows `/clear` and `/resume`.
@@ -295,7 +297,7 @@ impl Workspace {
     }
 
     /// The lock on its task: the one it is given is kept until its orchestrator is gone.
-    pub fn lock_mut(&mut self) -> &mut Option<TaskLock> {
+    pub fn lock_mut(&mut self) -> &mut Option<Arc<TaskLock>> {
         &mut self.lock
     }
 

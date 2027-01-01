@@ -370,6 +370,9 @@ open any project or task.
     §4.2 "Holding `X`").
   - If the lock can't be taken or the others' can't be read, whether the task is open elsewhere
     isn't known: that gives the same warning, and a second `⏎` opens the task without a lock.
+- **Opening a task again at once** after ending it: its lock is let go only when the old Claude is
+  gone, which can take longer than a lock is tried for (about half a second). The instance then goes on
+  with the lock it still holds, and gives no warning.
 - **Worktrees:** an instance locks `wi-worktrees.lock` in the repo's git folder while it creates one, and
   looks again once it has the lock. If creating one still fails because it now exists (made by
   another program), it looks again and reuses it. A worktree that git is still filling is waited for,

@@ -770,6 +770,33 @@ fn a_closed_task_lets_its_lock_go_and_opens_again() {
     finish(app);
 }
 
+/// Ending its Claude can take longer than a lock is tried for: the lock is this instance's still.
+#[test]
+fn a_task_opens_again_while_its_old_claude_is_slow_to_go() {
+    let f = Fixture::new(&[("sowing", &["web"])]);
+    let mut app = f.app();
+    app.close_workspace(app.shown().id());
+    open(&mut app, "sowing");
+    opened(&mut app);
+    f.starts(1);
+    // Keep the lock, as the thread ending that Claude does until it is gone.
+    let lock = app.shown_mut().lock_mut().take();
+    assert!(lock.is_some());
+    end_twice(&mut app);
+    enter_at(&mut app, Instant::now());
+    let warnings = notices(&app);
+    assert!(
+        !warnings.iter().any(|n| n.contains("another wi")),
+        "{warnings:?}"
+    );
+    opened(&mut app);
+    f.starts(2);
+    // The old one going takes nothing from the new.
+    drop(lock);
+    assert_eq!(f.files("data/open").len(), 1);
+    finish(app);
+}
+
 /// A task that is ready while a file is being read over the empty main area.
 #[test]
 fn a_task_opened_behind_the_viewer_is_there_afterwards() {
