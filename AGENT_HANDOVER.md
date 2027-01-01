@@ -4,10 +4,11 @@
 
 - **Agent:** Claude Code (Opus 5.6)
 - **Timestamp:** 2027-01-01
-- **Branch:** `m3/closing`, from `m3/claude-scroll` (https://github.com/wolfclostermann/wolf-ide/pull/20).
+- **Branch:** `m3/shells`, from `m3/closing` (https://github.com/wolfclostermann/wolf-ide/pull/21, not merged yet).
 - **Status:** milestones 1 and 2 are merged. Milestone 3 (shell, viewer and editor panes) has an
   agreed plan, `docs/plans/milestone-3.md`. Steps 0 to 2 are merged and hand-tested. Step 3 (hiding and
-  ending sessions, closing panes, `wi` without a session) is done on this branch, to be reviewed and tested by hand; steps 4 to 6 follow.
+  ending sessions, closing panes, `wi` without a session) is done on `m3/closing`, and step 4 (shells) on this
+  branch, to be reviewed and tested by hand; steps 5 and 6 follow.
 
 ## Objective
 
@@ -190,8 +191,8 @@ fine, and `cargo run --bin wi` tests a branch without installing it.
      https://github.com/wolfclostermann/wolf-ide/pull/18) are merged and hand-tested. Line breaks in
      Markdown follow standard Markdown: the user's decision.
    - **Step 2** (several panes, SPEC §4.2 "Tiling the main area") is merged
-     (https://github.com/wolfclostermann/wolf-ide/pull/19) and hand-tested. Nothing in the UI opens a
-     second pane yet, so by hand only one pane could be tested.
+     (https://github.com/wolfclostermann/wolf-ide/pull/19) and hand-tested, but with one pane only, as
+     nothing opened a second one then. With shells (step 4) the rest can be: see below.
    - **Scroll keys on a full-screen Claude** (SPEC §4.4 "Full screen"): the user runs Claude with
      `"tui": "fullscreen"`, where `Ctrl-u`, `Ctrl-d`, `g` and `G` did nothing in its pane. They now
      send Claude's own keys.
@@ -203,28 +204,41 @@ fine, and `cargo run --bin wi` tests a branch without installing it.
      building it are listed there.
    - **A held key** is told from one pressed again by `keys::Held`. Use it for other questions that a second
      press answers.
-   - **Next: 4 to 6.**
+   - **Step 4** (`!` opens a shell, `x` hides one and `X` closes it; SPEC §4.1 "Shell panes", §4.2 "Hidden
+     panes") is on `m3/shells`. To test by hand: typing, `Ctrl-C`, the history and a full-screen program in
+     `pwsh`; a build beside Claude; hiding it while it runs and bringing it back from the sidebar; three
+     panes and more, `hjkl`, `z`, the mouse and resizing the window; `X` with a dev server running. Not
+     tried with any real shell on macOS. `real_shells_can_be_used` (ignored) drives the real ones.
+   - **Next: 5 and 6.**
 
-## What steps 4 to 6 need from steps 2 and 3
+## What steps 5 and 6 need from steps 2 to 4
 
 - **Pieces:** `tiling` (pure: `tile` lays out, `towards` finds the pane in a direction), `app::pane`
   (`Pane`, with a `Content`), `app::workspace` (the panes, focus, zoom, what was drawn where),
   `app::mouse` (routing by `PaneId`; one drag at a time in the workspace).
-- **Opening (4, 5, 6):** `Workspace::open_pane(name, areas, |size| content)` gives the size the pane will
-  be drawn at and focuses it. Its `expect(dead_code)` turns into a warning once something uses it: remove
-  it then. It knows nothing of the mode or the sidebar, so the caller sets `App::sidebar_focused` and
-  `mode`. Use `App::areas(…)`'s last result, `self.areas`.
+- **Opening:** `App::open_shell` (`app::shell`) is the example. `Workspace::open_pane(name, folder, areas, |size| content)`
+  gives the size the pane will be drawn at and focuses it, in a session that is shown or not;
+  `App::show_session` then shows that and leaves the sidebar. `App::session_for_shell` finds the session from wherever the
+  focus is. `Workspace::free_name` numbers panes of one name. Use `App::areas(…)`'s last result, `self.areas`.
+- **Folder:** where `!` from that pane starts. For a viewer or editor choose between its file's folder
+  and that of the pane it was opened from.
 - **No session:** `App::current` and `current_mut` give `None` when none is open; then the mode is COMMAND
-  and `!`, `e` and a viewer pane have nowhere to go. Go to INSERT with `App::insert`, not by setting
+  and `e` and a viewer pane have nowhere to go. Go to INSERT with `App::insert`, not by setting
   `mode`. `shown` and `shown_mut` are for tests.
 - **Hidden sessions** are in `App::hidden`, not in `App::workspaces`: whatever must cover every session
   (looking after it, finding it by id or task) goes through `App::sessions`, `session` or `session_mut`.
-- **Closing** needs nothing more: `x` and `X` (`app::closing`) close any pane beside Claude's, and one with a
-  program that has ended closes on the next tick. So an editor or shell that fails at once is gone before
-  its message can be read: check that the program exists, and consider a notice on an exit code.
-  `Workspace::running` counts the panes with a program for the warning on ending a session; viewers don't.
-- **Shells and editors (4, 6):** `Content::Term`. A pane doesn't keep its folder: `!` needs that, so add
-  it to `Pane`.
+- **Closing and hiding** (`app::closing`): `Pane::can_hide` is true for a pane with a program, so viewers close with both keys
+  and need nothing more. One whose program has ended closes on the next tick, with a notice if it failed at once
+  (`Pane::failed_start`). `Workspace::running` counts the panes with a program for the warning on ending
+  a session; viewers don't count.
+- **`X` on an editor is to ask first (6):** `App::focused_session` and `on_hidden_pane` close a pane at once.
+  `Confirm` there is for a session only: have it name a session or a pane, and the pane say whether it asks.
+  Mind what `end_focused` does with a held `X`.
+- **Hidden panes** are in `Workspace::hidden`, not in `panes`: what must cover every program looks at both. Their
+  rows in the sidebar have `Row::pane` and no `Row::workspace`. `Sidebar::selected_owner` is the row they belong to.
+- **Editors (6):** `Content::Term`. `platform::program::find` finds the program, and `Config::shell` shows how to add an
+  optional command to the settings. The title shows the pane's folder after its name (`ui::title_spans`); an
+  editor's should have its file.
 - **Tests:** `term::tree_tests::Tree` gives a pane a program that has started another, and says whether they
   run.
 - **Viewer panes (5):** add a `Content` variant with the `Viewer`; the test-only `Content::Text` shows
@@ -233,4 +247,4 @@ fine, and `cargo run --bin wi` tests a branch without installing it.
   neighbouring pane, so scrolling by a line needs a decision. What typing in INSERT does there too: now
   it goes nowhere.
 
-Branch new work from `main`.
+Branch new work from `main`, once this is merged.

@@ -1,7 +1,7 @@
 # Milestone 3 plan: viewer, shell and editor panes
 
 **Status: agreed with the user on 2026-12-28.** `docs/SPEC.md` is the source of truth; the decisions below
-are recorded there (§4.1, §4.2). Steps 0 to 2 are merged; step 3 is on `m3/closing`.
+are recorded there (§4.1, §4.2). Steps 0 to 2 are merged; step 3 is on `m3/closing`, step 4 on `m3/shells`.
 
 **Goal:** read and edit a task's file, and run commands in its worktree, without leaving `wi`.
 
@@ -27,8 +27,10 @@ are recorded there (§4.1, §4.2). Steps 0 to 2 are merged; step 3 is on `m3/clo
 6. **Moving:** `h` `j` `k` `l` go to the pane in that direction, on from the main area to the sidebar and
    the subagent column. Typing in INSERT goes to the focused pane. Yellow and cyan borders mean what
    they do now. `z` zooms the focused pane and back.
-7. **`x` closes** the focused pane. On Claude's pane it hides the whole session, which goes on running, and
-   `⏎` in the sidebar brings it back. **`X` ends** the session, and asks for a second `X` first, or for
+7. **`x` hides** the focused pane, whose program goes on running; on Claude's pane, the whole session.
+   `⏎` in the sidebar brings either back. **`X` closes** a shell at once (both decided by the user on 2027-01-01: "closing a
+   shell: x should hide, X should close"). A viewer closes with either, and an editor asks before `X`.
+   On Claude's pane `X` ends the session, and asks for a second `X` first, or for
    holding it 1 s (agreed on 2027-01-01). Hiding or ending the last session leaves the sidebar and an empty main pane.
 
 ## Steps
@@ -57,12 +59,12 @@ Each step is its own branch and PR, with the usual checks.
 - **Input:** keys, pastes and mouse reach the focused pane only.
 - **Closing:** a program started from a closed shell is gone too; ending the last session leaves `wi`
   usable; the task's lock is released.
-- **Hiding:** the same live session comes back, with what it wrote meanwhile; no second Claude for a hidden
-  task; quitting ends hidden sessions.
+- **Hiding:** the same live session or shell comes back, with what it wrote meanwhile; no second Claude for a hidden
+  task; quitting ends hidden sessions and shells.
 - **By hand:** `edit` in a pane (keys, mouse, saving), a build in a shell beside Claude, and hiding, ending
   and reopening a task.
 
 ## Not in this milestone
 
 `wi run` and the build pane (4). A second agent for a task and new ad-hoc agents (`n`), swapping
-(`HJKL`), hiding single panes, `panes.json`, attention flags and archiving (5).
+(`HJKL`), `panes.json`, attention flags and archiving (5).
