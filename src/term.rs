@@ -639,4 +639,27 @@ mod tests {
         h.join().unwrap();
         assert!(start.elapsed() < Duration::from_secs(5));
     }
+
+    /// On macOS a program isn't gone until what it wrote has been read, so someone has to go on
+    /// reading after the pane has closed.
+    #[test]
+    fn a_program_that_is_still_writing_ends_when_its_pane_closes() {
+        let cwd = std::env::current_dir().unwrap();
+        let size = Size { rows: 10, cols: 40 };
+        // It goes on through the hangup, so it has to be killed while writing.
+        let line = if cfg!(windows) {
+            "for /l %i in (0,0,1) do @echo output"
+        } else {
+            "trap '' HUP; while :; do echo output; done"
+        };
+        let mut term = Term::spawn(&cwd, &command_line(line), &[], size, 100).unwrap();
+        wait_for(&mut term, "output", |term| {
+            term.parser().screen().contents().contains("output")
+        });
+        let (done, closed) = mpsc::channel();
+        let reaper = term.close(()).expect("a reaper thread");
+        thread::spawn(move || done.send(reaper.join().is_ok()));
+        let closed = closed.recv_timeout(Duration::from_secs(20));
+        assert_eq!(closed, Ok(true), "still closing");
+    }
 }
