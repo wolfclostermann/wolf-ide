@@ -847,6 +847,45 @@ fn hiding_the_last_session_leaves_the_sidebar_to_bring_it_back() {
     finish(app);
 }
 
+/// Its Claude isn't there to be seen, so its file is shown as for a task that isn't open.
+#[test]
+fn a_hidden_task_is_previewed() {
+    let mut app = app(80, 12);
+    app.shown_mut().set_task("ida");
+    app.sidebar
+        .set_projects(vec![project("one", &[("alpha", "ida")])]);
+    app.refresh_sidebar();
+    let id = app.shown().id();
+    select(&mut app, id);
+    assert!(app.preview().is_none());
+    // The last one, and then one beside another.
+    for left in [0, 1] {
+        press(&mut app, 'x', KeyModifiers::NONE);
+        assert_eq!((app.workspaces.len(), app.hidden.len()), (left, 1));
+        assert!(
+            app.preview()
+                .is_some_and(|(_, t)| t.doc.id.as_deref() == Some("ida"))
+        );
+        let all = screen_text(&draw(&mut app, SCREEN));
+        assert!(all.contains(" preview ") && all.contains("alpha"), "{all}");
+        assert!(!all.contains("No session is shown"), "{all}");
+        enter(&mut app);
+        assert_eq!(app.shown().id(), id);
+        assert!(app.preview().is_none() && app.hidden.is_empty());
+        if left == 0 {
+            open(&mut app);
+            select(&mut app, id);
+            assert!(app.preview().is_none(), "in the background, not hidden");
+        }
+    }
+    // An agent without a task has no file.
+    let other = app.workspaces[0].id();
+    select(&mut app, other);
+    press(&mut app, 'x', KeyModifiers::NONE);
+    assert!(app.preview().is_none() && app.hidden.len() == 1);
+    finish(app);
+}
+
 /// Text on the screen of `id`, without its program having to write it.
 fn feed_hidden(app: &App, id: WorkspaceId) {
     let term = app.session(id).unwrap().term();

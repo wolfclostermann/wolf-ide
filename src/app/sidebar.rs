@@ -43,12 +43,13 @@ impl App {
     }
 
     /// The task previewed over the main pane: the selected one, while the sidebar is focused in
-    /// COMMAND, unless it is open (then its orchestrator is what there is to see).
+    /// COMMAND, unless it is open (then its orchestrator is what there is to see) and not hidden.
     pub fn preview(&self) -> Option<(&Project, &Task)> {
         if !self.sidebar_focused || self.mode != Mode::Command {
             return None;
         }
-        if self.sidebar.selected_row()?.workspace.is_some() {
+        let row = self.sidebar.selected_row()?;
+        if row.workspace.is_some() && !row.hidden {
             return None;
         }
         self.sidebar.selected_task()

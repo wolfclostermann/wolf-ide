@@ -610,6 +610,8 @@ number or position can't reach one. What goes by session looks at both lists (`A
 - **`x` on a task whose Claude has exited** hides it too, so that `⏎` resumes it, while `X` and then `⏎`
   starts a new conversation. **An agent without a task** can't be started again, so once nothing runs in
   it `x` closes it.
+- **Its task is previewed** in the sidebar like one that isn't open (§4.3), as its Claude isn't there to see.
+  After hiding the last session from its row, that covers the text of the empty main area.
 - **On a hidden one** selected in the sidebar, `x` gives a notice, and `X` ends it as above.
 
 **Without a session** on the screen (decided with the user on 2026-12-28), once the last one is hidden or
@@ -682,8 +684,8 @@ Settled when building it (`sidebar`, `sidebar_view`, `app::sidebar`; milestone 2
   selects the project. The first time the sidebar is focused it selects the workspace shown.
 - **`⏎`:** folds or unfolds a project; shows an open agent or task, hidden or not, and focuses the main pane;
   opens a task that isn't open, or whose Claude has failed (below).
-- **Preview:** while the sidebar is focused in COMMAND and a task that isn't open is selected, the
-  main pane shows its title, project, priority, repos, progress and the text of TASK.md, rendered
+- **Preview:** while the sidebar is focused in COMMAND and a task that isn't open, or is hidden (§4.2), is
+  selected, the main pane shows its title, project, priority, repos, progress and the text of TASK.md, rendered
   as the viewer does (§4.1) without its front matter and first `# ` heading, and cut at the bottom
   (no scrolling: `v` reads it). Only its first 32 KiB are rendered. The orchestrator underneath
   keeps running and keeps its size.
