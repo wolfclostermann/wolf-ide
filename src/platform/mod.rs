@@ -10,6 +10,7 @@ pub mod input_poll;
 #[cfg(windows)]
 mod job;
 pub mod process;
+pub mod program;
 pub mod shell;
 // Only Windows reads through it; its tests run everywhere.
 #[cfg_attr(not(windows), allow(dead_code))]

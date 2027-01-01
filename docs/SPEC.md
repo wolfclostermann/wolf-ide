@@ -46,7 +46,7 @@ Built and used on **Windows first**; macOS compiles and runs its tests in CI fro
 | --- | --- |
 | `libc` `dup` + `poll` on the PTY master, 500 ms timeout | A blocking reader thread per pane on `portable-pty`'s reader (ConPTY on Windows). It exits on EOF / error, or when the pane's weak references are gone after the next read. |
 | SIGHUP, wait 200 ms, SIGKILL, reap | End the program with what it started (§4.2 "Ending what a program started") on a short-lived thread, then wait. Same "no zombies, no UI stall" rule. |
-| `$SHELL -l` | `pwsh` on Windows (falling back to `powershell.exe`), `$SHELL -l` on macOS. |
+| `$SHELL -l` | `pwsh` on Windows (falling back to `powershell`, then `cmd`), `$SHELL -l` on macOS (falling back to `/bin/zsh`), or the `shell` setting (§4.1 "Shell panes"). |
 | Double-tap Ctrl via kitty keyboard protocol | The detector is `keys::DoubleTap` (§4.4 "Double-tap Ctrl"). On Windows, win32-input-mode (below) reports bare Ctrl press / release in every console host; in the fallback without it the detector is off. On macOS it is off by default and opt-in through the kitty protocol (`WI_KITTY_KEYBOARD=1`, below), pending a decision. Where it is off a notice says so; `Ctrl-a` always works. |
 | `open` / `xdg-open` | `open` on macOS, `start` (via `cmd /c start ""`) on Windows. |
 
@@ -318,7 +318,7 @@ merely inside one (a versioned home folder, say) is refused.
 From `directories` (per OS). As clanker-wrangler §9: `config.toml`, `panes.json`,
 `sessions/<pane-key>.json`, `recent.toml`, `crash.log`; plus `open/` (§3.4) and `builds/` (§6).
 
-Config sections: top level (`projects_root`, `scan_depth`, `command`, `restore_panes`,
+Config sections: top level (`projects_root`, `scan_depth`, `command`, `shell`, `restore_panes`,
 `scrollback`, default 10 000 lines), `[keys]`, `[layout]`, `[worktrees]` (`root`, `branch_prefix` = `wolf/`),
 `[tracker]` (`dir`, `brief_agents`), `[subagents]` (§5.4).
 
@@ -326,7 +326,7 @@ Config sections: top level (`projects_root`, `scan_depth`, `command`, `restore_p
 
 | Section | Key = default |
 | --- | --- |
-| top level | `projects_root = '~/Projects'`, `scan_depth = 3`, `command = "claude"`, `restore_panes = true`, `scrollback = 10000` |
+| top level | `projects_root = '~/Projects'`, `scan_depth = 3`, `command = "claude"`, `shell = ""` (the user's own, §4.1), `restore_panes = true`, `scrollback = 10000` |
 | `[keys]` | `mode_toggle = "double-ctrl"`, `double_tap_ms = 350`, `command_key = "ctrl-a"` |
 | `[layout]` (cells) | `min_pane_width = 80`, `min_pane_height = 12`, `sidebar_width = 24`, `collapse_empty_workspaces = true` |
 | `[worktrees]` | `root` (§3.2), `branch_prefix = "wolf/"` |
@@ -337,7 +337,7 @@ Config sections: top level (`projects_root`, `scan_depth`, `command`, `restore_p
   is put in place without ever replacing a file, and an existing one is only read.
 - What can't be used keeps its default and gives a warning naming the key: a wrong type or value,
   an unknown key. A file that isn't valid TOML or UTF-8 gives all the defaults.
-- `command` is a string, split at spaces, or a list of strings. `projects_root`, `tracker.dir`
+- `command` and `shell` are a string, split at spaces, or a list of strings. `projects_root`, `tracker.dir`
   and `worktrees.root` must be full paths once a leading `~` is expanded.
 - Key names (`mode_toggle`, `command_key`) are checked by what binds them, not on loading.
 
@@ -389,7 +389,7 @@ As clanker-wrangler §4.1 (agent, shell, editor, viewer; no settings pane in the
 | **Build** | The task's `wi run` output and run history (§6) |
 
 **Viewer, shell and editor panes** (agreed with the user on 2026-12-28; milestone 3. Of these, reading
-a file from the sidebar, below, and `x` and `X`, §4.2 "Hiding and closing", are built):
+a file from the sidebar and shells, both below, and `x` and `X`, §4.2 "Hiding and closing", are built):
 
 - **Viewer (`v`):** the selected task's TASK.md or project's PROJECT.md, whether or not the task is
   open. It fills the main pane, renders the Markdown, scrolls with the usual keys and the wheel and
@@ -401,10 +401,39 @@ a file from the sidebar, below, and `x` and `X`, §4.2 "Hiding and closing", are
   `editor` setting, else `$VISUAL`, else `$EDITOR`, else `edit` on Windows and `vi` on macOS.
 - A shell or editor pane closes when its program ends. Claude told to end (`/exit`) takes its session
   along (§4.2); after a failure its pane stays, showing `exited`.
-- **`x`** closes the focused pane, along with what its program started. On Claude's pane it hides the
-  whole session, which goes on running. **`X`** ends the session, after a second `X` or on holding it (§4.2 "Hiding and
-  closing").
+- **`x`** hides a shell or editor pane, whose program goes on running, and on Claude's pane the whole session.
+  **`X`** closes a shell at once, along with what it started, and ends the session after a second `X` or on
+  holding it. An editor will ask before `X` too, as it may hold unsaved text. A viewer has nothing running, so
+  both close it (§4.2 "Hiding and closing").
 - Each task has one orchestrator for now: starting another agent (`n`) is milestone 5.
+
+**Shell panes** (settled when building them: `app::shell`, `platform::shell`, `platform::program`;
+milestone 3, step 4).
+
+- **Opening:** `!` in COMMAND opens a shell beside Claude, focused and in INSERT, in the folder that the
+  focused pane was started in: a `cd` in a shell isn't followed. From a subagent it is the folder Claude was
+  started in.
+- **From the sidebar** it opens in the session of the selected task or agent, in Claude's folder, and shows that
+  session, bringing it back if it is hidden. The row of a hidden pane stands for its session. On a task that isn't open, a
+  project or nothing a notice says so. While a file is being read `!` does nothing, as most keys there.
+- **Which shell:** the `shell` setting, else the first there is: on Windows `pwsh`, `powershell`, `cmd`
+  (`%ComSpec%`); on macOS `$SHELL`, `/bin/zsh`, `/bin/sh`, each with `-l`. A configured one gets only the arguments given there, and there is no
+  falling back from it. Programs are looked for on the `PATH` that the pane gets.
+- **If it can't be started**, or the folder is gone, a notice says why, and nothing else changes: the session
+  selected isn't shown either.
+- **Title:** `pwsh 2 · web · …`: the shell's name, with the lowest free number from 2 on if the session has another of that name,
+  hidden ones included; the folder; then the window title it sets, cut to 30 cells, unless that is only the
+  path of the shell itself, as Windows sets it; and its status.
+- **Environment:** that of `wi`, and on Windows with what the registry has for new terminals. What a Claude
+  Code session sets for the programs it starts (`CLAUDECODE`, `CLAUDE_CODE_SESSION_ID`, …) is taken out for
+  every pane, for a `wi` started from one; what the user sets for Claude Code stays. The variable that `wi` gives the Claude of a task (§7.1)
+  isn't given to shells.
+- **It fails at once:** if a program ends with an error within 2 s of starting, a notice gives its exit code and the
+  first line on its screen, as the pane is gone. (Windows PowerShell takes 0.8 s to refuse a bad option.)
+- **Checked with real shells** on Windows (`real_shells_can_be_used`, not run in CI): `pwsh`, Windows PowerShell, `cmd` and Git Bash take
+  typing, `Ctrl-C`, the arrow keys and a new size, and Git Bash ends on `Ctrl-D`. Not tried with any on macOS.
+  Programs inherit on Windows whether to heed `Ctrl-C`: in a `wi` started by something that had it off,
+  it does nothing in the panes either.
 
 **Reading from the sidebar** (settled when building it: `markdown`, `viewer`, `viewer_view`,
 `app::viewer`; milestone 3, step 1).
@@ -473,8 +502,7 @@ doesn't fit, the one focused longest ago collapses to a one-line row at the bott
 focused. `h` `j` `k` `l` go to the pane in that direction, and on from the main area to the sidebar and the
 subagent column. INSERT types into the focused pane. `z` zooms the focused pane and back.
 
-Settled when building it (`tiling`, `app::pane`, `app::workspace`). Nothing in the UI opens a second
-pane yet, so for now only tests see more than one.
+Settled when building it (`tiling`, `app::pane`, `app::workspace`):
 
 - **Layout:** two go side by side if both get the minimum width, else one above the other. More go in
   two rows, the upper one with the odd one, or in a single row where the height allows no second.
@@ -487,10 +515,10 @@ pane yet, so for now only tests see more than one.
 - **Too small:** where not even two fit, one is open and the others are rows. With the defaults, a window
   needs 25 lines to show two panes one above the other, and 264 columns for side by side. The open pane keeps at least 3 lines; rows without
   room aren't drawn, but the keys still reach them.
-- **Collapsed row:** `▸ name · title · status`, dim.
+- **Collapsed row:** `▸ name · title · status`, dim; a shell's has its folder after the name.
 - **Zoom** gives the focused pane the main area, not the sidebar or the subagent column. The rows are
-  hidden too, and its title says `zoomed`. It lasts until `z`, until a pane is opened, or until it is
-  closed or the only one left, and each
+  hidden too, and its title says `zoomed`. It lasts until `z`, until a pane is opened or brought back, or until it is
+  hidden, closed or the only one left, and each
   workspace has its own. With a single pane, or the focus on the sidebar or a subagent, `z` only shows
   a notice.
 - **Sizes:** each open pane's PTY gets the size it is drawn at, once per change, just before that
@@ -499,7 +527,7 @@ pane yet, so for now only tests see more than one.
 - **Output** of a collapsed or zoomed-away pane is parsed, and its exit noticed, without redrawing.
 - **Only the focused pane shows its cursor.**
 - **Claude's pane** is always the first. The session, `exited`, the status in the sidebar and the
-  task's lock go by it alone. Starting it again (§4.3) replaces that pane and keeps the others
+  task's lock go by it alone. Starting it again (§4.3) replaces that pane and keeps the others, hidden ones too,
   running, with the focus on it, or left where it is if the user is typing or reading.
 - **A pane need not have a program** (the viewer): it takes the focus, and keys and pastes go nowhere.
 
@@ -533,16 +561,16 @@ panes beside it.
 | Asks first | no | yes, for a second `X`, or for holding it |
 | In the sidebar | still listed, marked `◁` | its task isn't open any more; an agent without a task goes |
 | `⏎` on it there | brings back the same live session | starts a new conversation |
-| **A pane beside Claude's** | closes it, ending its program | the same |
+| **A pane beside Claude's** | hides it, and its program goes on ("Hidden panes", below); closes one without a program | closes it at once, ending its program and what that started |
 
 Settled when building it:
 
-- **A pane beside Claude's** closes at once, without asking. The focus falls to the pane focused before
+- **A pane beside Claude's** is hidden or closes at once, without asking. The focus falls to the pane focused before
   it. A drag or selection in it ends, copying nothing. The mode stays as it is.
-- **It closes by itself** when its program ends, whatever the exit code and also in the background. In
+- **It closes by itself** when its program ends, whatever the exit code and also in the background or hidden. In
   INSERT, typing then goes to the pane the focus falls to.
-- **`X` asks first:** a notice says what would end (`X again, or holding it, ends “name”, with Claude and
-  1 pane beside it`), and another `X` does it. That counts from 0.5 s after the last one, so a double press
+- **`X` asks first:** a notice says what would end (`X again, or holding it, ends “name”, with Claude,
+  1 pane beside it and 1 hidden pane`), and another `X` does it. That counts from 0.5 s after the last one, so a double press
   doesn't, and only while the notice shows, 5 s. Any other key (`x` too), a
   click, the wheel or a paste takes the warning back. Moving the mouse, a bare Shift, Ctrl or Alt and what
   programs do don't, but a double tap of Ctrl does.
@@ -559,12 +587,12 @@ Settled when building it:
     key repeat as `x`, which is ignored until it is let go too.
   - **Without releases** (macOS, unless the keyboard protocol is on) presses less than 0.5 s apart are one
     that is held. If the first repeat takes longer, it counts as the second `X` and ends the session then.
-    `x` within 0.5 s of `X` does nothing there, and quick single presses of `X` close only one pane.
+    `x` within 0.5 s of `X` does nothing there, and quick single presses of `x` or `X` hide or close only one pane.
   - **It acts once:** on a pane beside Claude's, and on a session in which nothing runs. What is
-    shown next is left alone.
-- **`X` without asking** if nothing runs in it any more: Claude has exited, and so has every pane beside it.
+    shown next is left alone. So does `x` held.
+- **`X` without asking** if nothing runs in it any more: Claude has exited, and so has every other pane, hidden ones included.
 - **Claude told to end is `X` without the question** (decided with the user on 2027-01-01): `/exit`, or
-  Ctrl-C or Ctrl-D twice. The session goes, with the panes beside Claude's and the lock, and `⏎` on its
+  Ctrl-C or Ctrl-D twice. The session goes, with the panes beside Claude's, the hidden ones and the lock, and `⏎` on its
   task starts a new conversation. Also in the background, hidden, and without a task. A notice says so.
   - Told to end is exit code 0. Real Claude does that for all three, and exits with 1 when it can't resume
     (2.1.358 on Windows, `real_claude_exits_with_0_only_when_told_to`).
@@ -589,6 +617,24 @@ Settled when building it:
 - **Capital or not** goes by the character alone: some terminals report Shift with a capital, others don't,
   and Caps Lock makes one without it.
 - **While a file is being read** (§4.1) both do nothing.
+
+**Hidden panes** (decided by the user on 2027-01-01: "closing a shell: x should hide, X should close"; the
+details settled when building it). `x` never ends a program. The workspace keeps them in a list of their own
+(`Workspace::hidden`), so that tiling, focus, zoom, the mouse and the key hints only ever see the others.
+
+- **`x`** shows a notice saying how to get it back. The others are tiled without it.
+- **In the sidebar** each has a row of its own, under that of its task or agent and further in, with `◁` and
+  its program's status. Panes that aren't hidden have none, to keep the sidebar short. Those of a folded project's tasks aren't
+  listed.
+- **On its row** `⏎` shows its session, bringing that back too if it is hidden, with the pane focused and the mode still
+  COMMAND. `X` closes it at once; `x` only says that it is hidden already. The preview and `v` are those
+  of its task, as on the task's own row; for an agent without a task there are none.
+- **Its row goes** when it is brought back, closed or ends. If it was selected, its task or agent is then.
+- **It is looked after** like one in the background: its output is read, its end noticed, its clipboard writes
+  dropped. It keeps its size until it is drawn again. Only its row redraws anything.
+- **Coming back** it has its old place among the panes, by the order they were opened, and its scrollback.
+- **Hiding or bringing back the session** leaves which of its panes are hidden as it was, and so does starting its
+  Claude again. Ending the session and quitting end them too, and the warning counts them.
 
 **Hidden sessions.** `App` keeps them in a list of their own (`App::hidden`), so that all that goes by
 number or position can't reach one. What goes by session looks at both lists (`App::sessions`).
@@ -627,7 +673,7 @@ session back, and an empty subagent column, all at the same places as before.
   `X end` only if there are hidden sessions.
 - `wi` still starts with a session of its own (§4.3).
 
-**Ending what a program started** (`platform::descendants`; `X`, `x` on a pane, a pane closing itself, starting Claude
+**Ending what a program started** (`platform::descendants`; `X`, a pane closing itself, starting Claude
 again in the place of an exited one, and quitting). All off the UI thread. What was made to outlive the
 program is left alone, since Claude Code has a background service that sessions in other terminals
 share, and a shell may start anything.
@@ -679,6 +725,7 @@ Settled when building it (`sidebar`, `sidebar_view`, `app::sidebar`; milestone 2
   `✓ all done` wait for attention flags (milestone 5). Long names are cut with `…`. Projects start
   unfolded, and folding lasts until `wi` quits.
 - **`x`** hides the session of the selected task or agent, **`X`** ends it (§4.2 "Hiding and closing").
+- **Hidden panes** have rows under their task or agent (§4.2 "Hidden panes").
 - **Selection:** follows its project or task by id (by file while it has none) through tracker
   changes. If it goes, the one now at that place is selected; a task moved into a folded project
   selects the project. The first time the sidebar is focused it selects the workspace shown.
@@ -749,11 +796,12 @@ and in INSERT they are typed as usual):
 | `h` / `l` | Focus the pane to the left / right: sidebar, the panes of the main area, subagent column |
 | `j` / `k` | Next / previous within the focused column, wrapping: sidebar entries, or subagents as `s` / `S` (column order, collapsed rows included). In the main area, the pane below / above |
 | `z` | Zoom the focused pane of the main area, and back (§4.2) |
-| `x` | Close the focused pane, or on Claude's pane and in the sidebar hide the session (§4.2) |
-| `X` | End the session, after a second `X` or holding it for 1 s; on a pane beside Claude's as `x` (§4.2) |
+| `!` | Open a shell beside Claude (§4.1 "Shell panes") |
+| `x` | Hide the focused pane, or on Claude's pane and in the sidebar the session (§4.2) |
+| `X` | End the session, after a second `X` or holding it for 1 s; close a pane beside Claude's, or a hidden one selected in the sidebar, at once (§4.2) |
 | `Ctrl-d` / `Ctrl-u` | Scroll the focused pane half its height down / up. In the sidebar, move the selection that far |
 | `g` / `G` | The focused pane's top / back to following the latest output. In the sidebar, the first / last entry |
-| `⏎` | In the sidebar, fold a project, or show or open a task (§4.3) |
+| `⏎` | In the sidebar, fold a project, show or open a task (§4.3), or bring back a hidden pane (§4.2) |
 
 - **The main pane** below is the pane of the main area that was focused last. With several (§4.2),
   `h` `j` `k` `l` go to the nearest one in that direction, and of two equally near, the one focused last.
@@ -781,11 +829,12 @@ and in INSERT they are typed as usual):
   full-screen program may use those keys for something else, so there these do nothing (agreed with
   the user on 2026-12-30).
 - The letters count only without Ctrl or Alt, and `d` / `u` only with Ctrl alone (not AltGr).
-- The status line's COMMAND hints list `q quit`, `x hide`, `X end`, `N new`, `i insert`, `hjkl` and
-  `^d/^u scroll` first, since a narrow window cuts the end. With several panes in the main area `z zoom` is
-  among them, and `X end` and `N new` come after scrolling, so that the others still fit in 80 columns; on a
-  pane beside Claude's it is `x close`, without `X`. While the sidebar
-  is focused they give `x hide`, `X end`, `N new`, `⏎ open/fold`, `v read` and `g/G jump`; while the viewer or its list is open, its own keys
+- The status line's COMMAND hints list `q quit`, `x hide`, `X end`, `N new`, `! shell`, `i insert` and
+  `hjkl ^d^u move` first, since a narrow window cuts the end: these fit in 80 columns. With several panes in the main area
+  there are `hjkl`, `z zoom` and `^d/^u scroll`, and `X end` and `N new` come after those, so that the others
+  still fit. On a pane with a program beside Claude's it is `x hide` and `X close`, with `! shell` after scrolling; on one without, `x close`. While the sidebar
+  is focused they give `x hide`, `X end`, `N new`, `⏎ open/fold`, `v read`, `! shell` and `g/G jump`, and on a hidden pane's row
+  `⏎ bring back` and `X close`; while the viewer or its list is open, its own keys
   (§4.1). In COMMAND the session id is shown only in a window of 104 columns or more, so that in a
   narrower one the hints have the whole line.
 - While the viewer is open it is the focused pane (§4.1 "Reading from the sidebar").

@@ -80,6 +80,8 @@ fn row_line(row: &Row, shown: bool, width: usize) -> Line<'static> {
             Style::new().add_modifier(Modifier::BOLD),
         ),
         Kind::Task | Kind::Agent => (vec![Span::raw("  "), status()], Style::new()),
+        // Further in than the task or agent it belongs to.
+        Kind::Pane => (vec![Span::raw("    "), status()], Style::new()),
         Kind::Heading => (Vec::new(), dim().add_modifier(Modifier::BOLD)),
     };
     let mut line = Line::from(lead);
@@ -161,8 +163,9 @@ fn start_of(body: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sidebar::Open;
     use crate::sidebar::tests::project;
+    use crate::sidebar::{Open, OpenPane};
+    use crate::tiling::PaneId;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
 
@@ -177,8 +180,13 @@ mod tests {
     }
 
     fn sample() -> Sidebar {
+        let pane = |name: &str, status| OpenPane {
+            id: PaneId::next(),
+            name: name.to_string(),
+            status,
+        };
         let mut sidebar = Sidebar::default();
-        sidebar.set_height(8);
+        sidebar.set_height(11);
         sidebar.set_projects(vec![
             project(
                 "Kroak Time",
@@ -193,6 +201,10 @@ mod tests {
                 task: None,
                 status: Status::Working,
                 hidden: false,
+                panes: vec![
+                    pane("pwsh", Status::Idle),
+                    pane("a long name for it", Status::Working),
+                ],
             },
             Open {
                 id: WorkspaceId(1),
@@ -200,6 +212,7 @@ mod tests {
                 task: None,
                 status: Status::Idle,
                 hidden: true,
+                panes: vec![pane("zsh 2", Status::Idle)],
             },
             Open {
                 id: WorkspaceId(2),
@@ -207,6 +220,7 @@ mod tests {
                 task: None,
                 status: Status::Exited,
                 hidden: true,
+                panes: Vec::new(),
             },
         ]);
         sidebar
@@ -217,7 +231,7 @@ mod tests {
         let mut sidebar = sample();
         sidebar.select(3);
         sidebar.toggle_fold();
-        let mut terminal = Terminal::new(TestBackend::new(24, 10)).unwrap();
+        let mut terminal = Terminal::new(TestBackend::new(24, 13)).unwrap();
         terminal
             .draw(|f| draw(f, &sidebar, f.area(), Some(WorkspaceId(0)), true, true))
             .unwrap();
@@ -231,7 +245,10 @@ mod tests {
                 "│▸ wolf-ide            │",
                 "│Agents                │",
                 "│  ● wolf-ide ◀        │",
+                "│    ○ pwsh ◁          │",
+                "│    ● a long name f… ◁│",
                 "│  ○ scratch ◁         │",
+                "│    ○ zsh 2 ◁         │",
                 "│  × a name too long… ◁│",
                 "└──────────────────────┘",
             ]

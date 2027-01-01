@@ -38,6 +38,8 @@ pub struct Config {
     pub scan_depth: usize,
     /// The orchestrator's program and its first arguments.
     pub command: Vec<String>,
+    /// The program and first arguments of a shell pane; empty for the user's own shell.
+    pub shell: Vec<String>,
     pub restore_panes: bool,
     /// Scrollback lines per pane.
     pub scrollback: usize,
@@ -85,6 +87,7 @@ impl Default for Config {
             projects_root: expand_path(PROJECTS_ROOT),
             scan_depth: 3,
             command: vec![CLAUDE.to_string()],
+            shell: Vec::new(),
             restore_panes: true,
             scrollback: 10_000,
             keys: Keys {
@@ -186,6 +189,10 @@ fn default_text() -> String {
 # ['C:\Program Files\claude.exe', '--verbose']
 # command = "{command}"
 
+# The shell that ! opens, written like command. Empty: pwsh on Windows, or else powershell or cmd, and
+# $SHELL on macOS.
+# shell = ""
+
 # Reopen the last session's panes on start.
 # restore_panes = {restore_panes}
 
@@ -280,6 +287,7 @@ fn parse(bytes: &[u8]) -> Loaded {
     root.path("projects_root", &mut config.projects_root, &mut warnings);
     root.number("scan_depth", 0, &mut config.scan_depth, &mut warnings);
     root.command("command", &mut config.command, &mut warnings);
+    root.command_or_empty("shell", &mut config.shell, &mut warnings);
     root.flag("restore_panes", &mut config.restore_panes, &mut warnings);
     root.number("scrollback", 0, &mut config.scrollback, &mut warnings);
 
@@ -435,6 +443,22 @@ impl Section {
         });
     }
 
+    /// As [`Section::command`], or an empty string for none.
+    fn command_or_empty(
+        &mut self,
+        key: &str,
+        target: &mut Vec<String>,
+        warnings: &mut Vec<String>,
+    ) {
+        let blank = |v: &Value| v.as_str().is_some_and(|s| s.trim().is_empty());
+        if self.table.get(key).is_some_and(blank) {
+            self.table.remove(key);
+            target.clear();
+        } else {
+            self.command(key, target, warnings);
+        }
+    }
+
     /// A string, split at spaces, or a list of strings taken as they are.
     fn command(&mut self, key: &str, target: &mut Vec<String>, warnings: &mut Vec<String>) {
         let expected = "a command: a string or a list of strings";
@@ -564,8 +588,8 @@ mod tests {
                 format!("{}\n", setting.unwrap_or(line))
             })
             .collect();
-        assert_eq!(settings, 19);
-        assert_eq!(text.parse::<Table>().unwrap().len(), 10);
+        assert_eq!(settings, 20);
+        assert_eq!(text.parse::<Table>().unwrap().len(), 11);
         let loaded = loaded(text.as_bytes());
         assert_eq!(loaded.warnings, Vec::<String>::new());
         assert_eq!(loaded.config, Config::default());
@@ -577,6 +601,7 @@ mod tests {
         let p = path.display();
         let text = format!(
             "projects_root = '{p}'\nscan_depth = 0\ncommand = ['my claude', '-v']\n\
+             shell = 'bash --login'\n\
              restore_panes = false\nscrollback = 0\n\
              [keys]\nmode_toggle = 'f12'\ndouble_tap_ms = 500\ncommand_key = 'ctrl-b'\n\
              [layout]\nmin_pane_width = 40\nmin_pane_height = 5\nsidebar_width = 30\n\
@@ -592,6 +617,7 @@ mod tests {
             projects_root: path.clone(),
             scan_depth: 0,
             command: vec!["my claude".to_string(), "-v".to_string()],
+            shell: vec!["bash".to_string(), "--login".to_string()],
             restore_panes: false,
             scrollback: 0,
             keys: Keys {
@@ -673,6 +699,8 @@ mod tests {
             ("command = ''", "command"),
             ("command = []", "command"),
             ("command = ['claude', 1]", "command"),
+            ("shell = 1", "shell"),
+            ("shell = []", "shell"),
             ("projects_root = 'relative'", "projects_root"),
             ("[keys]\ncommand_key = ' '", "keys.command_key"),
             ("[keys]\ndouble_tap_ms = 0", "keys.double_tap_ms"),

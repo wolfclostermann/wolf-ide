@@ -1,4 +1,4 @@
-//! `x` and `X` (SPEC §4.2 "Hiding and closing"): hiding a session and bringing it back, ending one,
+//! `x` and `X` (SPEC §4.2 "Hiding and closing"): hiding a session or a pane, ending a session,
 //! closing a pane, a session whose Claude has ended, and `wi` without any session on the screen. Ending the programs happens off the UI
 //! thread; [`App::tick`] forgets the threads that are done.
 
@@ -10,11 +10,19 @@ use super::{App, Mode, Workspace, WorkspaceId};
 use crate::keys::{self, REPEAT};
 use crate::notice;
 use crate::sidebar::Kind;
+use crate::tiling::PaneId;
 
 /// How long another `X` counts as the answer to the warning: as long as that is on the screen.
 const CONFIRM: Duration = notice::LIFETIME;
 /// How long `X` has to be held to be its own answer.
 const HOLD: Duration = Duration::from_secs(1);
+
+/// Which of the two keys.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Key {
+    Hide,
+    End,
+}
 
 const NOT_A_SUBAGENT: &str =
     "x and X are for a session or a pane of the main area: a subagent ends with its Claude";
@@ -37,28 +45,28 @@ fn is_plain(key: &KeyEvent, c: char) -> bool {
 }
 
 impl App {
-    /// `x`: close the focused pane of the main area. On Claude's, or in the sidebar, hide the
-    /// session.
+    /// `x`: hide the focused pane of the main area. On Claude's, or in the sidebar, hide the session.
+    /// Held, it does one thing only.
     pub(super) fn hide_focused(&mut self, now: Instant) {
-        if let Some(id) = self.focused_session(now) {
+        if let Some(id) = self.focused_session(Key::Hide, now) {
             self.hide_session(id, now);
         }
     }
 
-    /// `X`: as `x`, but the session is ended. Held, it does one thing only: a repeat counts for nothing
-    /// but the warning that the key has given.
+    /// `X`: close the focused pane, or end the session. Held, it does one thing only: a repeat counts for
+    /// nothing but the warning that the key has given.
     pub(super) fn end_focused(&mut self, now: Instant) {
         if self.held.since().is_some() && self.confirm_end.is_none() {
             return;
         }
-        if let Some(id) = self.focused_session(now) {
+        if let Some(id) = self.focused_session(Key::End, now) {
             self.end_session(id, now);
         }
     }
 
-    /// The session that `x` or `X` is for. If it is for a pane beside Claude's that is closed here,
-    /// and if it is for nothing a notice says so.
-    fn focused_session(&mut self, now: Instant) -> Option<WorkspaceId> {
+    /// The session that `key` is for. If it is for a pane other than Claude's that is hidden or closed
+    /// here, and if it is for nothing a notice says so.
+    fn focused_session(&mut self, key: Key, now: Instant) -> Option<WorkspaceId> {
         // A held key must not go on to the session shown next, and close a pane there.
         let held = self.held.since().is_some();
         if let Some(last) = &mut self.session_left
@@ -68,25 +76,80 @@ impl App {
             return None;
         }
         self.session_left = None;
+        // `X` held comes here only for its warning, which is for a session.
+        if held && key == Key::Hide {
+            return None;
+        }
         if self.sidebar_focused {
-            return self.selected_session(now);
+            if let Some(pane) = self.sidebar.selected_row().and_then(|r| r.pane) {
+                self.on_hidden_pane(pane, key, now);
+                return None;
+            }
+            return self.selected_session(NOTHING_SELECTED, now);
         }
         let workspace = self.current_mut()?;
         if workspace.column().focused().is_some() {
             self.notices.show(NOT_A_SUBAGENT, now);
             return None;
         }
-        let pane = workspace.focused_pane().id();
-        let Some(closed) = workspace.close_pane(pane) else {
+        if workspace.orchestrator_focused() {
             return Some(workspace.id());
-        };
-        self.closing.extend(closed.reaper);
-        self.ignore_drag |= closed.held;
+        }
+        let pane = workspace.focused_pane();
+        let (id, name) = (pane.id(), pane.name().to_string());
+        if key == Key::Hide
+            && let Some(held) = workspace.hide_pane(id)
+        {
+            self.ignore_drag |= held;
+            let text = format!(
+                "\u{201c}{name}\u{201d} is hidden and runs on: \u{23ce} on it in the sidebar brings it back"
+            );
+            self.notices.show(text, now);
+        } else if let Some(closed) = workspace.close_pane(id) {
+            self.closing.extend(closed.reaper);
+            self.ignore_drag |= closed.held;
+        }
+        self.refresh_sidebar();
         None
     }
 
-    /// The open session selected in the sidebar; a notice says so if there is none.
-    fn selected_session(&mut self, now: Instant) -> Option<WorkspaceId> {
+    /// `x` or `X` on the row of hidden pane `id`.
+    fn on_hidden_pane(&mut self, id: PaneId, key: Key, now: Instant) {
+        let Some(session) = self.session_hiding(id) else {
+            return;
+        };
+        if key == Key::End {
+            let closed = self.session_mut(session).and_then(|w| w.close_pane(id));
+            self.closing.extend(closed.and_then(|c| c.reaper));
+            self.refresh_sidebar();
+            return;
+        }
+        let hidden = self
+            .session(session)
+            .map_or(&[][..], Workspace::hidden_panes);
+        let name = hidden
+            .iter()
+            .find(|p| p.id() == id)
+            .map_or("", |p| p.name());
+        let text = format!(
+            "\u{201c}{name}\u{201d} is hidden already: \u{23ce} brings it back, X closes it"
+        );
+        self.notices.show(text, now);
+    }
+
+    /// The session, itself hidden or not, that has `pane` hidden.
+    pub(super) fn session_hiding(&self, pane: PaneId) -> Option<WorkspaceId> {
+        let hides = |w: &&Workspace| w.hidden_panes().iter().any(|p| p.id() == pane);
+        self.sessions().find(hides).map(Workspace::id)
+    }
+
+    /// The open session selected in the sidebar. If there is none a notice says so, or `otherwise` if
+    /// no task is selected either.
+    pub(super) fn selected_session(
+        &mut self,
+        otherwise: &str,
+        now: Instant,
+    ) -> Option<WorkspaceId> {
         let row = self.sidebar.selected_row();
         let id = row.and_then(|r| r.workspace);
         if id.is_none() {
@@ -97,7 +160,7 @@ impl App {
                 Some(r) if r.kind == Kind::Task => {
                     format!("\u{201c}{}\u{201d} isn't open", r.title)
                 }
-                _ => NOTHING_SELECTED.to_string(),
+                _ => otherwise.to_string(),
             };
             self.notices.show(text, now);
         }
@@ -116,12 +179,12 @@ impl App {
 
     /// Hide session `id`: it goes on, off the screen and without a number. An ad-hoc agent in which
     /// nothing runs any more is closed: it couldn't be started again.
-    fn hide_session(&mut self, id: WorkspaceId, now: Instant) {
+    pub(super) fn hide_session(&mut self, id: WorkspaceId, now: Instant) {
         let Some(workspace) = self.session(id) else {
             return;
         };
         let name = quoted(workspace);
-        let over = workspace.task().is_none() && workspace.running() == (false, 0);
+        let over = workspace.task().is_none() && workspace.running().nothing();
         if self.is_starting_again(id, &name, now) {
             return;
         }
@@ -160,11 +223,11 @@ impl App {
             return;
         };
         let name = quoted(workspace);
-        let (claude, others) = workspace.running();
+        let running = workspace.running();
         if self.is_starting_again(id, &name, now) {
             return;
         }
-        if !claude && others == 0 {
+        if running.nothing() {
             self.session_left = Some(now);
             self.close_workspace(id);
             return;
@@ -192,15 +255,10 @@ impl App {
                 return;
             }
         }
-        let panes = match others {
-            1 => "1 pane beside it".to_string(),
-            n => format!("{n} panes beside it"),
-        };
-        let ends = match (claude, others) {
-            (true, 0) => "Claude".to_string(),
-            (true, _) => format!("Claude and {panes}"),
-            (false, _) => format!("{panes} (Claude has exited)"),
-        };
+        let mut ends = running.in_words().unwrap_or_default();
+        if !running.claude {
+            ends.push_str(" (Claude has exited)");
+        }
         let text = format!("X again, or holding it, ends {name}, with {ends}");
         self.notices.show(text, now);
         self.confirm_end = Some(Confirm {
@@ -299,11 +357,8 @@ impl App {
             .collect::<Vec<_>>()
         {
             let text = self.session(id).map(|w| {
-                let panes = match w.running().1 {
-                    0 => "",
-                    1 => ", and with it the pane beside it",
-                    _ => ", and with it the panes beside it",
-                };
+                let panes = w.running().in_words();
+                let panes = panes.map_or(String::new(), |p| format!(", and with it {p}"));
                 format!("Claude in {} has ended{panes}", quoted(w))
             });
             if self.confirm_end.as_ref().is_some_and(|c| c.session == id) {
@@ -344,20 +399,21 @@ impl App {
         }
     }
 
-    /// Close the panes whose program has ended, except for Claude's.
-    pub(super) fn close_ended(&mut self) {
-        for (i, workspace) in self.workspaces.iter_mut().enumerate() {
+    /// Close the panes whose program has ended, except for Claude's. Of one that failed at once a notice
+    /// says so.
+    pub(super) fn close_ended(&mut self, now: Instant) {
+        let all = self.workspaces.iter_mut().chain(&mut self.hidden);
+        for (i, workspace) in all.enumerate() {
             for closed in workspace.close_ended() {
                 self.closing.extend(closed.reaper);
                 self.ignore_drag |= closed.held && i == self.shown;
+                if let Some(text) = closed.failed {
+                    self.notices.queue(text, now);
+                }
             }
-        }
-        for workspace in &mut self.hidden {
-            let closed = workspace.close_ended().into_iter();
-            self.closing.extend(closed.filter_map(|c| c.reaper));
         }
     }
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

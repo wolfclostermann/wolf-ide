@@ -25,11 +25,11 @@ use crate::term::Status;
 use crate::term::tree_tests::Tree;
 use crate::tiling::PaneId;
 
-fn key_at(app: &mut App, code: KeyCode, now: Instant) {
+pub(in crate::app) fn key_at(app: &mut App, code: KeyCode, now: Instant) {
     app.handle_event_at(Event::Key(KeyEvent::new(code, KeyModifiers::NONE)), now);
 }
 
-fn end_at(app: &mut App, now: Instant) {
+pub(in crate::app) fn end_at(app: &mut App, now: Instant) {
     key_at(app, KeyCode::Char('X'), now);
 }
 
@@ -41,7 +41,7 @@ fn end_twice(app: &mut App) {
 }
 
 /// Select the row of session `id` in the sidebar, in COMMAND.
-fn select(app: &mut App, id: WorkspaceId) {
+pub(in crate::app) fn select(app: &mut App, id: WorkspaceId) {
     app.mode = Mode::Command;
     app.focus_sidebar();
     press(app, 'g', KeyModifiers::NONE);
@@ -50,7 +50,7 @@ fn select(app: &mut App, id: WorkspaceId) {
     app.sidebar.select(at);
 }
 
-fn enter(app: &mut App) {
+pub(in crate::app) fn enter(app: &mut App) {
     key_at(app, KeyCode::Enter, Instant::now());
 }
 
@@ -59,7 +59,7 @@ fn row(app: &App, id: WorkspaceId) -> Row {
     rows.find(|r| r.workspace == Some(id)).unwrap().clone()
 }
 
-fn add_agent(app: &mut App) {
+pub(in crate::app) fn add_agent(app: &mut App) {
     app.shown_mut().change_column(|c| {
         let line = r#"{"type":"user","message":{"role":"user","content":"go"}}"#;
         let records = crate::transcript::parse_line(line);
@@ -74,7 +74,7 @@ fn contents(app: &App, id: WorkspaceId) -> String {
     term.parser().screen().contents()
 }
 
-fn open(app: &mut App) -> WorkspaceId {
+pub(in crate::app) fn open(app: &mut App) -> WorkspaceId {
     let cwd = std::env::current_dir().unwrap();
     let program = shell::echoing_program().join(" ");
     let id = app.open(&cwd, Launch::new_session(), Some(&program));
@@ -83,13 +83,15 @@ fn open(app: &mut App) -> WorkspaceId {
 }
 
 /// Open a pane whose program has started another.
-fn tree_pane(app: &mut App, tree: &Tree) -> PaneId {
+pub(in crate::app) fn tree_pane(app: &mut App, tree: &Tree) -> PaneId {
     let areas = app.areas;
     let spawn = |size| Ok(Content::Term(tree.spawn(Child::Hidden, size)));
-    app.shown_mut().open_pane("tree", &areas, spawn).unwrap()
+    app.shown_mut()
+        .open_pane("tree", "".as_ref(), &areas, spawn)
+        .unwrap()
 }
 
-fn until(app: &mut App, what: &str, done: impl Fn(&App) -> bool) {
+pub(in crate::app) fn until(app: &mut App, what: &str, done: impl Fn(&App) -> bool) {
     let deadline = Instant::now() + Duration::from_secs(20);
     while !done(app) {
         assert!(Instant::now() < deadline, "timed out waiting for {what}");
@@ -98,18 +100,18 @@ fn until(app: &mut App, what: &str, done: impl Fn(&App) -> bool) {
     }
 }
 
-fn screen_text(terminal: &Terminal<TestBackend>) -> String {
+pub(in crate::app) fn screen_text(terminal: &Terminal<TestBackend>) -> String {
     let rows = 0..terminal.backend().buffer().area.height;
     let rows: Vec<String> = rows.map(|y| line(terminal, y)).collect();
     rows.join("\n")
 }
 
-fn notice(app: &App) -> String {
+pub(in crate::app) fn notice(app: &App) -> String {
     app.notice(Instant::now()).unwrap_or_default().to_string()
 }
 
 #[test]
-fn x_closes_the_focused_pane_and_ends_what_it_started() {
+fn capital_x_closes_the_focused_pane_and_ends_what_it_started() {
     let mut app = app(80, 12);
     let claude = claude(&app);
     let (closed, stays) = (Tree::new(), Tree::new());
@@ -121,8 +123,9 @@ fn x_closes_the_focused_pane_and_ends_what_it_started() {
     let pane = tree_pane(&mut app, &closed);
     draw(&mut app, SCREEN);
     assert_eq!(focused(&app), pane);
-    command(&mut app, "x");
+    command(&mut app, "X");
     assert_eq!(app.shown().pane_count(), 1, "without asking");
+    assert!(app.shown().hidden_panes().is_empty());
     assert_eq!((focused(&app), app.mode), (shown, Mode::Command));
     assert_sizes(&app);
     until(&mut app, "the reaper", |app| app.closing.is_empty());
@@ -159,8 +162,10 @@ fn the_focus_falls_to_the_pane_focused_before() {
     // Zoomed: the other comes back, not zoomed.
     command(&mut app, "z");
     assert!(app.shown().zoomed());
-    // For a pane beside Claude's `X` is the same.
+    // `x` does the same to the focus.
+    assert_eq!(app.shown().hidden_panes()[0].id(), b);
     command(&mut app, "X");
+    assert_eq!(app.shown().hidden_panes().len(), 1);
     assert_eq!((focused(&app), app.shown().zoomed()), (claude, false));
     assert_sizes(&app);
     finish(app);
@@ -200,11 +205,11 @@ fn a_collapsed_or_covered_pane_closes_without_disturbing_the_others() {
 }
 
 #[test]
-fn a_drag_in_the_pane_being_closed_ends() {
+fn a_drag_in_the_pane_being_hidden_or_closed_ends() {
     let mut app = app(80, 12);
     let claude = claude(&app);
     // A selection being dragged, a finished one, and a drag that the program gets.
-    for case in 0..3 {
+    for (case, key) in [(0, 'x'), (1, 'x'), (2, 'x'), (0, 'X'), (1, 'X'), (2, 'X')] {
         let shell = shell_pane(&mut app, "shell");
         draw(&mut app, SCREEN);
         settle(&mut app, &[shell]);
@@ -221,7 +226,10 @@ fn a_drag_in_the_pane_being_closed_ends() {
         assert_eq!(app.shown().selection().is_some(), case < 2);
         assert_eq!(app.shown().forwarding(), case == 2);
         app.mode = Mode::Command;
-        press(&mut app, 'x', KeyModifiers::NONE);
+        // The last one was let go.
+        press(&mut app, '?', KeyModifiers::NONE);
+        press(&mut app, key, KeyModifiers::NONE);
+        assert!(app.shown().pane(shell).is_none());
         assert!(app.shown().selection().is_none() && !app.shown().forwarding());
         // The rest of it, before the next frame and after.
         mouse(&mut app, MouseEventKind::Drag(LEFT), 9, 25);
@@ -540,15 +548,28 @@ fn an_exited_claude_closes_at_once_unless_a_pane_beside_it_runs() {
         app.shown().term().status() == Status::Exited
     });
     assert_eq!(app.shown().pane_count(), 2, "Claude's stays");
+    let hidden = app.shown().id();
     command(&mut app, "kX");
     let warning = notice(&app);
     assert!(warning.contains("Claude has exited"), "{warning}");
     assert_eq!(app.workspaces.len(), 1);
     app.shown_mut().focus_pane(shell);
+    // Hidden it runs on, so `X` still asks, and `x` hides the agent instead of closing it.
     // Not straight after `X`: that could be the same key with Shift let go.
     command(&mut app, "gx");
     assert_eq!((focused(&app), app.shown().pane_count()), (claude, 1));
     command(&mut app, "X");
+    let warning = notice(&app);
+    assert!(
+        warning.ends_with("1 hidden pane (Claude has exited)"),
+        "{warning}"
+    );
+    command(&mut app, "gx");
+    assert!(app.current().is_none() && app.hidden.len() == 1);
+    // Another key, as after `X` above.
+    command(&mut app, "g");
+    select(&mut app, hidden);
+    end_twice(&mut app);
     assert!(app.current().is_none() && app.hidden.is_empty());
     finish(app);
 }
@@ -948,7 +969,7 @@ fn a_claude_told_to_end_takes_its_session_along() {
     assert_eq!((app.shown().id(), app.mode), (third, Mode::Insert));
     let said = notice(&app);
     assert!(
-        said.ends_with("has ended, and with it the pane beside it"),
+        said.ends_with("has ended, and with it 1 pane beside it"),
         "{said}"
     );
     until(&mut app, "the reapers", |app| app.closing.is_empty());

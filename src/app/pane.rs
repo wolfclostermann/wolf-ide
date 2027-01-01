@@ -2,7 +2,9 @@
 //! do to that alone. Which pane gets them, and where each is drawn, is the
 //! [`Workspace`](super::Workspace)'s business.
 
+use std::path::{Path, PathBuf};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use ratatui::crossterm::event::{KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::Rect;
@@ -14,6 +16,10 @@ use crate::mouse::{self, Cell};
 use crate::selection::{self, Selection};
 use crate::term::{Size, Status, Term};
 use crate::tiling::PaneId;
+
+/// A program that fails this soon after it was started didn't start properly: the user hasn't seen what it
+/// said. Some take a second just to find that out.
+const FAILED_START: Duration = Duration::from_secs(2);
 
 /// What a pane shows. Not everything has a program on a PTY, so ask for [`Pane::term`].
 pub enum Content {
@@ -36,13 +42,16 @@ pub struct PaneKey {
 
 pub struct Pane {
     id: PaneId,
-    /// The start of its title.
+    /// The start of its title, and what its row in the sidebar is called.
     name: String,
+    /// Where its program was started. A shell opened from it starts there too.
+    folder: PathBuf,
     content: Content,
     /// When it was last focused among the panes of its workspace: higher is later.
     pub(super) focused_at: u64,
     /// The screen as it was when the drag selecting in it began.
     frozen: Option<vt100::Parser>,
+    opened: Instant,
 }
 
 /// The size of a terminal filling `inner`.
@@ -54,13 +63,21 @@ pub fn size_of(inner: Rect) -> Size {
 }
 
 impl Pane {
-    pub(super) fn new(id: PaneId, name: &str, content: Content, focused_at: u64) -> Pane {
+    pub(super) fn new(
+        id: PaneId,
+        name: &str,
+        folder: &Path,
+        content: Content,
+        focused_at: u64,
+    ) -> Pane {
         Pane {
             id,
             name: name.to_string(),
+            folder: folder.to_path_buf(),
             content,
             focused_at,
             frozen: None,
+            opened: Instant::now(),
         }
     }
 
@@ -70,6 +87,15 @@ impl Pane {
 
     pub fn name(&self) -> &str {
         &self.name
+    }
+
+    pub fn folder(&self) -> &Path {
+        &self.folder
+    }
+
+    /// Whether `x` hides it, for what runs in it to go on. Without a program it closes.
+    pub fn can_hide(&self) -> bool {
+        self.term().is_some()
     }
 
     /// Its program, if it is that kind of pane.
@@ -127,6 +153,33 @@ impl Pane {
         if let Some(term) = self.term_mut() {
             term.poll_exit();
         }
+    }
+
+    /// Whether its program has ended. One that has only just been started counts once its exit code is
+    /// known too, as that says whether it failed: on macOS the end of its output can come first.
+    pub fn has_ended(&self) -> bool {
+        self.term().is_some_and(|term| {
+            term.status() == Status::Exited
+                && (term.exit_code().is_some() || self.opened.elapsed() > 2 * FAILED_START)
+        })
+    }
+
+    /// What to say if its program failed as soon as it was started: what it wrote goes with the pane.
+    pub fn failed_start(&self) -> Option<String> {
+        let term = self.term()?;
+        let code = term.exit_code().filter(|&code| code != 0)?;
+        if self.opened.elapsed() > FAILED_START {
+            return None;
+        }
+        let name = &self.name;
+        let mut text =
+            format!("\u{201c}{name}\u{201d} ended as soon as it started, with code {code}");
+        let screen = term.parser().screen().contents();
+        if let Some(said) = screen.lines().map(str::trim).find(|l| !l.is_empty()) {
+            text.push_str(": ");
+            text.push_str(said);
+        }
+        Some(text)
     }
 
     /// Hold still what is shown while a selection is dragged in it: `again` for a new drag.

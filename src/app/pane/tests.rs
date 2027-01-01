@@ -30,6 +30,7 @@ pub(in crate::app) fn app(min_width: u16, min_height: u16) -> App {
     config.layout.min_pane_height = min_height;
     // Too wide to go beside the panes, so it is only there, over them, while focused.
     config.layout.sidebar_width = 41;
+    config.shell = shell::echoing_program();
     let cwd = std::env::current_dir().unwrap();
     let program = shell::echoing_program().join(" ");
     let launch = Launch::new_session();
@@ -63,7 +64,9 @@ pub(in crate::app) fn shell_pane(app: &mut App, name: &str) -> PaneId {
         let term = Term::spawn(&cwd, &shell::echoing_program(), &[], size, 1000)?;
         Ok(Content::Term(term))
     };
-    app.shown_mut().open_pane(name, &areas, spawn).unwrap()
+    app.shown_mut()
+        .open_pane(name, &cwd, &areas, spawn)
+        .unwrap()
 }
 
 pub(in crate::app) fn claude(app: &App) -> PaneId {
@@ -584,7 +587,9 @@ fn a_pane_without_a_program_takes_the_focus_and_no_input() {
     let areas = app.areas;
     let text = app
         .shown_mut()
-        .open_pane("notes", &areas, |_| Ok(Content::Text("some text")))
+        .open_pane("notes", "".as_ref(), &areas, |_| {
+            Ok(Content::Text("some text"))
+        })
         .unwrap();
     let drawn = draw(&mut app, SCREEN);
     assert!(
@@ -609,7 +614,7 @@ fn a_pane_without_a_program_takes_the_focus_and_no_input() {
     let seq = app.shown().view_seq();
     let failed = app
         .shown_mut()
-        .open_pane("bad", &areas, |_| anyhow::bail!("no"));
+        .open_pane("bad", "".as_ref(), &areas, |_| anyhow::bail!("no"));
     assert!(failed.is_err());
     assert_eq!((app.shown().pane_count(), app.shown().view_seq()), (2, seq));
     finish(app);
@@ -640,14 +645,17 @@ fn the_hints_have_zoom_once_there_are_several_panes() {
     app.notices = crate::notice::Notices::default();
     app.mode = Mode::Command;
     let narrow = Rect::new(0, 0, 80, 24);
-    assert!(!line(&draw(&mut app, narrow), 23).contains("zoom"));
+    let alone = line(&draw(&mut app, narrow), 23);
+    assert!(
+        !alone.contains("zoom") && alone.contains("! shell"),
+        "{alone}"
+    );
     let shell = shell_pane(&mut app, "shell");
     // What `x` does depends on the pane.
     let claude = claude(&app);
-    for (pane, x) in [(shell, "x close"), (claude, "x hide")] {
+    for (pane, keys) in [(shell, "x hide · X close"), (claude, "x hide · ! shell")] {
         app.shown_mut().focus_pane(pane);
-        let hints =
-            format!(" COMMAND   q quit · {x} · i insert · hjkl move · z zoom · ^d/^u scroll · ");
+        let hints = format!(" COMMAND   q quit · {keys} · i insert · hjkl · z zoom · ^d/^u scroll");
         let status = line(&draw(&mut app, narrow), 23);
         assert!(status.starts_with(&hints), "{status}");
     }

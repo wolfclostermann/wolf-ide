@@ -11,8 +11,9 @@ use ratatui::widgets::Block;
 /// The fewest rows an open pane keeps when the collapsed ones want the rest: its border and a line.
 const LEAST_HEIGHT: u16 = 3;
 
-/// Tells panes apart for as long as `wi` runs, whatever workspace and place they are in.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+/// Tells panes apart for as long as `wi` runs, whatever workspace and place they are in. They are in the
+/// order the panes were opened.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct PaneId(u64);
 
 impl PaneId {

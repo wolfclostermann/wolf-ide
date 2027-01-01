@@ -30,6 +30,22 @@ pub const WORKING_WINDOW: Duration = Duration::from_millis(1500);
 /// After a resize, output for this long is the program redrawing, not work (clanker-wrangler §4.2).
 pub const RESIZE_GRACE: Duration = Duration::from_secs(1);
 
+/// What Claude Code sets for the programs it starts. In a `wi` started from one, they would tell those in
+/// its panes that they belong to that session. What the user sets for Claude Code isn't among them.
+const OF_A_CLAUDE_SESSION: [&str; 11] = [
+    "AI_AGENT",
+    "CLAUDECODE",
+    "CLAUDE_CODE_CHILD_NOTES_DIR",
+    "CLAUDE_CODE_CHILD_SESSION",
+    "CLAUDE_CODE_ENTRYPOINT",
+    "CLAUDE_CODE_MESSAGING_SOCKET",
+    "CLAUDE_CODE_MESSAGING_TOKEN",
+    "CLAUDE_CODE_SESSION_ATTENDED",
+    "CLAUDE_CODE_SESSION_ID",
+    "CLAUDE_CODE_STARTER_READS_FOLDER_SETTINGS",
+    "CLAUDE_PID",
+];
+
 /// What a pane's process is doing, inferred from its output alone (clanker-wrangler §4.3).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Status {
@@ -181,6 +197,15 @@ pub struct Term {
     resizes: usize,
 }
 
+/// The environment of a pane's program: as in a new terminal, which this one is.
+fn set_up_env(cmd: &mut CommandBuilder) {
+    cmd.env("TERM", "xterm-256color");
+    cmd.env("COLORTERM", "truecolor");
+    for name in OF_A_CLAUDE_SESSION {
+        cmd.env_remove(name);
+    }
+}
+
 /// Lock, ignoring poisoning: a panicking reader thread must not take the UI down with it.
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -208,10 +233,7 @@ impl Term {
         let mut cmd = CommandBuilder::new(program);
         cmd.args(args);
         cmd.cwd(cwd);
-        cmd.env("TERM", "xterm-256color");
-        cmd.env("COLORTERM", "truecolor");
-        // So a nested Claude doesn't think it runs inside another session.
-        cmd.env_remove("CLAUDECODE");
+        set_up_env(&mut cmd);
         for (name, value) in env {
             cmd.env(name, value);
         }
@@ -469,6 +491,29 @@ mod tests {
         assert_eq!(status_at(false, Some(ago(1499)), now), Status::Working);
         assert_eq!(status_at(false, Some(ago(1500)), now), Status::Idle);
         assert_eq!(status_at(true, Some(now), now), Status::Exited);
+    }
+
+    #[test]
+    fn a_program_is_not_told_of_the_claude_that_wi_runs_in() {
+        let mut cmd = CommandBuilder::new("shell");
+        for name in OF_A_CLAUDE_SESSION {
+            cmd.env(name, "1");
+        }
+        // The user's own.
+        for name in ["CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CONFIG_DIR", "WI_TEST"] {
+            cmd.env(name, "1");
+        }
+        set_up_env(&mut cmd);
+        let left = |name: &&str| cmd.get_env(name).is_some();
+        assert_eq!(OF_A_CLAUDE_SESSION.iter().filter(|n| left(n)).count(), 0);
+        for name in [
+            "CLAUDE_CODE_USE_BEDROCK",
+            "CLAUDE_CONFIG_DIR",
+            "WI_TEST",
+            "TERM",
+        ] {
+            assert!(left(&name), "{name}");
+        }
     }
 
     #[test]
