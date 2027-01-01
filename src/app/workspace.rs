@@ -70,6 +70,14 @@ pub enum Effect {
     Copy(String),
 }
 
+/// A pane that was closed.
+pub struct Closed {
+    /// Finishes once its program is gone; `None` if it had none.
+    pub reaper: Option<JoinHandle<()>>,
+    /// A mouse button was down on it: the rest of that drag belongs to nobody.
+    pub held: bool,
+}
+
 /// What a workspace starts with.
 pub struct Start<'a> {
     pub cwd: &'a Path,
@@ -348,6 +356,51 @@ impl Workspace {
         Ok(slot.id)
     }
 
+    /// Close pane `id`, ending its program and what that started. The focus falls to the one
+    /// focused before it. `None` for the orchestrator's: that goes with the workspace.
+    pub fn close_pane(&mut self, id: PaneId) -> Option<Closed> {
+        let index = self.panes.iter().position(|p| p.id() == id)?;
+        if index == 0 {
+            return None;
+        }
+        let mut held = false;
+        if self.mouse.pane() == Some(id) {
+            held = self.on_hidden();
+            self.mouse.clear_selection();
+        }
+        // One zoomed stays so, while there is another to zoom it over.
+        if self.focused_pane().id() == id || self.panes.len() == 2 {
+            self.zoomed = false;
+        }
+        let reaper = self.panes.remove(index).close(());
+        // Until the next frame, nothing is where it was drawn.
+        self.drawn.clear();
+        self.view_seq += 1;
+        Some(Closed { reaper, held })
+    }
+
+    /// Close the panes beside the orchestrator's whose program has ended.
+    pub fn close_ended(&mut self) -> Vec<Closed> {
+        let ended = |p: &&Pane| p.term().is_some_and(|t| t.status() == Status::Exited);
+        let beside = self.panes.iter().skip(1);
+        let ids: Vec<PaneId> = beside.filter(ended).map(Pane::id).collect();
+        ids.into_iter()
+            .filter_map(|id| self.close_pane(id))
+            .collect()
+    }
+
+    /// Whether the focused pane of the main area is the orchestrator's.
+    pub fn orchestrator_focused(&self) -> bool {
+        self.focused_pane().id() == self.panes[0].id()
+    }
+
+    /// Whether the orchestrator runs, and in how many panes beside it a program does.
+    pub fn running(&self) -> (bool, usize) {
+        let runs = |p: &Pane| p.term().is_some_and(|t| t.status() != Status::Exited);
+        let others = self.panes.iter().skip(1).filter(|p| runs(p)).count();
+        (runs(&self.panes[0]), others)
+    }
+
     /// The size that the orchestrator taking the place of this one's gets in `areas`, `focused` or
     /// with the focus staying where it is.
     pub fn next_orchestrator_size(&self, areas: &ui::Areas, focused: bool) -> Size {
@@ -493,7 +546,7 @@ impl Workspace {
         let half = |height: u16| (height as isize / 2).max(1);
         let Some(id) = self.column.focused().map(str::to_owned) else {
             let pane = self.focused_pane();
-            if pane.id() == self.panes[0].id() && pane.full_screen() {
+            if self.orchestrator_focused() && pane.full_screen() {
                 self.type_key(&scroll.claude_key());
                 return;
             }
@@ -662,7 +715,7 @@ impl Workspace {
         writes
     }
 
-    /// Another workspace is shown from now on. A drag in progress ends: a selection is dropped
+    /// It isn't shown from now on: another is, or it was hidden with `x`. A drag in progress ends: a selection is dropped
     /// uncopied, and the program gets the releases of the buttons pressed on it. A finished
     /// selection, the scrollback position and the subagent focus stay. Returns whether a button
     /// was held, so its drags and release still to come belong to nobody.
@@ -793,7 +846,7 @@ impl Workspace {
         None
     }
 
-    /// Kill every program off the UI thread; the returned handles finish once they are gone. Only
+    /// End every program, with what it started, off the UI thread; the returned handles finish once they are gone. Only
     /// once the orchestrator is may another instance have the task.
     pub fn close(self) -> Vec<JoinHandle<()>> {
         let mut lock = self.lock;

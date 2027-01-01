@@ -50,7 +50,7 @@ impl App {
         };
         dir.pop();
         // A drag in progress ends here: its pane is covered.
-        self.ignore_drag |= self.shown_mut().on_hidden();
+        self.end_drag();
         let inner = self.areas.main_inner();
         let (width, height) = (usize::from(inner.width), usize::from(inner.height));
         self.viewer = Some(Viewer::open(owner, dir, main, width, height, now));
@@ -61,7 +61,7 @@ impl App {
     /// Close the viewer if it is open, back to the sidebar it was opened from.
     pub(super) fn close_viewer(&mut self) {
         if self.viewer.take().is_some() {
-            self.shown_mut().focus_main();
+            self.focus_main();
             self.sidebar_focused = true;
         }
     }

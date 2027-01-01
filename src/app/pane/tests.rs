@@ -19,12 +19,12 @@ use crate::session::Launch;
 use crate::sidebar::tests::project;
 use crate::ui;
 
-const LEFT: MouseButton = MouseButton::Left;
+pub(in crate::app) const LEFT: MouseButton = MouseButton::Left;
 /// The main area gets 80 x 39 of it.
-const SCREEN: Rect = Rect::new(0, 0, 120, 40);
+pub(in crate::app) const SCREEN: Rect = Rect::new(0, 0, 120, 40);
 
 /// An app in INSERT with Claude's pane alone, laid out on [`SCREEN`], with these minimums.
-fn app(min_width: u16, min_height: u16) -> App {
+pub(in crate::app) fn app(min_width: u16, min_height: u16) -> App {
     let mut config = Config::default();
     config.layout.min_pane_width = min_width;
     config.layout.min_pane_height = min_height;
@@ -39,7 +39,7 @@ fn app(min_width: u16, min_height: u16) -> App {
 }
 
 /// Draw a frame as the event loop does.
-fn draw(app: &mut App, screen: Rect) -> Terminal<TestBackend> {
+pub(in crate::app) fn draw(app: &mut App, screen: Rect) -> Terminal<TestBackend> {
     let areas = app.areas(screen);
     let now = SystemTime::now();
     app.layout_frame(&areas, now);
@@ -48,7 +48,7 @@ fn draw(app: &mut App, screen: Rect) -> Terminal<TestBackend> {
     terminal
 }
 
-fn line(terminal: &Terminal<TestBackend>, y: u16) -> String {
+pub(in crate::app) fn line(terminal: &Terminal<TestBackend>, y: u16) -> String {
     let buf = terminal.backend().buffer();
     (0..buf.area.width)
         .map(|x| buf[(x, y)].symbol())
@@ -56,7 +56,7 @@ fn line(terminal: &Terminal<TestBackend>, y: u16) -> String {
 }
 
 /// Open a pane with an echoing program beside the others.
-fn shell_pane(app: &mut App, name: &str) -> PaneId {
+pub(in crate::app) fn shell_pane(app: &mut App, name: &str) -> PaneId {
     let areas = app.areas;
     let cwd = std::env::current_dir().unwrap();
     let spawn = |size| {
@@ -66,23 +66,23 @@ fn shell_pane(app: &mut App, name: &str) -> PaneId {
     app.shown_mut().open_pane(name, &areas, spawn).unwrap()
 }
 
-fn claude(app: &App) -> PaneId {
+pub(in crate::app) fn claude(app: &App) -> PaneId {
     app.shown().panes()[0].id()
 }
 
-fn focused(app: &App) -> PaneId {
+pub(in crate::app) fn focused(app: &App) -> PaneId {
     app.shown().focused_pane().id()
 }
 
-fn term(app: &App, id: PaneId) -> &Term {
+pub(in crate::app) fn term(app: &App, id: PaneId) -> &Term {
     app.shown().pane(id).unwrap().term().unwrap()
 }
 
-fn text(app: &App, id: PaneId) -> String {
+pub(in crate::app) fn text(app: &App, id: PaneId) -> String {
     term(app, id).parser().screen().contents()
 }
 
-fn feed(app: &App, id: PaneId, bytes: &[u8]) {
+pub(in crate::app) fn feed(app: &App, id: PaneId, bytes: &[u8]) {
     term(app, id).parser().process(bytes);
 }
 
@@ -90,7 +90,7 @@ fn scrollback(app: &App, id: PaneId) -> usize {
     term(app, id).parser().screen().scrollback()
 }
 
-fn wait_for(app: &mut App, id: PaneId, what: &str) {
+pub(in crate::app) fn wait_for(app: &mut App, id: PaneId, what: &str) {
     let deadline = Instant::now() + Duration::from_secs(10);
     while !text(app, id).contains(what) {
         assert!(Instant::now() < deadline, "no {what:?}: {}", text(app, id));
@@ -100,7 +100,7 @@ fn wait_for(app: &mut App, id: PaneId, what: &str) {
 
 /// Type into `id` behind the app's back and wait for the echo, so that its start-up output, which
 /// may clear the screen, is in.
-fn settle(app: &mut App, ids: &[PaneId]) {
+pub(in crate::app) fn settle(app: &mut App, ids: &[PaneId]) {
     for &id in ids {
         term(app, id).write(b"ready\r".to_vec());
         wait_for(app, id, "ready");
@@ -108,12 +108,12 @@ fn settle(app: &mut App, ids: &[PaneId]) {
     std::thread::sleep(Duration::from_millis(200));
 }
 
-fn press(app: &mut App, c: char, modifiers: KeyModifiers) {
+pub(in crate::app) fn press(app: &mut App, c: char, modifiers: KeyModifiers) {
     app.handle_event(Event::Key(KeyEvent::new(KeyCode::Char(c), modifiers)));
 }
 
 /// Press these in COMMAND, a frame after each.
-fn command(app: &mut App, keys: &str) {
+pub(in crate::app) fn command(app: &mut App, keys: &str) {
     app.mode = Mode::Command;
     for c in keys.chars() {
         press(app, c, KeyModifiers::NONE);
@@ -122,14 +122,14 @@ fn command(app: &mut App, keys: &str) {
 }
 
 /// Type in INSERT.
-fn typed(app: &mut App, keys: &str) {
+pub(in crate::app) fn typed(app: &mut App, keys: &str) {
     app.mode = Mode::Insert;
     for c in keys.chars() {
         press(app, c, KeyModifiers::NONE);
     }
 }
 
-fn mouse(app: &mut App, kind: MouseEventKind, column: u16, row: u16) {
+pub(in crate::app) fn mouse(app: &mut App, kind: MouseEventKind, column: u16, row: u16) {
     app.handle_event(Event::Mouse(MouseEvent {
         kind,
         column,
@@ -138,14 +138,14 @@ fn mouse(app: &mut App, kind: MouseEventKind, column: u16, row: u16) {
     }));
 }
 
-fn finish(app: App) {
+pub(in crate::app) fn finish(app: App) {
     for h in app.close() {
         h.join().unwrap();
     }
 }
 
 /// Each open pane's PTY and screen have the size it is drawn at.
-fn assert_sizes(app: &App) {
+pub(in crate::app) fn assert_sizes(app: &App) {
     for tile in app.shown().tiles(&app.areas).iter().filter(|t| t.open) {
         let size = (tile.inner().height, tile.inner().width);
         let term = term(app, tile.id);
@@ -387,34 +387,6 @@ fn collapsed_and_background_panes_keep_reading_without_redrawing() {
     term(&app, shell).write(b"zoomed\r".to_vec());
     wait_for(&mut app, shell, "zoomed");
     finish(app);
-}
-
-#[test]
-fn one_program_exiting_leaves_the_others_running() {
-    let mut app = app(80, 12);
-    let claude = claude(&app);
-    let shell = shell_pane(&mut app, "shell");
-    draw(&mut app, SCREEN);
-    settle(&mut app, &[claude, shell]);
-    term(&app, shell).write(shell::end_echoing_program());
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while term(&app, shell).exit_code().is_none() {
-        assert!(Instant::now() < deadline, "it didn't exit");
-        app.tick();
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    assert_ne!(app.shown().term().status(), Status::Exited, "Claude runs");
-    let drawn = draw(&mut app, SCREEN);
-    assert!(
-        line(&drawn, 20).contains(" shell · "),
-        "{}",
-        line(&drawn, 20)
-    );
-    assert!(line(&drawn, 20).contains("exited"), "{}", line(&drawn, 20));
-    command(&mut app, "k");
-    typed(&mut app, "goes-on");
-    wait_for(&mut app, claude, "goes-on");
-    assert_eq!(app.close().len(), 2, "both are reaped");
 }
 
 #[test]
@@ -669,10 +641,15 @@ fn the_hints_have_zoom_once_there_are_several_panes() {
     app.mode = Mode::Command;
     let narrow = Rect::new(0, 0, 80, 24);
     assert!(!line(&draw(&mut app, narrow), 23).contains("zoom"));
-    shell_pane(&mut app, "shell");
-    assert_eq!(
-        line(&draw(&mut app, narrow), 23),
-        " COMMAND   q quit · N new · i/Esc insert · hjkl move · z zoom · ^d/^u g/G scroll"
-    );
+    let shell = shell_pane(&mut app, "shell");
+    // What `x` does depends on the pane.
+    let claude = claude(&app);
+    for (pane, x) in [(shell, "x close"), (claude, "x hide")] {
+        app.shown_mut().focus_pane(pane);
+        let hints =
+            format!(" COMMAND   q quit · {x} · i insert · hjkl move · z zoom · ^d/^u scroll · ");
+        let status = line(&draw(&mut app, narrow), 23);
+        assert!(status.starts_with(&hints), "{status}");
+    }
     finish(app);
 }

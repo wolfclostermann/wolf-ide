@@ -211,6 +211,48 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// What ends a session in `wi` (SPEC §4.2): real Claude exits with 0 when told to, and not when
+    /// it can't resume. In this folder, which must be trusted. Uses no model turns.
+    #[test]
+    #[ignore = "runs the real claude"]
+    fn real_claude_exits_with_0_only_when_told_to() {
+        use crate::session::{Launch, orchestrator_command};
+        use crate::term::{Size, Term};
+        use std::time::{Duration, Instant};
+
+        let cwd = std::env::current_dir().unwrap();
+        let new = Launch::new_session;
+        for (launch, keys, told) in [
+            (new(), ["/exit", "\r"], true),
+            (new(), ["\x03", "\x03"], true),
+            (new(), ["\x04", "\x04"], true),
+            (Launch::resume(Uuid::new_v4()), ["", ""], false),
+        ] {
+            let command = orchestrator_command(&["claude".to_string()], &launch, None);
+            let size = Size {
+                rows: 40,
+                cols: 120,
+            };
+            let mut term = Term::spawn(&cwd, &command, &[], size, 0).unwrap();
+            std::thread::sleep(Duration::from_secs(8));
+            for key in keys {
+                term.write(key.into());
+                std::thread::sleep(Duration::from_millis(400));
+            }
+            let start = Instant::now();
+            while term.exit_code().is_none() && start.elapsed() < Duration::from_secs(20) {
+                std::thread::sleep(Duration::from_millis(50));
+                term.poll_exit();
+            }
+            let code = term.exit_code().expect("it ends");
+            println!("{keys:?}: {code}\n{}", term.parser().screen().contents());
+            assert_eq!(code == 0, told, "{keys:?}");
+            if let Some(h) = term.close(()) {
+                h.join().unwrap();
+            }
+        }
+    }
+
     #[test]
     fn unusable_input_is_no_report() {
         for text in ["", "{}", "[]", r#"{"session_id":"x"}"#] {

@@ -7,7 +7,7 @@ use std::time::Instant;
 use ratatui::crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::{Position, Rect};
 
-use super::{App, Mode};
+use super::{App, Mode, Workspace};
 use crate::form::Choice;
 use crate::mouse::WHEEL_LINES;
 use crate::sidebar::{Kind, Open, Sidebar};
@@ -43,12 +43,13 @@ impl App {
     }
 
     /// The task previewed over the main pane: the selected one, while the sidebar is focused in
-    /// COMMAND, unless it is open (then its orchestrator is what there is to see).
+    /// COMMAND, unless it is open (then its orchestrator is what there is to see) and not hidden.
     pub fn preview(&self) -> Option<(&Project, &Task)> {
         if !self.sidebar_focused || self.mode != Mode::Command {
             return None;
         }
-        if self.sidebar.selected_row()?.workspace.is_some() {
+        let row = self.sidebar.selected_row()?;
+        if row.workspace.is_some() && !row.hidden {
             return None;
         }
         self.sidebar.selected_task()
@@ -64,27 +65,27 @@ impl App {
                     .set_projects(Choice::all(self.sidebar.projects()));
             }
         }
-        let open = self
-            .workspaces
-            .iter()
-            .map(|w| Open {
-                id: w.id(),
-                name: w.name().to_string(),
-                task: w.task().map(str::to_string),
-                working: w.term().status() == Status::Working,
-            })
-            .collect();
-        self.sidebar.set_open(open);
+        let open = |w: &Workspace, hidden| Open {
+            id: w.id(),
+            name: w.name().to_string(),
+            task: w.task().map(str::to_string),
+            status: w.term().status(),
+            hidden,
+        };
+        let numbered = self.workspaces.iter().map(|w| open(w, false));
+        let hidden = self.hidden.iter().map(|w| open(w, true));
+        self.sidebar.set_open(numbered.chain(hidden).collect());
         let opening = self.openings.iter().map(|o| o.task.clone()).collect();
         self.sidebar.set_opening(opening);
     }
 
     /// `h` from the main pane, or a click: the sidebar gets the COMMAND keys.
     pub(super) fn focus_sidebar(&mut self) {
-        self.shown_mut().focus_main();
+        self.focus_main();
         self.sidebar_focused = true;
-        let shown = self.shown().id();
-        self.sidebar.select_workspace_if_none(shown);
+        if let Some(shown) = self.current().map(Workspace::id) {
+            self.sidebar.select_workspace_if_none(shown);
+        }
     }
 
     /// `Enter` in the sidebar.
@@ -96,15 +97,21 @@ impl App {
             (Kind::Project { .. }, _) => self.sidebar.toggle_fold(),
             (Kind::Task, None) => self.open_task(None, now),
             (kind, Some(id)) => {
-                let Some(index) = self.workspaces.iter().position(|w| w.id() == id) else {
+                let Some(workspace) = self.session(id) else {
                     return;
                 };
-                let exited = self.workspaces[index].term().status() == Status::Exited;
-                if kind == Kind::Task && exited {
+                if kind == Kind::Task && workspace.term().status() == Status::Exited {
+                    // One hidden stays so until its Claude starts.
                     self.open_task(Some(id), now);
-                } else {
+                    return;
+                }
+                let index = self.bring_back(id);
+                if let Some(index) =
+                    index.or_else(|| self.workspaces.iter().position(|w| w.id() == id))
+                {
                     self.show(index);
                     self.sidebar_focused = false;
+                    self.refresh_sidebar();
                 }
             }
             _ => {}
@@ -119,7 +126,7 @@ impl App {
         let areas = self.areas;
         let in_sidebar = areas.sidebar.contains(at);
         let in_preview = !in_sidebar && self.preview().is_some() && areas.main.contains(at);
-        if !(in_sidebar || in_preview) || self.shown().forwarding() {
+        if !(in_sidebar || in_preview) || self.current().is_some_and(Workspace::forwarding) {
             return false;
         }
         if !matches!(
@@ -141,7 +148,7 @@ impl App {
             }
             Down(MouseButton::Left) if in_sidebar => self.click_sidebar(ev),
             // As a click on the main pane: to it, and to INSERT.
-            Down(_) if in_preview => {
+            Down(_) if in_preview && self.current().is_some() => {
                 self.sidebar_focused = false;
                 self.mode = Mode::Insert;
             }

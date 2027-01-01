@@ -270,7 +270,7 @@ impl Pane {
         )
     }
 
-    /// End its program off the UI thread; the returned handle finishes once that is gone, and
+    /// End its program, with what that started, off the UI thread; the returned handle finishes once that is gone, and
     /// `until_gone` is dropped then.
     pub fn close(self, until_gone: impl Send + 'static) -> Option<JoinHandle<()>> {
         match self.content {
@@ -282,4 +282,4 @@ impl Pane {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
