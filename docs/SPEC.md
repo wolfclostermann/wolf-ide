@@ -388,7 +388,7 @@ As clanker-wrangler §4.1 (agent, shell, editor, viewer; no settings pane in the
 | **Build** | The task's `wi run` output and run history (§6) |
 
 **Viewer, shell and editor panes** (agreed with the user on 2026-12-28; milestone 3. Of these, reading
-a file from the sidebar, below, and `x`, §4.2 "Closing", are built):
+a file from the sidebar, below, and `x` and `X`, §4.2 "Hiding and closing", are built):
 
 - **Viewer (`v`):** the selected task's TASK.md or project's PROJECT.md, whether or not the task is
   open. It fills the main pane, renders the Markdown, scrolls with the usual keys and the wheel and
@@ -399,8 +399,9 @@ a file from the sidebar, below, and `x`, §4.2 "Closing", are built):
 - **Editor (`e`):** the file being viewed, or the selected task's or project's file. The program is the
   `editor` setting, else `$VISUAL`, else `$EDITOR`, else `edit` on Windows and `vi` on macOS.
 - A shell or editor pane closes when its program ends. Claude's stays, showing `exited`.
-- **`x`** closes the focused pane, along with what its program started. On Claude's pane it closes the
-  whole session, and asks for a second `x` first (§4.2 "Closing").
+- **`x`** closes the focused pane, along with what its program started. On Claude's pane it hides the
+  whole session, which goes on running. **`X`** ends the session, after a second `X` (§4.2 "Hiding and
+  closing").
 - Each task has one orchestrator for now: starting another agent (`n`) is milestone 5.
 
 **Reading from the sidebar** (settled when building it: `markdown`, `viewer`, `viewer_view`,
@@ -512,44 +513,86 @@ selection and scrollback, and the panes beside it (above); the mode and the noti
   window, so it doesn't count as work.
 - **Opening** one puts it after the others and shows it (a task's: §4.3 "Opening a task"). If the command can't be started, or the
   folder doesn't exist (`portable-pty` would silently use the home folder), nothing changes.
-- **Closing** one kills its process off the UI thread; the numbers of those after it move down. If
-  it was shown, the one after it is shown, else the one before ("Closing", below).
+- **Hiding or ending** one moves the numbers of those after it down. If it was shown, the one after it
+  is, else the one before ("Hiding and closing", below).
 - A Claude that exits by itself leaves its pane, showing `exited`.
-- **Quitting** ends all of them at once, with what they started, and waits at most 2 s in total.
+- **Quitting** ends all of them at once, hidden ones too, with what they started, and waits at most 2 s in
+  total.
 
-**Closing** (milestone 3, step 3; `app::closing`). `x` in COMMAND closes the focused pane; on Claude's
-pane, the whole session: its workspace with the panes beside it. Settled when building it:
+**Hiding and closing** (decided with the user on 2027-01-01; milestone 3, step 3; `app::closing`). `x` takes
+something off the screen, `X` ends it. Both are for COMMAND, and for a session they act on the one whose
+Claude's pane is focused, or that is selected in the sidebar. A session is its workspace: Claude and the
+panes beside it.
+
+| | `x` | `X` |
+| --- | --- | --- |
+| **A session** | Hides it: it leaves the main area, and everything in it goes on running | Ends it: Claude, the panes beside it and what they started |
+| Asks first | no | yes, for a second `X` |
+| In the sidebar | still listed, marked `◁` | its task isn't open any more; an agent without a task goes |
+| `⏎` on it there | brings back the same live session | starts a new conversation |
+| **A pane beside Claude's** | closes it, ending its program | the same |
+
+Settled when building it:
 
 - **A pane beside Claude's** closes at once, without asking. The focus falls to the pane focused before
   it. A drag or selection in it ends, copying nothing. The mode stays as it is.
 - **It closes by itself** when its program ends, whatever the exit code and also in the background. In
   INSERT, typing then goes to the pane the focus falls to.
-- **A session asks first:** a notice says what would end (`x again closes “name”, ending Claude and 1 pane
-  beside it`), and another `x` does it. That counts from 0.5 s after the last one, so a held key or a
-  double press doesn't, and only while the notice shows, 5 s. Any other key, a click, the wheel or a
-  paste takes the warning back. Moving the mouse, a bare Shift, Ctrl or Alt and what programs do
-  don't, but a double tap of Ctrl does.
-- **Without asking** if nothing runs in it any more: Claude has exited, and so has every pane beside it.
-- **In the sidebar** `x` closes the session of the selected task or agent in the same way, shown or not,
-  and the sidebar stays focused. On anything else a notice says why it does nothing.
-- **On a subagent** it only gives a notice: a subagent has no process of its own.
-- **A task being started again** (§4.3) isn't closed until it has started; a notice says so.
-- **Its conversation** isn't deleted. But opening a closed task starts a new one; the old one can be
+- **`X` asks first:** a notice says what would end (`X again ends “name”, with Claude and 1 pane beside
+  it`), and another `X` does it. That counts from 0.5 s after the last one, so a double press or a key
+  that repeats faster than that doesn't, and only while the notice shows, 5 s. Any other key (`x` too), a
+  click, the wheel or a paste takes the warning back. Moving the mouse, a bare Shift, Ctrl or Alt and what
+  programs do don't, but a double tap of Ctrl does.
+- **`X` without asking** if nothing runs in it any more: Claude has exited, and so has every pane beside it.
+- **In the sidebar** both act on the session of the selected task or agent, shown or not, and the sidebar
+  stays focused. On anything else a notice says why they do nothing.
+- **On a subagent** they only give a notice: a subagent has no process of its own.
+- **A task being started again** (§4.3) is neither hidden nor ended until it has started; a notice says so.
+- **An ended conversation** isn't deleted. But opening its task starts a new one; the old one can be
   taken up with Claude's `/resume`.
 - **The task's lock** goes once Claude is gone (§3.4), so the task can be opened again at once.
+- **After hiding or ending a session** both keys do nothing until 0.5 s have passed since the last press,
+  or another key was pressed. Otherwise a held key could go on to close a pane of the session shown next.
+- **Capital or not** goes by the character alone: some terminals report Shift with a capital, others don't,
+  and Caps Lock makes one without it.
+- **While a file is being read** (§4.1) both do nothing.
 
-**Without a session** (decided with the user on 2026-12-28) `wi` goes on with the sidebar, an empty main
-area that says how to open a task, and an empty subagent column, all at the same places as before.
+**Hidden sessions.** `App` keeps them in a list of their own (`App::hidden`), so that all that goes by
+number or position can't reach one. What goes by session looks at both lists (`App::sessions`).
+
+- **Hiding** shows a notice saying how to get it back. A drag in progress ends, as on a switch of workspace.
+- **Numbers:** a hidden session has none, and those after it move down. Brought back it goes last. In the
+  sidebar, agents without a task are listed in the order of their numbers, then the hidden ones.
+- **It is looked after** like any in the background: its output is read, its session and subagents
+  followed at the slow rate (§5.1), panes whose program ends closed, its clipboard writes dropped and its
+  task's lock kept. Only its row in the sidebar redraws anything.
+- **Coming back** it has its panes, focus, zoom, scrollback and subagents as they were. Its PTYs keep their
+  size while hidden, whatever the window does, and are fitted just before the first frame.
+- **Opening its task** is what brings it back, so there is never a second Claude on it. Another task
+  doesn't resume a conversation that a hidden session is in (§4.3).
+- **Claude exits while hidden:** it stays listed, and `⏎` does what it does for any exited one (§4.3): a task
+  is started again, resuming its conversation. It stays hidden until the new Claude starts, and then
+  comes back last, or in the background if the user is typing or reading. An agent without a task comes
+  back showing `exited`.
+- **`x` on a task whose Claude has exited** hides it too, so that `⏎` resumes it, while `X` and then `⏎`
+  starts a new conversation. **An agent without a task** can't be started again, so once nothing runs in
+  it `x` closes it.
+- **On a hidden one** selected in the sidebar, `x` gives a notice, and `X` ends it as above.
+
+**Without a session** on the screen (decided with the user on 2026-12-28), once the last one is hidden or
+ended, `wi` goes on with the sidebar, an empty main area that says how to open a task or bring a hidden
+session back, and an empty subagent column, all at the same places as before.
 
 - The mode is COMMAND and the sidebar has the focus. There is nothing to type into, so `i`, `Esc`,
   `Ctrl-a` and a double tap of Ctrl only say so, and `l` stays in the sidebar. Clicks and the wheel on
   the empty areas do nothing; a paste is dropped with its usual notice.
 - The preview, the viewer, the form, opening tasks and quitting work as always. A task that is ready while
   a file is being read starts behind it, with the notice for the background.
-- The status line has no session id, and its hints are the sidebar's, without `x` and INSERT.
+- The status line has no session id, and its hints are the sidebar's, without `x` and INSERT, and with
+  `X end` only if there are hidden sessions.
 - `wi` still starts with a session of its own (§4.3).
 
-**Ending what a program started** (`platform::descendants`; `x`, a pane closing itself, starting Claude
+**Ending what a program started** (`platform::descendants`; `X`, `x` on a pane, a pane closing itself, starting Claude
 again in the place of an exited one, and quitting). All off the UI thread. What was made to outlive the
 program is left alone, since Claude Code has a background service that sessions in other terminals
 share, and a shell may start anything.
@@ -587,15 +630,16 @@ Settled when building it (`sidebar`, `sidebar_view`, `app::sidebar`; milestone 2
 
 - **Rows:** each project (`▾` unfolded, `▸` folded) with its tasks under it, both in tracker order
   (priority, then title), then the heading `Agents` and the open workspaces that are no task's,
-  named after their folder. A task or agent has `●` while its orchestrator is working, else `○`
-  (also a task that isn't open), and a task being opened has `◌`; the workspace in the main pane has `◀` after its name. `!` and
+  named after their folder. A task or agent has `●` while its orchestrator is working, a red `×` once
+  that has exited, else `○` (also a task that isn't open), and a task being opened has `◌`. After its name,
+  the workspace in the main pane has `◀` and a hidden one (§4.2) `◁`. `!` and
   `✓ all done` wait for attention flags (milestone 5). Long names are cut with `…`. Projects start
   unfolded, and folding lasts until `wi` quits.
-- **`x`:** closes the session of the selected task or agent (§4.2 "Closing").
+- **`x`** hides the session of the selected task or agent, **`X`** ends it (§4.2 "Hiding and closing").
 - **Selection:** follows its project or task by id (by file while it has none) through tracker
   changes. If it goes, the one now at that place is selected; a task moved into a folded project
   selects the project. The first time the sidebar is focused it selects the workspace shown.
-- **`⏎`:** folds or unfolds a project; shows an open agent or task and focuses the main pane;
+- **`⏎`:** folds or unfolds a project; shows an open agent or task, hidden or not, and focuses the main pane;
   opens a task that isn't open, or whose Claude has exited (below).
 - **Preview:** while the sidebar is focused in COMMAND and a task that isn't open is selected, the
   main pane shows its title, project, priority, repos, progress and the text of TASK.md, rendered
@@ -633,7 +677,7 @@ Settled when building it (`sidebar`, `sidebar_view`, `app::sidebar`; milestone 2
 - **If the brief can't be written** the task isn't opened, as Claude wouldn't know what it is for.
   Without the session files (§7.3) it opens, as any agent does.
 - **Claude has exited:** `⏎` does all of this again, except for the lock, which is still held, and
-  the new Claude takes the workspace's place and number. It resumes the session that the old one was
+  the new Claude takes the workspace's place and number (a hidden one's goes last). It resumes the session that the old one was
   in last (`/clear` and `/resume` included). It gets a new session if that one has no transcript
   (nothing was ever said), if another workspace is in it, or if the old Claude was itself resuming
   and ended before reporting a session. Other agents aren't started again.
@@ -662,7 +706,8 @@ and in INSERT they are typed as usual):
 | `h` / `l` | Focus the pane to the left / right: sidebar, the panes of the main area, subagent column |
 | `j` / `k` | Next / previous within the focused column, wrapping: sidebar entries, or subagents as `s` / `S` (column order, collapsed rows included). In the main area, the pane below / above |
 | `z` | Zoom the focused pane of the main area, and back (§4.2) |
-| `x` | Close the focused pane, or on Claude's pane and in the sidebar the session, after a second `x` (§4.2) |
+| `x` | Close the focused pane, or on Claude's pane and in the sidebar hide the session (§4.2) |
+| `X` | End the session, after a second `X`; on a pane beside Claude's as `x` (§4.2) |
 | `Ctrl-d` / `Ctrl-u` | Scroll the focused pane half its height down / up. In the sidebar, move the selection that far |
 | `g` / `G` | The focused pane's top / back to following the latest output. In the sidebar, the first / last entry |
 | `⏎` | In the sidebar, fold a project, or show or open a task (§4.3) |
@@ -693,15 +738,16 @@ and in INSERT they are typed as usual):
   full-screen program may use those keys for something else, so there these do nothing (agreed with
   the user on 2026-12-30).
 - The letters count only without Ctrl or Alt, and `d` / `u` only with Ctrl alone (not AltGr).
-- The status line's COMMAND hints list `q quit`, `x close`, `N new`, `i insert`, `hjkl` and
-  scrolling first, since a narrow window cuts the end. With several panes in the main area `z zoom` is
-  among them, and `N new` comes after scrolling, so that they still fit in 80 columns. While the sidebar
-  is focused they give `x close`, `N new task`, `⏎ open/fold`, `v read` and `g/G jump`; while the viewer or its list is open, its own keys
+- The status line's COMMAND hints list `q quit`, `x hide`, `X end`, `N new`, `i insert`, `hjkl` and
+  `^d/^u scroll` first, since a narrow window cuts the end. With several panes in the main area `z zoom` is
+  among them, and `X end` and `N new` come after scrolling, so that the others still fit in 80 columns; on a
+  pane beside Claude's it is `x close`, without `X`. While the sidebar
+  is focused they give `x hide`, `X end`, `N new`, `⏎ open/fold`, `v read` and `g/G jump`; while the viewer or its list is open, its own keys
   (§4.1). In COMMAND the session id is shown only in a window of 104 columns or more, so that in a
   narrower one the hints have the whole line.
 - While the viewer is open it is the focused pane (§4.1 "Reading from the sidebar").
 
-**`1`–`9`** show the workspace at that position (§4.2); a number without one does nothing. `wi` stays
+**`1`–`9`** show the workspace at that position (§4.2), hidden ones not counted; a number without one does nothing. `wi` stays
 in COMMAND, as with `s` and `f`. Each workspace keeps its scrollback position, subagent focus and
 pane modes, and its finished selection. A drag in progress ends: its selection is dropped without
 copying, a program that was sent the press is sent the release, and the rest of the drag is ignored

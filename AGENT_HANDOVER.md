@@ -3,11 +3,11 @@
 ## Metadata
 
 - **Agent:** Claude Code (Opus 5.6)
-- **Timestamp:** 2026-12-30
+- **Timestamp:** 2027-01-01
 - **Branch:** `m3/closing`, from `m3/claude-scroll` (https://github.com/wolfclostermann/wolf-ide/pull/20).
 - **Status:** milestones 1 and 2 are merged. Milestone 3 (shell, viewer and editor panes) has an
-  agreed plan, `docs/plans/milestone-3.md`. Steps 0 to 2 are merged and hand-tested. Step 3 (closing,
-  `wi` without a session) is done on this branch, to be reviewed and tested by hand; steps 4 to 6 follow.
+  agreed plan, `docs/plans/milestone-3.md`. Steps 0 to 2 are merged and hand-tested. Step 3 (hiding and
+  ending sessions, closing panes, `wi` without a session) is done on this branch, to be reviewed and tested by hand; steps 4 to 6 follow.
 
 ## Objective
 
@@ -191,9 +191,13 @@ fine, and `cargo run --bin wi` tests a branch without installing it.
    - **Scroll keys on a full-screen Claude** (SPEC §4.4 "Full screen"): the user runs Claude with
      `"tui": "fullscreen"`, where `Ctrl-u`, `Ctrl-d`, `g` and `G` did nothing in its pane. They now
      send Claude's own keys.
-   - **Step 3** (`x`, and `wi` without a session; SPEC §4.2 "Closing") is on `m3/closing`. By hand: `x` on a
-     session and in the sidebar, closing the last one and opening a task again, and that a dev server
-     Claude left running goes with it. The choices the spec was silent on are listed there.
+   - **Step 3** (`x` hides a session, `X` ends it, and `wi` without a session; SPEC §4.2 "Hiding and closing")
+     is on `m3/closing` (https://github.com/wolfclostermann/wolf-ide/pull/21). By hand: `x` while Claude is
+     working and `⏎` on it later, also after resizing the window; `/exit`, `x`, `⏎`; `X` twice and `⏎`; hiding
+     the last one; and that a dev server Claude left running goes with `X`. The choices made when building
+     it are listed there.
+   - **A held key:** the 0.5 s after which another `X` (or `⏎`, §3.4) is an answer is about the delay before a
+     held key repeats on Windows by default. Its first repeat may count as one; not tried.
    - **Next: 4 to 6.**
 
 ## What steps 4 to 6 need from steps 2 and 3
@@ -208,10 +212,12 @@ fine, and `cargo run --bin wi` tests a branch without installing it.
 - **No session:** `App::current` and `current_mut` give `None` when none is open; then the mode is COMMAND
   and `!`, `e` and a viewer pane have nowhere to go. Go to INSERT with `App::insert`, not by setting
   `mode`. `shown` and `shown_mut` are for tests.
-- **Closing** needs nothing more: `x` (`app::closing`) closes any pane beside Claude's, and one with a
+- **Hidden sessions** are in `App::hidden`, not in `App::workspaces`: whatever must cover every session
+  (looking after it, finding it by id or task) goes through `App::sessions`, `session` or `session_mut`.
+- **Closing** needs nothing more: `x` and `X` (`app::closing`) close any pane beside Claude's, and one with a
   program that has ended closes on the next tick. So an editor or shell that fails at once is gone before
   its message can be read: check that the program exists, and consider a notice on an exit code.
-  `Workspace::running` counts the panes with a program for the warning on closing a session; viewers don't.
+  `Workspace::running` counts the panes with a program for the warning on ending a session; viewers don't.
 - **Shells and editors (4, 6):** `Content::Term`. A pane doesn't keep its folder: `!` needs that, so add
   it to `Pane`.
 - **Tests:** `term::tree_tests::Tree` gives a pane a program that has started another, and says whether they

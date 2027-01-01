@@ -27,9 +27,9 @@ are recorded there (§4.1, §4.2). Steps 0 to 2 are merged; step 3 is on `m3/clo
 6. **Moving:** `h` `j` `k` `l` go to the pane in that direction, on from the main area to the sidebar and
    the subagent column. Typing in INSERT goes to the focused pane. Yellow and cyan borders mean what
    they do now. `z` zooms the focused pane and back.
-7. **`x` closes** the focused pane. On Claude's pane it closes the whole session, and asks for a second
-   `x` first. Closing the last session leaves the sidebar and an empty main pane (agreed on
-   2026-12-28).
+7. **`x` closes** the focused pane. On Claude's pane it hides the whole session, which goes on running, and
+   `⏎` in the sidebar brings it back. **`X` ends** the session, and asks for a second `X` first (agreed on
+   2027-01-01). Hiding or ending the last session leaves the sidebar and an empty main pane.
 
 ## Steps
 
@@ -38,7 +38,7 @@ are recorded there (§4.1, §4.2). Steps 0 to 2 are merged; step 3 is on `m3/clo
 | 0 | **The form picks a project's only repo** by itself | builder | – |
 | 1 | **Reading files** (`v` in the sidebar): Markdown rendering, scrolling, following the file. Replaces the preview's drawing | builder | – |
 | 2 | **Several panes in a workspace**: tiling, focus, zoom, collapsing, sizes, mouse and selection per pane. Claude's pane is still the only kind | architect | – |
-| 3 | **Closing** (`x`) and `wi` without any session; a closed pane ends what its program started too | architect | 2 |
+| 3 | **Hiding and ending** sessions (`x`, `X`), closing panes, and `wi` without any session; a closed pane ends what its program started too | architect | 2 |
 | 4 | **Shell panes** (`!`) | builder, architect reviews | 2, 3 |
 | 5 | **Viewer panes** (`v` in an open task) | builder | 1, 2, 3 |
 | 6 | **Editor panes** (`e`) and the `editor` setting | builder | 4, 5 |
@@ -55,12 +55,14 @@ Each step is its own branch and PR, with the usual checks.
 - **Tiling:** every pane has the PTY size it is drawn at; no pane below the minimum; a window shrunk and
   grown again gives the same layout; one resize per pane, not one per frame.
 - **Input:** keys, pastes and mouse reach the focused pane only.
-- **Closing:** a program started from a closed shell is gone too; closing the last session leaves `wi`
+- **Closing:** a program started from a closed shell is gone too; ending the last session leaves `wi`
   usable; the task's lock is released.
-- **By hand:** `edit` in a pane (keys, mouse, saving), a build in a shell beside Claude, and closing and
-  reopening a task.
+- **Hiding:** the same live session comes back, with what it wrote meanwhile; no second Claude for a hidden
+  task; quitting ends hidden sessions.
+- **By hand:** `edit` in a pane (keys, mouse, saving), a build in a shell beside Claude, and hiding, ending
+  and reopening a task.
 
 ## Not in this milestone
 
 `wi run` and the build pane (4). A second agent for a task and new ad-hoc agents (`n`), swapping
-(`HJKL`), hiding panes, `panes.json`, attention flags and archiving (5).
+(`HJKL`), hiding single panes, `panes.json`, attention flags and archiving (5).
