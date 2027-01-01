@@ -3,8 +3,9 @@
 //!
 //! Threads per `Term`:
 //! - a **reader** that blocks on the PTY and feeds the parser. It holds only weak references, so
-//!   dropping the `Term` frees the screen at once; the thread exits on EOF / error, or after its
-//!   next read once the references are gone.
+//!   dropping the `Term` frees the screen at once. It goes on reading until the reaper is done, as
+//!   on macOS a program isn't gone until its output has been read; the thread exits on EOF / error,
+//!   or after its next read from then on.
 //! - a **writer** that owns the PTY input, fed over a channel, so a child that stops reading its
 //!   input can't stall the UI. It exits when the `Term` drops the sender.
 //! - on drop, a short-lived **reaper** that ends the child and what it started
@@ -184,6 +185,8 @@ struct Process {
     child: Box<dyn Child + Send + Sync>,
     descendants: Descendants,
     master: Box<dyn MasterPty + Send>,
+    /// The reader goes on for as long as this is there.
+    reading: Arc<()>,
 }
 
 pub struct Term {
@@ -259,9 +262,11 @@ impl Term {
         )));
         let activity = Arc::new(Mutex::new(Activity::default()));
 
+        let reading = Arc::new(());
         let input = spawn_writer(writer)?;
         spawn_reader(
             reader,
+            Arc::downgrade(&reading),
             Arc::downgrade(&parser),
             Arc::downgrade(&activity),
             input.clone(),
@@ -276,6 +281,7 @@ impl Term {
                 child,
                 descendants,
                 master: pair.master,
+                reading,
             }),
             #[cfg(test)]
             resizes: 0,
@@ -407,18 +413,21 @@ fn reap(p: Process, until_gone: impl Send + 'static) -> Option<JoinHandle<()>> {
         mut child,
         descendants,
         master,
+        reading,
     } = p;
     thread::Builder::new()
         .name("pty-reaper".into())
         .spawn(move || {
             descendants.end(&mut *child, until_gone);
             drop(master);
+            drop(reading);
         })
         .ok()
 }
 
 fn spawn_reader(
     mut reader: Box<dyn Read + Send>,
+    reading: Weak<()>,
     parser: Weak<Mutex<Parser>>,
     activity: Weak<Mutex<Activity>>,
     replies: Sender<Vec<u8>>,
@@ -438,7 +447,11 @@ fn spawn_reader(
                     Ok(n) => n,
                 };
                 let (Some(parser), Some(activity)) = (parser.upgrade(), activity.upgrade()) else {
-                    return; // The pane is gone.
+                    // The pane is gone, but what ran in it may not be.
+                    if reading.strong_count() == 0 {
+                        return;
+                    }
+                    continue;
                 };
                 let reply = {
                     let mut parser = lock(&parser);
