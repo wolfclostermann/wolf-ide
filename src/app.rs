@@ -654,6 +654,12 @@ impl App {
                     self.insert(now);
                     return;
                 }
+                // Held, they act once: a repeat would open what the press closed, or after closing
+                // a viewer go on to INSERT.
+                let once = matches!(key.code, KeyCode::Esc | KeyCode::Char('v'));
+                if once && self.held.since().is_some() {
+                    return;
+                }
                 if self.viewer_key(key, now) {
                     return;
                 }
@@ -671,6 +677,9 @@ impl App {
                     KeyCode::Char('x') if plain => self.hide_focused(now),
                     KeyCode::Char('X') if plain => self.end_focused(now),
                     KeyCode::Char('i') | KeyCode::Esc => self.insert(now),
+                    KeyCode::Tab if key.modifiers.is_empty() => self.cycle_focus(true),
+                    // Reported with Shift or without.
+                    KeyCode::BackTab if plain => self.cycle_focus(false),
                     KeyCode::Enter if self.sidebar_focused => self.activate(now),
                     KeyCode::Char('h') if plain && !self.sidebar_focused => {
                         if self.in_column() {
@@ -748,6 +757,16 @@ impl App {
         let areas = self.areas;
         self.current_mut()
             .is_some_and(|w| w.move_focus(direction, &areas))
+    }
+
+    /// `Tab` / `Shift-Tab`: from a pane of the main area to the next or previous one.
+    fn cycle_focus(&mut self, forward: bool) {
+        if !self.sidebar_focused
+            && !self.in_column()
+            && let Some(workspace) = self.current_mut()
+        {
+            workspace.cycle_focus(forward);
+        }
     }
 
     /// `z`: zoom the focused pane of the main area, or back.

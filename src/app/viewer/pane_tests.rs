@@ -89,6 +89,7 @@ impl Fixture {
     fn key(&mut self, code: KeyCode, modifiers: KeyModifiers) {
         self.app
             .handle_event(Event::Key(KeyEvent::new(code, modifiers)));
+        self.app.held.let_go();
     }
 
     fn viewer(&self, id: PaneId) -> &Viewer {
@@ -634,6 +635,7 @@ fn one_that_is_not_seen_is_not_read_until_it_is() {
     press(&mut f.app, 'v', KeyModifiers::NONE);
     assert!(f.app.viewer().is_some());
     unseen(&mut f, "covered", &|f| {
+        f.app.held.let_go();
         press(&mut f.app, 'v', KeyModifiers::NONE);
     });
     assert_eq!(f.app.session(session).unwrap().pane_count(), 2);
@@ -724,11 +726,127 @@ fn its_hints_fit_in_80_columns() {
     f.read();
     let screen = Rect::new(0, 0, 80, 40);
     let status = line(&draw(&mut f.app, screen), 39);
-    let expected = " COMMAND   v/Esc close · j/k line · ^d/^u g/G jump · h/l leave · i type";
+    let expected = " COMMAND   v/Esc close · j/k ^d^u g/G scroll · h/l/Tab leave · i type · q quit";
     assert!(status.starts_with(expected), "{status}");
     command(&mut f.app, "h");
     let status = line(&draw(&mut f.app, screen), 39);
     assert!(status.contains("v read"), "{status}");
+    f.finish();
+}
+
+/// `Tab` and `Shift-Tab` go round the panes in the order they were opened, also over collapsed ones.
+#[test]
+fn tab_goes_round_the_panes() {
+    let mut f = Fixture::new();
+    let claude = claude(&f.app);
+    f.key(KeyCode::Tab, KeyModifiers::NONE);
+    assert_eq!(focused(&f.app), claude, "nothing with one pane");
+    let shell = f.shell(SCREEN);
+    let id = f.read();
+    // Of three, at least one is a row here.
+    let low = Rect::new(0, 0, 120, 30);
+    draw(&mut f.app, low);
+    let areas = f.app.areas;
+    assert!(f.app.shown().tiles(&areas).iter().any(|t| !t.open));
+    for (key, modifiers, to) in [
+        (KeyCode::Tab, KeyModifiers::NONE, claude),
+        (KeyCode::Tab, KeyModifiers::NONE, shell),
+        (KeyCode::Tab, KeyModifiers::NONE, id),
+        (KeyCode::BackTab, KeyModifiers::SHIFT, shell),
+        (KeyCode::BackTab, KeyModifiers::NONE, claude),
+        (KeyCode::BackTab, KeyModifiers::SHIFT, id),
+    ] {
+        f.key(key, modifiers);
+        draw(&mut f.app, low);
+        assert_eq!((focused(&f.app), f.app.mode), (to, Mode::Command));
+        let areas = f.app.areas;
+        let tiles = f.app.shown().tiles(&areas);
+        assert!(tiles.iter().any(|t| t.id == to && t.open), "it opens");
+    }
+
+    // Not zoomed away from, nor from the sidebar or a subagent.
+    command(&mut f.app, "z");
+    f.key(KeyCode::Tab, KeyModifiers::NONE);
+    assert!(f.app.shown().zoomed() && focused(&f.app) == id);
+    command(&mut f.app, "z");
+    add_agent(&mut f.app);
+    command(&mut f.app, "s");
+    f.key(KeyCode::Tab, KeyModifiers::NONE);
+    assert!(f.app.in_column());
+    command(&mut f.app, "h");
+    f.app.focus_sidebar();
+    f.key(KeyCode::Tab, KeyModifiers::NONE);
+    assert!(f.app.sidebar_focused() && focused(&f.app) == id);
+    f.finish();
+}
+
+/// No program is sent it: what is typed after it arrives with nothing in between.
+#[test]
+fn tab_reaches_no_program() {
+    let mut f = Fixture::new();
+    let claude = claude(&f.app);
+    let shell = f.shell(SCREEN);
+    settle(&mut f.app, &[claude, shell]);
+    f.app.mode = Mode::Command;
+    for _ in 0..2 {
+        f.key(KeyCode::Tab, KeyModifiers::NONE);
+        f.key(KeyCode::BackTab, KeyModifiers::SHIFT);
+    }
+    for id in [claude, shell] {
+        f.app.shown_mut().focus_pane(id);
+        typed(&mut f.app, "marker");
+        wait_for(&mut f.app, id, "marker");
+        let screen = text(&f.app, id);
+        assert!(!screen.contains("[Z") && !screen.contains("\tmarker"));
+        assert!(screen.contains(">marker") || cfg!(unix), "{screen}");
+    }
+    f.finish();
+}
+
+/// A held `v` or `Esc` acts once, while `j` goes on repeating.
+#[test]
+fn a_held_v_or_esc_acts_once() {
+    let mut f = Fixture::new();
+    let claude = claude(&f.app);
+    let id = f.read();
+    let t0 = Instant::now();
+    let hold = |f: &mut Fixture, code: KeyCode, from: u64| {
+        f.app.mode = Mode::Command;
+        for n in from..from + 20 {
+            let key = Event::Key(KeyEvent::new(code, KeyModifiers::NONE));
+            f.app
+                .handle_event_at(key, t0 + Duration::from_millis(n * 50));
+        }
+    };
+    hold(&mut f, KeyCode::Char('j'), 0);
+    assert_eq!(f.top(id), 20);
+    for (n, code) in [KeyCode::Esc, KeyCode::Char('v')].into_iter().enumerate() {
+        let from = 100 * (n as u64 + 1);
+        if f.app.shown().viewer_pane().is_none() {
+            f.read();
+        }
+        hold(&mut f, code, from);
+        assert_eq!(f.app.shown().pane_count(), 1, "{code:?}");
+        assert_eq!((focused(&f.app), f.app.mode), (claude, Mode::Command));
+        // Nor does it open and close it from Claude's pane.
+        f.app.held.let_go();
+        hold(&mut f, code, from + 50);
+        let panes = if code == KeyCode::Esc { 1 } else { 2 };
+        assert_eq!(f.app.shown().pane_count(), panes, "{code:?}");
+    }
+
+    // The viewer over the main area, from the sidebar.
+    let session = f.app.shown().id();
+    select(&mut f.app, session);
+    for code in [KeyCode::Char('v'), KeyCode::Esc] {
+        f.app.held.let_go();
+        hold(&mut f, KeyCode::Char('v'), 300);
+        assert!(f.app.viewer().is_some(), "opened once");
+        f.app.held.let_go();
+        hold(&mut f, code, 400);
+        assert!(f.app.viewer().is_none(), "{code:?}");
+        assert_eq!((f.app.mode, f.app.sidebar_focused()), (Mode::Command, true));
+    }
     f.finish();
 }
 

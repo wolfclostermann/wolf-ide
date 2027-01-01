@@ -411,6 +411,7 @@ fn hidden_shells_have_rows_under_their_session() {
     assert_eq!(app.preview().unwrap().1.slug, "alpha");
     press(&mut app, 'v', KeyModifiers::NONE);
     assert!(app.viewer().is_some());
+    app.held.let_go();
     press(&mut app, 'v', KeyModifiers::NONE);
 
     // Folded away with the task; its session too then.

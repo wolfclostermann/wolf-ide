@@ -487,8 +487,9 @@ here were made when building it and aren't yet confirmed by the user.
 - **Keys** with it focused: `j`/`k` and down/up by a line, `Ctrl-d`/`Ctrl-u` by half a page, `g`/`G` to
   the top and bottom, `⏎` to open from the list. `v`, `Esc`, `x` and `X` close it at once, also from the
   list, and the focus goes to the pane focused before it. `z` zooms it.
-- **Leaving:** `h`/`l` and left/right go as from any pane, `s`/`S` to a subagent, and a click elsewhere.
-  `j` and `k` scroll here, so a pane above or below it isn't reached with them: `i` goes to Claude's pane.
+- **Leaving:** `h`/`l` and left/right go as from any pane, `Tab`/`Shift-Tab` to the next and previous
+  pane (§4.2), `s`/`S` to a subagent, and a click elsewhere. `j` and `k` scroll here, so `Tab` is the way
+  to a pane above or below it.
 - **Never INSERT:** there is nothing to type into. `i`, a double tap of Ctrl and `Ctrl-a` in
   COMMAND focus Claude's pane and go to INSERT there, `Ctrl-a` sending nothing. A click on it in INSERT
   focuses it and goes to COMMAND. If the pane being typed into ends and the focus falls to it, the mode
@@ -531,6 +532,13 @@ are tiled in at most two rows, none smaller than `min_pane_width` × `min_pane_h
 doesn't fit, the one focused longest ago collapses to a one-line row at the bottom, and opens again when
 focused. `h` `j` `k` `l` go to the pane in that direction, and on from the main area to the sidebar and the
 subagent column. INSERT types into the focused pane. `z` zooms the focused pane and back.
+
+- **`Tab` / `Shift-Tab`** in COMMAND focus the next or previous pane of the main area, wrapping, in the
+  order they are laid out when all are open: the order they were opened in, Claude's first. Collapsed ones
+  are among them and open. That order, unlike that of what is on the screen, doesn't change as panes
+  open and collapse, so pressing again reaches each. With one pane, a zoomed one (as `h` `j` `k` `l`, which
+  reach no other pane then), the sidebar or a subagent focused, or the viewer over the main area, they do
+  nothing. No program is ever sent them from COMMAND.
 
 Settled when building it (`tiling`, `app::pane`, `app::workspace`):
 
@@ -828,6 +836,7 @@ and in INSERT they are typed as usual):
 | `h` / `l` | Focus the pane to the left / right: sidebar, the panes of the main area, subagent column (left and right too, on a viewer pane) |
 | `j` / `k` | Next / previous within the focused column, wrapping: sidebar entries, or subagents as `s` / `S` (column order, collapsed rows included). In the main area, the pane below / above |
 | `z` | Zoom the focused pane of the main area, and back (§4.2) |
+| `Tab` / `Shift-Tab` | The next / previous pane of the main area, collapsed ones included, wrapping (§4.2) |
 | `!` | Open a shell beside Claude (§4.1 "Shell panes") |
 | `v` | Read the task's file: over the main area from the sidebar, else in a pane; on that pane, close it (§4.1) |
 | `x` | Hide the focused pane, or on Claude's pane and in the sidebar the session (§4.2) |
@@ -853,6 +862,9 @@ and in INSERT they are typed as usual):
   from the sidebar it goes to the main pane. `h` in the sidebar, `l` in the column and `l` with
   no subagents do nothing. Each workspace remembers its own; `/clear` and
   `/resume` forget it.
+- **A held `v` or `Esc` acts once** in COMMAND (`keys::Held`, §4.2 "Holding `X`"), so that it neither
+  opens and closes a viewer over and over nor closes one and goes on to INSERT. Without releases, as
+  with `X`, a second press within 0.5 s counts as held. `j`/`k` and the arrows repeat.
 - **On a viewer pane** `j`/`k` and down/up scroll by a line instead of moving, `⏎` opens from its list
   and `v`/`Esc` close it (§4.1 "Viewer panes").
 - Scrolling is as with the wheel (below): the same positions and limits, and reaching the end
@@ -868,8 +880,9 @@ and in INSERT they are typed as usual):
   `hjkl ^d^u move` first, since a narrow window cuts the end: these fit in 80 columns. With several panes in the main area
   there are `hjkl`, `z zoom` and `^d/^u scroll`, and `X end` and `N new` come after those, so that the others
   still fit. On a pane with a program beside Claude's it is `x hide` and `X close`, with `! shell` after scrolling. On a viewer
-  pane they are its own keys, `v/Esc close · j/k line · ^d/^u g/G jump · h/l leave · i type` (80 columns),
-  then `q quit`, `z zoom`, `! shell`, `N new`. While the sidebar
+  pane they are its own keys, `v/Esc close · j/k ^d^u g/G scroll · h/l/Tab leave · i type · q quit` (80
+  columns), then `z zoom`, `! shell`, `N new`. With several panes `Tab next pane` follows the hints named
+  above, before `g/G`, so only a wide window shows it. While the sidebar
   is focused they give `x hide`, `X end`, `N new`, `⏎ open/fold`, `v read`, `! shell` and `g/G jump`, and on a hidden pane's row
   `⏎ bring back` and `X close`; while the viewer or its list is open, its own keys
   (§4.1). In COMMAND the session id is shown only in a window of 104 columns or more, so that in a

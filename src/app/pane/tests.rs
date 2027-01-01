@@ -128,11 +128,12 @@ pub(in crate::app) fn press(app: &mut App, c: char, modifiers: KeyModifiers) {
     app.handle_event(Event::Key(KeyEvent::new(KeyCode::Char(c), modifiers)));
 }
 
-/// Press these in COMMAND, a frame after each.
+/// Press these in COMMAND, a frame after each. Each is let go, so that the same one again is no repeat.
 pub(in crate::app) fn command(app: &mut App, keys: &str) {
     app.mode = Mode::Command;
     for c in keys.chars() {
         press(app, c, KeyModifiers::NONE);
+        app.held.let_go();
         draw(app, SCREEN);
     }
 }

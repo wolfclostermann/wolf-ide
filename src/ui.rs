@@ -368,8 +368,8 @@ fn command_hints(app: &App) -> String {
         .filter(|w| !app.sidebar_focused() && w.column().focused().is_none() && w.viewer_focused());
     if let Some(viewer) = on_viewer.and_then(|w| w.focused_pane().viewer()) {
         let keys = match viewer.page() {
-            Page::File(_) => "v/Esc close · j/k line · ^d/^u g/G jump · h/l leave · i type",
-            Page::List { .. } => "⏎ open · j/k move · v/Esc close · h/l leave · i type",
+            Page::File(_) => "v/Esc close · j/k ^d^u g/G scroll · h/l/Tab leave · i type",
+            Page::List { .. } => "⏎ open · j/k move · v/Esc close · h/l/Tab leave · i type",
         };
         return format!("  {keys} · q quit · z zoom · ! shell · N new");
     }
@@ -453,13 +453,17 @@ fn command_hints(app: &App) -> String {
                     "N new",
                 ],
             };
+            // Not among the first, where it would push others out of 80 columns.
+            let tab = (workspace.pane_count() > 1).then_some("Tab next pane");
             let rest = [
                 "g/G top/latest",
                 "s/S subagent",
                 "f full/messages",
                 "Ctrl-a send Ctrl-a",
             ];
-            return format!("  q quit · {} · {}", start.join(" · "), rest.join(" · "));
+            let all = start.iter().copied().chain(tab).chain(rest);
+            let all: Vec<&str> = all.collect();
+            return format!("  q quit · {}", all.join(" · "));
         }
     };
     format!("  {}", hints.join(" · "))

@@ -157,7 +157,13 @@ impl Fixture {
                     .map(|(_, path)| String::from_utf8_lossy(&fs::read(path).unwrap()).into_owned())
                     .collect();
             }
-            assert!(Instant::now() < deadline, "{} of {n} starts", files.len());
+            // A `.tmp` left behind means that the stub couldn't rename it.
+            assert!(
+                Instant::now() < deadline,
+                "{} of {n} starts: {:?}",
+                files.len(),
+                self.files("starts")
+            );
             std::thread::sleep(Duration::from_millis(20));
         }
     }
@@ -789,6 +795,7 @@ fn a_task_opened_behind_the_viewer_is_there_afterwards() {
     let background = "Opened \u{201c}sowing\u{201d} in the background, as number 1";
     let all = notices(&app);
     assert!(all.iter().any(|n| n == background), "{all:?}");
+    app.held.let_go();
     key(&mut app, 'v');
     assert!(app.sidebar_focused());
     assert!(draw(&mut app).contains(" orchestrator "));

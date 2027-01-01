@@ -100,9 +100,12 @@ impl Fixture {
         lines.collect::<Vec<_>>().join("\n")
     }
 
+    /// Press a key and let it go: else the next press of it would be a repeat.
     fn key(&mut self, code: KeyCode, modifiers: KeyModifiers) {
-        self.app
-            .handle_event(Event::Key(KeyEvent::new(code, modifiers)));
+        for kind in [KeyEventKind::Press, KeyEventKind::Release] {
+            let key = KeyEvent::new_with_kind(code, modifiers, kind);
+            self.app.handle_event(Event::Key(key));
+        }
     }
 
     fn keys(&mut self, chars: &str) {

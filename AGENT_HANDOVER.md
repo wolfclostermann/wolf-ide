@@ -211,11 +211,13 @@ fine, and `cargo run --bin wi` tests a branch without installing it.
      panes and more, `hjkl`, `z`, the mouse and resizing the window; `X` with a dev server running. Not
      tried with any real shell on macOS. `real_shells_can_be_used` (ignored) drives the real ones.
    - **Step 5** (`v` from a session opens the task's file in a pane; SPEC §4.1 "Viewer panes") is on
-     `m3/viewer-panes`. Its choices aren't confirmed by the user. To ask: with `j`/`k` scrolling, no key in
-     COMMAND moves from a viewer pane to one above or below it (`i` goes to Claude's), and with two panes
-     stacked `h` goes to the sidebar and `l` back. To test by hand: `v` from Claude and from a shell,
-     scrolling and the wheel, editing TASK.md elsewhere meanwhile, `h`/`l`, clicking in INSERT, `z`,
-     several Markdown files, and a narrow window.
+     `m3/viewer-panes`. Its choices aren't confirmed by the user, among them `Tab`/`Shift-Tab` going round
+     the panes (since `j`/`k` scroll on a viewer) and a held `v`/`Esc` acting once. To test by hand: `v`
+     from Claude and from a shell, scrolling and the wheel, editing TASK.md elsewhere meanwhile,
+     `h`/`l`/`Tab`, holding `v` and `Esc`, clicking in INSERT, `z`, several Markdown files, and a narrow
+     window.
+   - **Noticed, not changed:** a held `Esc` in the new-task form asks and then discards, as its repeat
+     counts as the second `Esc`.
    - **Next: 6.**
 
 ## What step 6 needs from steps 2 to 5

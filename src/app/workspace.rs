@@ -418,6 +418,19 @@ impl Workspace {
         }
     }
 
+    /// `Tab` / `Shift-Tab`: focus the next or previous pane of the main area in the order they are laid
+    /// out when all are open, which is the one they were opened in, wrapping. Collapsed ones are
+    /// among them. Nothing while one is zoomed, as with `h` `j` `k` `l`.
+    pub fn cycle_focus(&mut self, forward: bool) {
+        let count = self.panes.len();
+        let focused = self.focused_pane().id();
+        let at = self.panes.iter().position(|p| p.id() == focused);
+        if let Some(at) = at.filter(|_| !self.zoomed) {
+            let to = (at + if forward { 1 } else { count - 1 }) % count;
+            self.focus_pane(self.panes[to].id());
+        }
+    }
+
     /// `h` `j` `k` `l` in the main area of `areas`: focus the pane that way. Whether there is one.
     pub fn move_focus(&mut self, direction: Direction, areas: &ui::Areas) -> bool {
         let to = tiling::towards(&self.tiles(areas), &self.slots(), direction);
