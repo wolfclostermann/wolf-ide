@@ -157,7 +157,9 @@ pub fn draw(frame: &mut Frame, app: &App, areas: &Areas, now: SystemTime) {
         sidebar_view::draw_preview(frame, project, task, area);
     }
     if let Some(viewer) = app.viewer() {
-        viewer_view::draw(frame, viewer, areas.main);
+        // It is the focused pane while it is open.
+        let yellow = Style::new().fg(Color::Yellow);
+        viewer_view::draw(frame, viewer, areas.main, yellow, None);
     }
     let covered = preview.is_some() || app.viewer().is_some();
     let at = Instant::now();
@@ -246,10 +248,13 @@ fn names_program(title: &str, named: &str) -> bool {
 
 /// What starts a pane's title: its name, the folder of a shell, and its program's title and status.
 fn title_spans(workspace: &Workspace, pane: &Pane) -> Vec<Span<'static>> {
-    let mut title = vec![Span::raw(format!(" {} ", pane.name()))];
-    let Some(term) = pane.term() else {
-        return title;
+    let term = match pane.content() {
+        Content::Term(term) => term,
+        Content::Viewer(viewer) => {
+            return vec![Span::raw(format!(" {} ", viewer_view::name(viewer)))];
+        }
     };
+    let mut title = vec![Span::raw(format!(" {} ", pane.name()))];
     let beside = !workspace.is_orchestrator(pane.id());
     if beside {
         let folder = pane.folder();
@@ -338,8 +343,10 @@ fn draw_pane(frame: &mut Frame, app: &App, workspace: &Workspace, pane: &Pane, a
             }
             frame.render_widget(widget, area);
         }
-        #[cfg(test)]
-        Content::Text(text) => frame.render_widget(Paragraph::new(*text).block(block), area),
+        Content::Viewer(viewer) => {
+            let zoomed = workspace.zoomed().then_some("zoomed");
+            viewer_view::draw(frame, viewer, area, border, zoomed);
+        }
     }
 }
 
@@ -355,6 +362,17 @@ fn command_hints(app: &App) -> String {
             .sidebar()
             .selected_row()
             .is_some_and(|r| r.kind == Kind::Pane);
+    // Its own keys, which are all that fits in 80 columns.
+    let on_viewer = app
+        .current()
+        .filter(|w| !app.sidebar_focused() && w.column().focused().is_none() && w.viewer_focused());
+    if let Some(viewer) = on_viewer.and_then(|w| w.focused_pane().viewer()) {
+        let keys = match viewer.page() {
+            Page::File(_) => "v/Esc close · j/k ^d^u g/G scroll · h/l/Tab leave · i type",
+            Page::List { .. } => "⏎ open · j/k move · v/Esc close · h/l/Tab leave · i type",
+        };
+        return format!("  {keys} · q quit · z zoom · ! shell · N new");
+    }
     let hints: &[&str] = match app.current() {
         _ if on_pane => &[
             "q quit",
@@ -435,13 +453,17 @@ fn command_hints(app: &App) -> String {
                     "N new",
                 ],
             };
+            // Not among the first, where it would push others out of 80 columns.
+            let tab = (workspace.pane_count() > 1).then_some("Tab next pane");
             let rest = [
                 "g/G top/latest",
                 "s/S subagent",
                 "f full/messages",
                 "Ctrl-a send Ctrl-a",
             ];
-            return format!("  q quit · {} · {}", start.join(" · "), rest.join(" · "));
+            let all = start.iter().copied().chain(tab).chain(rest);
+            let all: Vec<&str> = all.collect();
+            return format!("  q quit · {}", all.join(" · "));
         }
     };
     format!("  {}", hints.join(" · "))

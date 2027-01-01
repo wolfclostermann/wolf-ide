@@ -100,9 +100,12 @@ impl Fixture {
         lines.collect::<Vec<_>>().join("\n")
     }
 
+    /// Press a key and let it go: else the next press of it would be a repeat.
     fn key(&mut self, code: KeyCode, modifiers: KeyModifiers) {
-        self.app
-            .handle_event(Event::Key(KeyEvent::new(code, modifiers)));
+        for kind in [KeyEventKind::Press, KeyEventKind::Release] {
+            let key = KeyEvent::new_with_kind(code, modifiers, kind);
+            self.app.handle_event(Event::Key(key));
+        }
     }
 
     fn keys(&mut self, chars: &str) {
@@ -205,12 +208,13 @@ fn v_reads_the_task_or_project_and_v_or_esc_returns_to_the_sidebar() {
 #[test]
 fn v_elsewhere_says_what_to_select_and_an_open_task_can_be_read() {
     let mut f = Fixture::new();
-    for keys in ["G", "l"] {
-        f.keys(keys);
-        f.keys("v");
-        assert!(f.app.viewer().is_none(), "{keys}");
-        assert_eq!(f.app.notice(Instant::now()), Some(NOTHING_TO_READ));
-    }
+    f.keys("Gv");
+    assert!(f.app.viewer().is_none());
+    assert_eq!(f.app.notice(Instant::now()), Some(NOTHING_TO_READ));
+    // From the pane of an agent without a task.
+    f.keys("lv");
+    assert!(f.app.viewer().is_none());
+    assert_eq!(f.app.notice(Instant::now()), Some(NO_TASK_FILE));
     f.app.shown_mut().set_task("ida");
     f.app.refresh_sidebar();
     f.keys("hgj");

@@ -8,6 +8,7 @@
 //! [`Workspace::tick`] notices the exit and follows the session and its subagents.
 
 use std::path::Path;
+use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Instant, SystemTime};
 
@@ -32,6 +33,7 @@ use crate::term::{Size, Status, Term};
 use crate::tiling::{self, Direction, PaneId, Slot, Tile};
 use crate::transcript::SessionWatcher;
 use crate::ui;
+use crate::viewer::Viewer;
 
 /// Tells workspaces apart for as long as `wi` runs. Their position in the list won't do: it moves
 /// when an earlier one closes.
@@ -66,6 +68,8 @@ impl Scroll {
 pub enum Effect {
     /// Back to INSERT.
     Insert,
+    /// A click on a viewer pane: to COMMAND, as there is nothing to type into.
+    Read,
     /// This text was selected: copy it to the clipboard.
     Copy(String),
 }
@@ -148,7 +152,8 @@ pub struct Workspace {
     /// change; `None` for an ad-hoc agent.
     task: Option<String>,
     /// Tells other instances that the task is open here (SPEC §3.4).
-    lock: Option<TaskLock>,
+    /// Shared with a session of the task that takes over while this one's Claude is ending.
+    lock: Option<Arc<TaskLock>>,
     /// Removed with the workspace.
     _brief: Option<BriefFile>,
     /// How the orchestrator was started; its session id follows `/clear` and `/resume`.
@@ -292,7 +297,7 @@ impl Workspace {
     }
 
     /// The lock on its task: the one it is given is kept until its orchestrator is gone.
-    pub fn lock_mut(&mut self) -> &mut Option<TaskLock> {
+    pub fn lock_mut(&mut self) -> &mut Option<Arc<TaskLock>> {
         &mut self.lock
     }
 
@@ -361,6 +366,36 @@ impl Workspace {
         self.zoomed
     }
 
+    /// Its viewer pane, if it has one: there is no more than one.
+    pub fn viewer_pane(&self) -> Option<PaneId> {
+        let viewer = self.panes.iter().find(|p| p.viewer().is_some());
+        viewer.map(Pane::id)
+    }
+
+    /// Whether the focused pane of the main area is a viewer.
+    pub fn viewer_focused(&self) -> bool {
+        self.focused_pane().viewer().is_some()
+    }
+
+    /// The viewer in its focused pane.
+    pub fn focused_viewer(&mut self) -> Option<&mut Viewer> {
+        let id = self.focused_pane().id();
+        self.panes.iter_mut().find(|p| p.id() == id)?.viewer_mut()
+    }
+
+    /// The viewer in an open pane of the main area of `areas`: not one collapsed or zoomed away.
+    pub fn open_viewer_mut(&mut self, areas: &ui::Areas) -> Option<&mut Viewer> {
+        let id = self.viewer_pane()?;
+        let open = self.tiles(areas).iter().any(|t| t.id == id && t.open);
+        let pane = self.panes.iter_mut().find(|p| p.id() == id);
+        pane.filter(|_| open)?.viewer_mut()
+    }
+
+    /// Focus Claude's pane, for typing.
+    pub fn focus_orchestrator(&mut self) {
+        self.focus_pane(self.panes[0].id());
+    }
+
     /// `z`: give the focused pane the whole main area, or let the others back in. Whether there
     /// are any.
     pub fn toggle_zoom(&mut self) -> bool {
@@ -382,6 +417,19 @@ impl Workspace {
             pane.focused_at = latest + 1;
             self.zoomed = false;
             self.view_seq += 1;
+        }
+    }
+
+    /// `Tab` / `Shift-Tab`: focus the next or previous pane of the main area in the order they are laid
+    /// out when all are open, which is the one they were opened in, wrapping. Collapsed ones are
+    /// among them. Nothing while one is zoomed, as with `h` `j` `k` `l`.
+    pub fn cycle_focus(&mut self, forward: bool) {
+        let count = self.panes.len();
+        let focused = self.focused_pane().id();
+        let at = self.panes.iter().position(|p| p.id() == focused);
+        if let Some(at) = at.filter(|_| !self.zoomed) {
+            let to = (at + if forward { 1 } else { count - 1 }) % count;
+            self.focus_pane(self.panes[to].id());
         }
     }
 
@@ -673,9 +721,13 @@ impl Workspace {
                 self.type_key(&scroll.claude_key());
                 return;
             }
+            let id = pane.id();
             let tiles = self.tiles(areas);
-            let tile = tiles.iter().find(|t| t.id == pane.id());
-            if tile.is_some_and(|t| pane.scroll(scroll, t.inner().height)) {
+            let tile = tiles.iter().find(|t| t.id == id);
+            let pane = self.panes.iter_mut().find(|p| p.id() == id);
+            if let (Some(tile), Some(pane)) = (tile, pane)
+                && pane.scroll(scroll, tile.inner().height)
+            {
                 self.view_seq += 1;
             }
             return;
@@ -933,7 +985,8 @@ impl Workspace {
                 }
             }
             Action::ScrollPane(pane, lines) => {
-                self.pane(pane)?.scroll_lines(lines);
+                let pane = self.panes.iter_mut().find(|p| p.id() == pane)?;
+                pane.scroll_lines(lines);
                 self.view_seq += 1;
             }
             Action::WheelArrows { pane, up } => self.pane(pane)?.wheel_arrows(up),
@@ -943,7 +996,11 @@ impl Workspace {
             }
             Action::Insert(pane) => {
                 self.focus_pane(pane);
-                return Some(Effect::Insert);
+                return Some(if self.viewer_focused() {
+                    Effect::Read
+                } else {
+                    Effect::Insert
+                });
             }
             Action::Focus(id) => self.change_column(|c| c.set_focus(Some(&id))),
             Action::Redraw => self.view_seq += 1,

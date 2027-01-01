@@ -16,6 +16,7 @@ use crate::mouse::{self, Cell};
 use crate::selection::{self, Selection};
 use crate::term::{Size, Status, Term};
 use crate::tiling::PaneId;
+use crate::viewer::{Motion, Viewer};
 
 /// A program that fails this soon after it was started didn't start properly: the user hasn't seen what it
 /// said. Some take a second just to find that out.
@@ -24,16 +25,15 @@ const FAILED_START: Duration = Duration::from_secs(2);
 /// What a pane shows. Not everything has a program on a PTY, so ask for [`Pane::term`].
 pub enum Content {
     Term(Term),
-    /// A pane without a program.
-    #[cfg(test)]
-    Text(&'static str),
+    /// A file being read (SPEC §4.1 "Viewer panes"): there is no program.
+    Viewer(Box<Viewer>),
 }
 
 /// What a frame shows of one pane that can change without user input.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct PaneKey {
     pub id: PaneId,
-    /// Bumped when its content changes; 0 while that isn't drawn.
+    /// Bumped when its content changes, a viewer's also by scrolling; 0 while that isn't drawn.
     pub output_seq: u64,
     /// `None` without a program.
     pub status: Option<Status>,
@@ -102,16 +102,22 @@ impl Pane {
     pub fn term(&self) -> Option<&Term> {
         match &self.content {
             Content::Term(term) => Some(term),
-            #[cfg(test)]
-            Content::Text(_) => None,
+            Content::Viewer(_) => None,
         }
     }
 
-    fn term_mut(&mut self) -> Option<&mut Term> {
+    /// The file it shows, if it is that kind of pane.
+    pub fn viewer(&self) -> Option<&Viewer> {
+        match &self.content {
+            Content::Viewer(viewer) => Some(viewer),
+            Content::Term(_) => None,
+        }
+    }
+
+    pub fn viewer_mut(&mut self) -> Option<&mut Viewer> {
         match &mut self.content {
-            Content::Term(term) => Some(term),
-            #[cfg(test)]
-            Content::Text(_) => None,
+            Content::Viewer(viewer) => Some(viewer),
+            Content::Term(_) => None,
         }
     }
 
@@ -133,9 +139,13 @@ impl Pane {
     /// Its part of the frame key, with its content `drawn` or not.
     pub fn key(&self, drawn: bool) -> PaneKey {
         let term = self.term();
+        let seq = match &self.content {
+            Content::Term(term) => term.output_seq(),
+            Content::Viewer(viewer) => viewer.seq(),
+        };
         PaneKey {
             id: self.id,
-            output_seq: term.filter(|_| drawn).map_or(0, Term::output_seq),
+            output_seq: if drawn { seq } else { 0 },
             status: term.map(Term::status),
             exit_code: term.and_then(Term::exit_code),
         }
@@ -143,14 +153,17 @@ impl Pane {
 
     /// Fit it to the content area it is about to be drawn in.
     pub fn fit(&mut self, inner: Rect) {
-        if let Some(term) = self.term_mut() {
-            term.resize(size_of(inner));
+        match &mut self.content {
+            Content::Term(term) => term.resize(size_of(inner)),
+            Content::Viewer(viewer) => {
+                viewer.set_size(usize::from(inner.width), usize::from(inner.height));
+            }
         }
     }
 
     /// Notice its program exiting.
     pub fn poll_exit(&mut self) {
-        if let Some(term) = self.term_mut() {
+        if let Content::Term(term) = &mut self.content {
             term.poll_exit();
         }
     }
@@ -232,10 +245,11 @@ impl Pane {
         self.term().is_some_and(Term::scroll_to_live)
     }
 
-    /// Scroll `lines` back (negative: forward).
-    pub fn scroll_lines(&self, lines: isize) {
-        if let Some(term) = self.term() {
-            term.scroll(lines);
+    /// Scroll `lines` back, towards the start (negative: forward).
+    pub fn scroll_lines(&mut self, lines: isize) {
+        match &mut self.content {
+            Content::Term(term) => term.scroll(lines),
+            Content::Viewer(viewer) => viewer.motion(Motion::Lines(-lines)),
         }
     }
 
@@ -247,7 +261,17 @@ impl Pane {
 
     /// Scroll by a key, with the pane `height` lines high inside its border. Whether that moved
     /// anything.
-    pub fn scroll(&self, scroll: Scroll, height: u16) -> bool {
+    pub fn scroll(&mut self, scroll: Scroll, height: u16) -> bool {
+        if let Content::Viewer(viewer) = &mut self.content {
+            let before = viewer.seq();
+            viewer.motion(match scroll {
+                Scroll::HalfUp => Motion::HalfUp,
+                Scroll::HalfDown => Motion::HalfDown,
+                Scroll::Top => Motion::Top,
+                Scroll::Follow => Motion::Bottom,
+            });
+            return viewer.seq() != before;
+        }
         let Some(term) = self.term() else {
             return false;
         };
@@ -328,8 +352,7 @@ impl Pane {
     pub fn close(self, until_gone: impl Send + 'static) -> Option<JoinHandle<()>> {
         match self.content {
             Content::Term(term) => term.close(until_gone),
-            #[cfg(test)]
-            Content::Text(_) => None,
+            Content::Viewer(_) => None,
         }
     }
 }

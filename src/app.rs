@@ -12,8 +12,10 @@ mod sidebar;
 mod viewer;
 mod workspace;
 
+use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::Weak;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -35,6 +37,7 @@ use crate::panics;
 use crate::session::Launch;
 use crate::sidebar::Sidebar;
 use crate::subagent::Column;
+use crate::task_lock::TaskLock;
 use crate::tiling::Direction;
 use crate::tracker::watch::Watch;
 use crate::ui;
@@ -168,6 +171,8 @@ pub struct App {
     /// The tasks being opened, whose worktrees are being made.
     openings: Vec<Opening>,
     opening_seq: u64,
+    /// The locks on tasks that this instance holds, by task id; one that is gone has been let go.
+    locks: HashMap<String, Weak<TaskLock>>,
     /// The task that a warning was given for, which another `Enter` opens anyway.
     confirm: Option<Confirm>,
     /// The session that `X` was pressed on, which another `X` ends.
@@ -219,6 +224,7 @@ impl App {
             instance: Uuid::new_v4(),
             openings: Vec::new(),
             opening_seq: 0,
+            locks: HashMap::new(),
             confirm: None,
             confirm_end: None,
             session_left: None,
@@ -373,6 +379,7 @@ impl App {
         self.poll_form(now);
         self.poll_openings(now);
         self.poll_viewer(now);
+        self.leave_insert_on_viewer(now);
         if let Some(thread) = panics::take_new() {
             self.notices.queue(
                 format!("Internal error in {thread}: a pane may be stuck, details on quit"),
@@ -448,13 +455,32 @@ impl App {
         }
     }
 
-    /// To INSERT, if there is a program to type into.
+    /// To INSERT, if there is a program to type into. A viewer pane has none: then it is Claude's.
     fn insert(&mut self, now: Instant) {
-        if self.current().is_some() {
-            self.mode = Mode::Insert;
-        } else {
+        let Some(workspace) = self.current_mut() else {
             self.notices.show(NOTHING_TO_TYPE_INTO, now);
+            return;
+        };
+        if workspace.viewer_focused() {
+            workspace.focus_orchestrator();
         }
+        self.mode = Mode::Insert;
+    }
+
+    /// The pane being typed into ended and the focus fell to a viewer: to COMMAND, without what is
+    /// still being typed counting as commands.
+    fn leave_insert_on_viewer(&mut self, now: Instant) {
+        if self.mode == Mode::Insert && self.current().is_some_and(Workspace::viewer_focused) {
+            self.mode = Mode::Command;
+            self.typing_cut_off = Some(now);
+        }
+    }
+
+    /// Whether a viewer pane has the focus: neither the sidebar nor a subagent does.
+    fn on_viewer_pane(&self) -> bool {
+        !self.sidebar_focused
+            && !self.in_column()
+            && self.current().is_some_and(Workspace::viewer_focused)
     }
 
     pub fn frame_key(&self) -> FrameKey {
@@ -585,6 +611,11 @@ impl App {
                     self.mode = Mode::Insert;
                     self.sidebar_focused = false;
                 }
+                Effect::Read => {
+                    self.mode = Mode::Command;
+                    self.sidebar_focused = false;
+                    self.focus_main();
+                }
                 Effect::Copy(text) => {
                     self.to_terminal.extend(clipboard::osc52(&text));
                     if let Some(message) = notice::copied(&text) {
@@ -629,9 +660,18 @@ impl App {
                     self.insert(now);
                     return;
                 }
+                // Held, they act once: a repeat would open what the press closed, or after closing
+                // a viewer go on to INSERT.
+                let once = matches!(key.code, KeyCode::Esc | KeyCode::Char('v'));
+                if once && self.held.since().is_some() {
+                    return;
+                }
                 if self.viewer_key(key, now) {
                     return;
                 }
+                let Some(key) = self.viewer_pane_key(key, now) else {
+                    return;
+                };
                 // The vim keys are exact about modifiers: `d` alone or Ctrl+H does nothing.
                 let plain = key.modifiers.difference(KeyModifiers::SHIFT).is_empty();
                 let ctrl = key.modifiers.difference(KeyModifiers::SHIFT) == KeyModifiers::CONTROL;
@@ -643,6 +683,9 @@ impl App {
                     KeyCode::Char('x') if plain => self.hide_focused(now),
                     KeyCode::Char('X') if plain => self.end_focused(now),
                     KeyCode::Char('i') | KeyCode::Esc => self.insert(now),
+                    KeyCode::Tab if key.modifiers.is_empty() => self.cycle_focus(true),
+                    // Reported with Shift or without.
+                    KeyCode::BackTab if plain => self.cycle_focus(false),
                     KeyCode::Enter if self.sidebar_focused => self.activate(now),
                     KeyCode::Char('h') if plain && !self.sidebar_focused => {
                         if self.in_column() {
@@ -720,6 +763,16 @@ impl App {
         let areas = self.areas;
         self.current_mut()
             .is_some_and(|w| w.move_focus(direction, &areas))
+    }
+
+    /// `Tab` / `Shift-Tab`: from a pane of the main area to the next or previous one.
+    fn cycle_focus(&mut self, forward: bool) {
+        if !self.sidebar_focused
+            && !self.in_column()
+            && let Some(workspace) = self.current_mut()
+        {
+            workspace.cycle_focus(forward);
+        }
     }
 
     /// `z`: zoom the focused pane of the main area, or back.

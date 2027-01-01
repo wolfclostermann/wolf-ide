@@ -18,6 +18,7 @@ use crate::platform::shell;
 use crate::session::Launch;
 use crate::sidebar::tests::project;
 use crate::ui;
+use crate::viewer::{Owner, Viewer};
 
 pub(in crate::app) const LEFT: MouseButton = MouseButton::Left;
 /// The main area gets 80 x 39 of it.
@@ -69,6 +70,18 @@ pub(in crate::app) fn shell_pane(app: &mut App, name: &str) -> PaneId {
         .unwrap()
 }
 
+/// A pane without a program: a viewer of a file that isn't there, in a folder there is none of.
+pub(in crate::app) fn no_program(_: Size) -> anyhow::Result<Content> {
+    let dir = std::env::temp_dir().join(format!("wi-test-none-{}", uuid::Uuid::new_v4()));
+    let owner = Owner {
+        task: true,
+        id: None,
+        title: "notes".into(),
+    };
+    let viewer = Viewer::open(owner, dir, "TASK.md", 40, 10, Instant::now());
+    Ok(Content::Viewer(Box::new(viewer)))
+}
+
 pub(in crate::app) fn claude(app: &App) -> PaneId {
     app.shown().panes()[0].id()
 }
@@ -115,11 +128,12 @@ pub(in crate::app) fn press(app: &mut App, c: char, modifiers: KeyModifiers) {
     app.handle_event(Event::Key(KeyEvent::new(KeyCode::Char(c), modifiers)));
 }
 
-/// Press these in COMMAND, a frame after each.
+/// Press these in COMMAND, a frame after each. Each is let go, so that the same one again is no repeat.
 pub(in crate::app) fn command(app: &mut App, keys: &str) {
     app.mode = Mode::Command;
     for c in keys.chars() {
         press(app, c, KeyModifiers::NONE);
+        app.held.let_go();
         draw(app, SCREEN);
     }
 }
@@ -579,7 +593,7 @@ fn nothing_reaches_the_panes_under_the_preview_or_the_form() {
     finish(app);
 }
 
-/// A pane doesn't need a program (the viewer won't have one).
+/// A pane doesn't need a program (a viewer has none).
 #[test]
 fn a_pane_without_a_program_takes_the_focus_and_no_input() {
     let mut app = app(80, 12);
@@ -587,17 +601,15 @@ fn a_pane_without_a_program_takes_the_focus_and_no_input() {
     let areas = app.areas;
     let text = app
         .shown_mut()
-        .open_pane("notes", "".as_ref(), &areas, |_| {
-            Ok(Content::Text("some text"))
-        })
+        .open_pane("notes", "".as_ref(), &areas, no_program)
         .unwrap();
     let drawn = draw(&mut app, SCREEN);
     assert!(
-        line(&drawn, 20).contains("┌ notes ─"),
+        line(&drawn, 20).contains("┌ TASK.md · notes ─"),
         "{}",
         line(&drawn, 20)
     );
-    assert!(line(&drawn, 21).contains("some text"));
+    assert!(line(&drawn, 21).contains("TASK.md isn't there"));
     settle(&mut app, &[claude]);
     typed(&mut app, "nowhere");
     app.handle_event(Event::Paste("nowhere".into()));

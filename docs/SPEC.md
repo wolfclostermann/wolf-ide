@@ -370,6 +370,9 @@ open any project or task.
     §4.2 "Holding `X`").
   - If the lock can't be taken or the others' can't be read, whether the task is open elsewhere
     isn't known: that gives the same warning, and a second `⏎` opens the task without a lock.
+- **Opening a task again at once** after ending it: its lock is let go only when the old Claude is
+  gone, which can take longer than a lock is tried for (about half a second). The instance then goes on
+  with the lock it still holds, and gives no warning.
 - **Worktrees:** an instance locks `wi-worktrees.lock` in the repo's git folder while it creates one, and
   looks again once it has the lock. If creating one still fails because it now exists (made by
   another program), it looks again and reuses it. A worktree that git is still filling is waited for,
@@ -389,7 +392,8 @@ As clanker-wrangler §4.1 (agent, shell, editor, viewer; no settings pane in the
 | **Build** | The task's `wi run` output and run history (§6) |
 
 **Viewer, shell and editor panes** (agreed with the user on 2026-12-28; milestone 3. Of these, reading
-a file from the sidebar and shells, both below, and `x` and `X`, §4.2 "Hiding and closing", are built):
+a file from the sidebar, viewer panes and shells, all below, and `x` and `X`, §4.2 "Hiding and closing",
+are built; editors aren't):
 
 - **Viewer (`v`):** the selected task's TASK.md or project's PROJECT.md, whether or not the task is
   open. It fills the main pane, renders the Markdown, scrolls with the usual keys and the wheel and
@@ -438,8 +442,9 @@ milestone 3, step 4).
 **Reading from the sidebar** (settled when building it: `markdown`, `viewer`, `viewer_view`,
 `app::viewer`; milestone 3, step 1).
 
-- **Opening:** `v` in COMMAND with the sidebar focused, on a task or a project, open or not. Anywhere
-  else (an ad-hoc agent, or the sidebar not focused) a notice says what to select.
+- **Opening:** `v` in COMMAND with the sidebar focused, on a task or a project, open or not. On
+  anything else there (an ad-hoc agent, say) a notice says what to select. Away from the sidebar `v`
+  opens a pane instead ("Viewer panes", below).
 - **Where:** over the main pane's cells only. No PTY is resized and the orchestrator keeps running; its
   output doesn't redraw the screen meanwhile. It is the focused pane (yellow border), and in a narrow
   window the sidebar no longer lies over it. A task whose worktrees are ready while a file is being
@@ -472,6 +477,35 @@ milestone 3, step 4).
 - **Size:** only the first 256 KiB are read (whole lines), and a line at the top and bottom says so.
   Reads happen on the UI thread, which the cap keeps short.
 
+**Viewer panes** (milestone 3, step 5; `app::viewer`, drawn by `viewer_view` as above). The choices
+here were made when building it and aren't yet confirmed by the user.
+
+- **Opening:** `v` in COMMAND with the focus on a pane of an open session, Claude's or a shell's, or on
+  its subagent column, opens the session's task's TASK.md in a pane beside Claude, focused, in COMMAND. A
+  session has one at most: if it has one already, `v` focuses that. An agent without a task, and a task
+  that isn't in the tracker any more, get a notice that there is no task file to read.
+- **It reads like the viewer above:** the same rendering, list of several Markdown files (inside the
+  pane), scrolling, following, messages and size limit. The title is `TASK.md · Task · ↑N ↓N`, then
+  `· zoomed`; collapsed, `▸ TASK.md · Task`. **Text can't be selected**, as there.
+- **Keys** with it focused: `j`/`k` and down/up by a line, `Ctrl-d`/`Ctrl-u` by half a page, `g`/`G` to
+  the top and bottom, `⏎` to open from the list. `v`, `Esc`, `x` and `X` close it at once, also from the
+  list, and the focus goes to the pane focused before it. `z` zooms it.
+- **Leaving:** `h`/`l` and left/right go as from any pane, `Tab`/`Shift-Tab` to the next and previous
+  pane (§4.2), `s`/`S` to a subagent, and a click elsewhere. `j` and `k` scroll here, so `Tab` is the way
+  to a pane above or below it.
+- **Never INSERT:** there is nothing to type into. `i`, a double tap of Ctrl and `Ctrl-a` in
+  COMMAND focus Claude's pane and go to INSERT there, `Ctrl-a` sending nothing. A click on it in INSERT
+  focuses it and goes to COMMAND. If the pane being typed into ends and the focus falls to it, the mode
+  becomes COMMAND, and keys do nothing until none has come for 0.5 s, as when Claude ends (§4.2).
+- **The wheel** over it scrolls it by 3 lines, focused or not.
+- **Its folder**, where `!` from it starts, is that of the pane it was opened from; from a subagent,
+  Claude's.
+- **It stays** with its session while that is hidden, and when its Claude is started again. It runs
+  nothing, so the warning on ending a session doesn't count it.
+- **Its file is followed only while it is seen:** not in a session that isn't shown, collapsed, zoomed
+  away or under the viewer over the main area. Seen again, it is looked at at once if that is due.
+- **A focused viewer pane counts as reading:** a task that gets ready starts in the background.
+
 ### 4.2 Task layout
 
 Each open task has its **own workspace** (`1`–`9` switch tasks) in the task layout:
@@ -502,6 +536,13 @@ doesn't fit, the one focused longest ago collapses to a one-line row at the bott
 focused. `h` `j` `k` `l` go to the pane in that direction, and on from the main area to the sidebar and the
 subagent column. INSERT types into the focused pane. `z` zooms the focused pane and back.
 
+- **`Tab` / `Shift-Tab`** in COMMAND focus the next or previous pane of the main area, wrapping, in the
+  order they are laid out when all are open: the order they were opened in, Claude's first. Collapsed ones
+  are among them and open. That order, unlike that of what is on the screen, doesn't change as panes
+  open and collapse, so pressing again reaches each. With one pane, a zoomed one (as `h` `j` `k` `l`, which
+  reach no other pane then), the sidebar or a subagent focused, or the viewer over the main area, they do
+  nothing. No program is ever sent them from COMMAND.
+
 Settled when building it (`tiling`, `app::pane`, `app::workspace`):
 
 - **Layout:** two go side by side if both get the minimum width, else one above the other. More go in
@@ -529,7 +570,8 @@ Settled when building it (`tiling`, `app::pane`, `app::workspace`):
 - **Claude's pane** is always the first. The session, `exited`, the status in the sidebar and the
   task's lock go by it alone. Starting it again (§4.3) replaces that pane and keeps the others, hidden ones too,
   running, with the focus on it, or left where it is if the user is typing or reading.
-- **A pane need not have a program** (the viewer): it takes the focus, and keys and pastes go nowhere.
+- **A pane need not have a program** (the viewer, §4.1 "Viewer panes"): it takes the focus, but nothing
+  is typed into it, and the mode isn't INSERT while it has the focus.
 
 **Several workspaces** (milestone 2, step 4; `app::workspace`). `App` holds a list of `Workspace`s
 and which one is shown. Each holds one orchestrator with its session, subagent column,
@@ -616,7 +658,8 @@ Settled when building it:
   the last press, or another key was pressed. Otherwise a held key could go on to close a pane of the session shown next.
 - **Capital or not** goes by the character alone: some terminals report Shift with a capital, others don't,
   and Caps Lock makes one without it.
-- **While a file is being read** (§4.1) both do nothing.
+- **While a file is being read** over the main area (§4.1) both do nothing. A viewer pane is a pane
+  like the others, and both close it.
 
 **Hidden panes** (decided by the user on 2027-01-01: "closing a shell: x should hide, X should close"; the
 details settled when building it). `x` never ends a program. The workspace keeps them in a list of their own
@@ -793,10 +836,12 @@ and in INSERT they are typed as usual):
 
 | Key | Action |
 | --- | --- |
-| `h` / `l` | Focus the pane to the left / right: sidebar, the panes of the main area, subagent column |
+| `h` / `l` | Focus the pane to the left / right: sidebar, the panes of the main area, subagent column (left and right too, on a viewer pane) |
 | `j` / `k` | Next / previous within the focused column, wrapping: sidebar entries, or subagents as `s` / `S` (column order, collapsed rows included). In the main area, the pane below / above |
 | `z` | Zoom the focused pane of the main area, and back (§4.2) |
+| `Tab` / `Shift-Tab` | The next / previous pane of the main area, collapsed ones included, wrapping (§4.2) |
 | `!` | Open a shell beside Claude (§4.1 "Shell panes") |
+| `v` | Read the task's file: over the main area from the sidebar, else in a pane; on that pane, close it (§4.1) |
 | `x` | Hide the focused pane, or on Claude's pane and in the sidebar the session (§4.2) |
 | `X` | End the session, after a second `X` or holding it for 1 s; close a pane beside Claude's, or a hidden one selected in the sidebar, at once (§4.2) |
 | `Ctrl-d` / `Ctrl-u` | Scroll the focused pane half its height down / up. In the sidebar, move the selection that far |
@@ -820,6 +865,11 @@ and in INSERT they are typed as usual):
   from the sidebar it goes to the main pane. `h` in the sidebar, `l` in the column and `l` with
   no subagents do nothing. Each workspace remembers its own; `/clear` and
   `/resume` forget it.
+- **A held `v` or `Esc` acts once** in COMMAND (`keys::Held`, §4.2 "Holding `X`"), so that it neither
+  opens and closes a viewer over and over nor closes one and goes on to INSERT. Without releases, as
+  with `X`, a second press within 0.5 s counts as held. `j`/`k` and the arrows repeat.
+- **On a viewer pane** `j`/`k` and down/up scroll by a line instead of moving, `⏎` opens from its list
+  and `v`/`Esc` close it (§4.1 "Viewer panes").
 - Scrolling is as with the wheel (below): the same positions and limits, and reaching the end
   follows the latest output again. While a selection is being dragged these keys do nothing.
 - **Full screen** (the alternate screen, which has no scrollback): Claude Code's `fullscreen` mode
@@ -832,7 +882,10 @@ and in INSERT they are typed as usual):
 - The status line's COMMAND hints list `q quit`, `x hide`, `X end`, `N new`, `! shell`, `i insert` and
   `hjkl ^d^u move` first, since a narrow window cuts the end: these fit in 80 columns. With several panes in the main area
   there are `hjkl`, `z zoom` and `^d/^u scroll`, and `X end` and `N new` come after those, so that the others
-  still fit. On a pane with a program beside Claude's it is `x hide` and `X close`, with `! shell` after scrolling; on one without, `x close`. While the sidebar
+  still fit. On a pane with a program beside Claude's it is `x hide` and `X close`, with `! shell` after scrolling. On a viewer
+  pane they are its own keys, `v/Esc close · j/k ^d^u g/G scroll · h/l/Tab leave · i type · q quit` (80
+  columns), then `z zoom`, `! shell`, `N new`. With several panes `Tab next pane` follows the hints named
+  above, before `g/G`, so only a wide window shows it. While the sidebar
   is focused they give `x hide`, `X end`, `N new`, `⏎ open/fold`, `v read`, `! shell` and `g/G jump`, and on a hidden pane's row
   `⏎ bring back` and `X close`; while the viewer or its list is open, its own keys
   (§4.1). In COMMAND the session id is shown only in a window of 104 columns or more, so that in a

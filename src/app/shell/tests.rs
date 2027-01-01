@@ -11,8 +11,8 @@ use super::super::closing::tests::{
     add_agent, end_at, enter, key_at, notice, open, screen_text, select, tree_pane, until,
 };
 use super::super::pane::tests::{
-    LEFT, SCREEN, app, assert_sizes, claude, command, draw, finish, focused, line, mouse, press,
-    settle, shell_pane, term, text, typed, wait_for,
+    LEFT, SCREEN, app, assert_sizes, claude, command, draw, finish, focused, line, mouse,
+    no_program, press, settle, shell_pane, term, text, typed, wait_for,
 };
 use super::super::{Mode, Pane};
 use super::*;
@@ -75,7 +75,7 @@ fn a_shell_opens_in_the_folder_of_the_focused_pane_and_is_typed_into() {
     let areas = app.areas;
     let notes = app
         .shown_mut()
-        .open_pane("notes", &folder, &areas, |_| Ok(Content::Text("")))
+        .open_pane("notes", &folder, &areas, no_program)
         .unwrap();
     command(&mut app, "!");
     let in_folder = focused(&app);
@@ -130,7 +130,7 @@ fn the_shell_runs_in_that_folder() {
     let folder = std::env::current_dir().unwrap().join("src").join("app");
     let areas = app.areas;
     app.shown_mut()
-        .open_pane("notes", &folder, &areas, |_| Ok(Content::Text("")))
+        .open_pane("notes", &folder, &areas, no_program)
         .unwrap();
     command(&mut app, "!");
     let pane = focused(&app);
@@ -145,7 +145,7 @@ fn from_a_subagent_it_opens_in_the_folder_of_the_session() {
     let areas = app.areas;
     let elsewhere = Path::new("nowhere at all");
     app.shown_mut()
-        .open_pane("notes", elsewhere, &areas, |_| Ok(Content::Text("")))
+        .open_pane("notes", elsewhere, &areas, no_program)
         .unwrap();
     add_agent(&mut app);
     command(&mut app, "s!");
@@ -238,9 +238,7 @@ fn a_shell_that_cannot_be_started_changes_nothing() {
     app.config.shell = shell::echoing_program();
     let areas = app.areas;
     app.shown_mut()
-        .open_pane("notes", Path::new("gone"), &areas, |_| {
-            Ok(Content::Text(""))
-        })
+        .open_pane("notes", Path::new("gone"), &areas, no_program)
         .unwrap();
     command(&mut app, "l!");
     assert!(notice(&app).ends_with("gone is not a folder"));
@@ -413,6 +411,7 @@ fn hidden_shells_have_rows_under_their_session() {
     assert_eq!(app.preview().unwrap().1.slug, "alpha");
     press(&mut app, 'v', KeyModifiers::NONE);
     assert!(app.viewer().is_some());
+    app.held.let_go();
     press(&mut app, 'v', KeyModifiers::NONE);
 
     // Folded away with the task; its session too then.
