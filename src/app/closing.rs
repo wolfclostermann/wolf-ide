@@ -6,14 +6,15 @@ use std::time::{Duration, Instant};
 
 use ratatui::crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers, MouseEventKind};
 
-use super::open_task::REPEAT;
 use super::{App, Mode, Workspace, WorkspaceId};
-use crate::keys;
+use crate::keys::{self, REPEAT};
 use crate::notice;
 use crate::sidebar::Kind;
 
 /// How long another `X` counts as the answer to the warning: as long as that is on the screen.
 const CONFIRM: Duration = notice::LIFETIME;
+/// How long `X` has to be held to be its own answer.
+const HOLD: Duration = Duration::from_secs(1);
 
 const NOT_A_SUBAGENT: &str =
     "x and X are for a session or a pane of the main area: a subagent ends with its Claude";
@@ -44,8 +45,12 @@ impl App {
         }
     }
 
-    /// `X`: as `x`, but the session is ended.
+    /// `X`: as `x`, but the session is ended. Held, it does one thing only: a repeat counts for nothing
+    /// but the warning that the key has given.
     pub(super) fn end_focused(&mut self, now: Instant) {
+        if self.held.since().is_some() && self.confirm_end.is_none() {
+            return;
+        }
         if let Some(id) = self.focused_session(now) {
             self.end_session(id, now);
         }
@@ -55,12 +60,14 @@ impl App {
     /// and if it is for nothing a notice says so.
     fn focused_session(&mut self, now: Instant) -> Option<WorkspaceId> {
         // A held key must not go on to the session shown next, and close a pane there.
+        let held = self.held.since().is_some();
         if let Some(last) = &mut self.session_left
-            && now.saturating_duration_since(*last) < REPEAT
+            && (held || now.saturating_duration_since(*last) < REPEAT)
         {
             *last = now.max(*last);
             return None;
         }
+        self.session_left = None;
         if self.sidebar_focused {
             return self.selected_session(now);
         }
@@ -146,7 +153,7 @@ impl App {
     }
 
     /// End session `id`, hidden or not, if nothing runs in it. Else a warning says what does, and
-    /// the next `X` ends it.
+    /// the next `X` ends it, or this one being held.
     fn end_session(&mut self, id: WorkspaceId, now: Instant) {
         let confirm = self.confirm_end.take().filter(|c| c.session == id);
         let Some(workspace) = self.session(id) else {
@@ -163,8 +170,16 @@ impl App {
             return;
         }
         if let Some(mut confirm) = confirm {
-            // Too soon after the last one is a held key or a double press, not an answer.
-            let answer = now.saturating_duration_since(confirm.last) >= REPEAT;
+            let answer = match self.held.since() {
+                // Each repeat says that the key is down still. So no release that got lost, and no
+                // delay or rate of the repeating, can end anything that isn't being held.
+                Some(since) => {
+                    let since = since.max(confirm.warned);
+                    now.saturating_duration_since(since) >= HOLD
+                }
+                // Too soon after the last one is a double press, not an answer.
+                None => now.saturating_duration_since(confirm.last) >= REPEAT,
+            };
             if now.saturating_duration_since(confirm.warned) < CONFIRM {
                 if answer {
                     self.notices.clear_feedback(now);
@@ -186,7 +201,7 @@ impl App {
             (true, _) => format!("Claude and {panes}"),
             (false, _) => format!("{panes} (Claude has exited)"),
         };
-        let text = format!("X again ends {name}, with {ends}");
+        let text = format!("X again, or holding it, ends {name}, with {ends}");
         self.notices.show(text, now);
         self.confirm_end = Some(Confirm {
             session: id,
@@ -314,11 +329,18 @@ impl App {
     /// the typing goes on.
     pub(super) fn is_typing_on(&mut self, now: Instant) -> bool {
         match &mut self.typing_cut_off {
-            Some(last) if now.saturating_duration_since(*last) < REPEAT => {
+            // A held key too, such as the `Enter` after `/exit`.
+            Some(last)
+                if self.held.since().is_some() || now.saturating_duration_since(*last) < REPEAT =>
+            {
                 *last = now.max(*last);
                 true
             }
-            _ => false,
+            // From now on a held key is one that was meant.
+            _ => {
+                self.typing_cut_off = None;
+                false
+            }
         }
     }
 

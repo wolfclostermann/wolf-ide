@@ -139,6 +139,7 @@ pub struct App {
     to_terminal: Vec<u8>,
     notices: Notices,
     double_tap: keys::DoubleTap,
+    held: keys::Held,
     /// Whether the terminal reports bare modifiers, as last heard from the input seam.
     bare_modifiers: BareModifiers,
     /// The notice that double-tap Ctrl is unavailable has been shown (it is shown once).
@@ -201,6 +202,7 @@ impl App {
             to_terminal: Vec::new(),
             notices: Notices::default(),
             double_tap: keys::DoubleTap::new(config.keys.double_tap_window),
+            held: keys::Held::default(),
             bare_modifiers: BareModifiers::Unknown,
             double_tap_notice_shown: false,
             config,
@@ -498,9 +500,21 @@ impl App {
 
     /// Handle `event` arriving at `now`.
     pub fn handle_event_at(&mut self, event: Event, now: Instant) {
+        match &event {
+            Event::Key(key) => self.held.key(key, now),
+            Event::FocusLost => self.held.let_go(),
+            _ => {}
+        }
         // The form has all input while it is open, double taps and Ctrl-a included.
         if self.form.is_some() {
             self.form_event(event, now);
+            return;
+        }
+        // `X` held, with Shift let go first, is not `x`.
+        let typed = |k: &KeyEvent| keys::is_press(k) && !matches!(k.code, KeyCode::Modifier(_));
+        let slipped = self.held.is_without_shift() && matches!(&event, Event::Key(k) if typed(k));
+        if slipped && self.mode == Mode::Command {
+            self.is_typing_on(now);
             return;
         }
         self.before_event(&event, now);

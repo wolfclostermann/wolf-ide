@@ -7,7 +7,7 @@ use std::time::SystemTime;
 
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
-use ratatui::crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+use ratatui::crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::layout::Rect;
 
 use super::*;
@@ -416,6 +416,31 @@ fn a_task_open_in_another_instance_needs_a_second_enter() {
     drop(other);
     finish(app);
     assert_eq!(f.files("data/open"), [""; 0]);
+}
+
+/// However long the key takes to repeat, where the terminal reports it being let go.
+#[test]
+fn a_held_enter_does_not_answer_the_warning() {
+    let f = Fixture::new(&[("sowing", &[])]);
+    let mut app = f.app();
+    let _other = TaskLock::take(&f.path("data/open"), "sowing", Uuid::new_v4()).unwrap();
+    app.sidebar.select_task("sowing");
+    let t0 = Instant::now();
+    let at = |ms| t0 + Duration::from_millis(ms);
+    let release = |app: &mut App, now| {
+        let (code, none) = (KeyCode::Enter, KeyModifiers::NONE);
+        let key = KeyEvent::new_with_kind(code, none, KeyEventKind::Release);
+        app.handle_event_at(Event::Key(key), now);
+    };
+    release(&mut app, t0);
+    for ms in [0, 1000, 1600, 2200] {
+        enter_at(&mut app, at(ms));
+    }
+    assert_eq!(app.workspaces.len(), 1);
+    release(&mut app, at(2300));
+    enter_at(&mut app, at(2800));
+    assert_eq!(app.shown().task(), Some("sowing"));
+    finish(app);
 }
 
 #[test]

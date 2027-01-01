@@ -11,6 +11,7 @@ use super::workspace::{ForTask, Start, Workspace, WorkspaceId};
 use super::{App, Mode};
 use crate::brief::{self, Missing};
 use crate::git::{Job, Request};
+use crate::keys::REPEAT;
 use crate::session::Launch;
 use crate::task_lock::{self, TaskLock};
 use crate::term::Status;
@@ -18,9 +19,6 @@ use crate::tracker::{self, Task};
 
 /// How long another `Enter` counts as the answer to a warning.
 const CONFIRM: Duration = Duration::from_secs(10);
-/// An `Enter` (or `X`, for ending a session) this soon after the last one is a held key or a double
-/// press, not an answer.
-pub(super) const REPEAT: Duration = Duration::from_millis(500);
 /// How long to wait for the tracker to find a task whose folder was just renamed.
 const MOVED: Duration = Duration::from_secs(10);
 
@@ -115,7 +113,9 @@ impl App {
     ) -> Result<Option<TaskLock>, Warned> {
         let confirm = self.confirm.take().filter(|c| c.task == id);
         if let Some(mut confirm) = confirm {
-            let answer = now.saturating_duration_since(confirm.last) >= REPEAT;
+            // A held key or a double press is no answer.
+            let answer = self.held.since().is_none()
+                && now.saturating_duration_since(confirm.last) >= REPEAT;
             let in_time = now.saturating_duration_since(confirm.warned) < CONFIRM;
             if answer && in_time {
                 self.notices.clear_feedback(now);

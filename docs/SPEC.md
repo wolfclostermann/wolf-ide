@@ -365,8 +365,9 @@ open any project or task.
     quitting.
   - Opening any task clears the leftovers of all tasks, but only files named exactly
     `<task-id>.<uuid>.lock` in that folder.
-  - The second `⏎` counts from 0.5 s after the last one (so a held key or a double press doesn't)
-    until 10 s after the warning. Later it warns again.
+  - The second `⏎` counts from 0.5 s after the last one (so a double press doesn't) until 10 s after the
+    warning. Later it warns again. A held one doesn't count, as far as that can be told (`keys::Held`,
+    §4.2 "Holding `X`").
   - If the lock can't be taken or the others' can't be read, whether the task is open elsewhere
     isn't known: that gives the same warning, and a second `⏎` opens the task without a lock.
 - **Worktrees:** an instance locks `wi-worktrees.lock` in the repo's git folder while it creates one, and
@@ -401,7 +402,7 @@ a file from the sidebar, below, and `x` and `X`, §4.2 "Hiding and closing", are
 - A shell or editor pane closes when its program ends. Claude told to end (`/exit`) takes its session
   along (§4.2); after a failure its pane stays, showing `exited`.
 - **`x`** closes the focused pane, along with what its program started. On Claude's pane it hides the
-  whole session, which goes on running. **`X`** ends the session, after a second `X` (§4.2 "Hiding and
+  whole session, which goes on running. **`X`** ends the session, after a second `X` or on holding it (§4.2 "Hiding and
   closing").
 - Each task has one orchestrator for now: starting another agent (`n`) is milestone 5.
 
@@ -529,7 +530,7 @@ panes beside it.
 | | `x` | `X` |
 | --- | --- | --- |
 | **A session** | Hides it: it leaves the main area, and everything in it goes on running | Ends it: Claude, the panes beside it and what they started |
-| Asks first | no | yes, for a second `X` |
+| Asks first | no | yes, for a second `X`, or for holding it |
 | In the sidebar | still listed, marked `◁` | its task isn't open any more; an agent without a task goes |
 | `⏎` on it there | brings back the same live session | starts a new conversation |
 | **A pane beside Claude's** | closes it, ending its program | the same |
@@ -540,11 +541,27 @@ Settled when building it:
   it. A drag or selection in it ends, copying nothing. The mode stays as it is.
 - **It closes by itself** when its program ends, whatever the exit code and also in the background. In
   INSERT, typing then goes to the pane the focus falls to.
-- **`X` asks first:** a notice says what would end (`X again ends “name”, with Claude and 1 pane beside
-  it`), and another `X` does it. That counts from 0.5 s after the last one, so a double press or a key
-  that repeats faster than that doesn't, and only while the notice shows, 5 s. Any other key (`x` too), a
+- **`X` asks first:** a notice says what would end (`X again, or holding it, ends “name”, with Claude and
+  1 pane beside it`), and another `X` does it. That counts from 0.5 s after the last one, so a double press
+  doesn't, and only while the notice shows, 5 s. Any other key (`x` too), a
   click, the wheel or a paste takes the warning back. Moving the mouse, a bare Shift, Ctrl or Alt and what
   programs do don't, but a double tap of Ctrl does.
+- **Holding `X`** for 1 s ends the session too (the user's wish, 2027-01-01; `keys::Held`). The time is
+  `wi`'s own, whatever the delay and rate at which keys repeat.
+  - **Held** means that the key repeats and wasn't let go in between. Repeats arrive as presses, so on
+    Windows, where releases are reported (§2.1), a press without a release since the last one is a repeat,
+    unless 1.2 s have passed (the longest delay that can be set there is 1 s).
+  - **A release can get lost**, when the window loses the focus. So nothing ends by a timer: it ends
+    when a repeat arrives 1 s or more after the press, which shows that the key is down still. That may be
+    up to one repeat late, and costs nothing while no key is held. Losing the focus, if the terminal
+    reports it, counts as letting go.
+  - **Let go before that**, the warning stays for a separate second `X`. Letting go of Shift first makes the
+    key repeat as `x`, which is ignored until it is let go too.
+  - **Without releases** (macOS, unless the keyboard protocol is on) presses less than 0.5 s apart are one
+    that is held. If the first repeat takes longer, it counts as the second `X` and ends the session then.
+    `x` within 0.5 s of `X` does nothing there, and quick single presses of `X` close only one pane.
+  - **It acts once:** on a pane beside Claude's, and on a session in which nothing runs. What is
+    shown next is left alone.
 - **`X` without asking** if nothing runs in it any more: Claude has exited, and so has every pane beside it.
 - **Claude told to end is `X` without the question** (decided with the user on 2027-01-01): `/exit`, or
   Ctrl-C or Ctrl-D twice. The session goes, with the panes beside Claude's and the lock, and `⏎` on its
@@ -567,8 +584,8 @@ Settled when building it:
 - **An ended conversation** isn't deleted. But opening its task starts a new one; the old one can be
   taken up with Claude's `/resume`.
 - **The task's lock** goes once Claude is gone (§3.4), so the task can be opened again at once.
-- **After hiding or ending a session** both keys do nothing until 0.5 s have passed since the last press,
-  or another key was pressed. Otherwise a held key could go on to close a pane of the session shown next.
+- **After hiding or ending a session** both keys do nothing until they are let go and 0.5 s have passed since
+  the last press, or another key was pressed. Otherwise a held key could go on to close a pane of the session shown next.
 - **Capital or not** goes by the character alone: some terminals report Shift with a capital, others don't,
   and Caps Lock makes one without it.
 - **While a file is being read** (§4.1) both do nothing.
@@ -731,7 +748,7 @@ and in INSERT they are typed as usual):
 | `j` / `k` | Next / previous within the focused column, wrapping: sidebar entries, or subagents as `s` / `S` (column order, collapsed rows included). In the main area, the pane below / above |
 | `z` | Zoom the focused pane of the main area, and back (§4.2) |
 | `x` | Close the focused pane, or on Claude's pane and in the sidebar hide the session (§4.2) |
-| `X` | End the session, after a second `X`; on a pane beside Claude's as `x` (§4.2) |
+| `X` | End the session, after a second `X` or holding it for 1 s; on a pane beside Claude's as `x` (§4.2) |
 | `Ctrl-d` / `Ctrl-u` | Scroll the focused pane half its height down / up. In the sidebar, move the selection that far |
 | `g` / `G` | The focused pane's top / back to following the latest output. In the sidebar, the first / last entry |
 | `⏎` | In the sidebar, fold a project, or show or open a task (§4.3) |

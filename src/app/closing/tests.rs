@@ -258,7 +258,10 @@ fn ending_a_session_needs_a_second_press() {
     let ms = |n| t0 + Duration::from_millis(n);
     end_at(&mut app, t0);
     let warning = app.notice(t0).unwrap().to_string();
-    assert!(warning.contains("X again ends \u{201c}"), "{warning}");
+    assert!(
+        warning.contains("X again, or holding it, ends \u{201c}"),
+        "{warning}"
+    );
     assert!(warning.ends_with(", with Claude"), "{warning}");
     // A held key isn't an answer.
     for n in 1..20 {
@@ -280,6 +283,160 @@ fn ending_a_session_needs_a_second_press() {
     assert!(!app.close_workspace(second), "gone already");
     until(&mut app, "the reapers", |app| app.closing.is_empty());
     finish(app);
+}
+
+/// An event of the `X` key, as a terminal that reports releases sends it.
+fn x_key(app: &mut App, c: char, kind: KeyEventKind, now: Instant) {
+    let key = KeyEvent::new_with_kind(KeyCode::Char(c), KeyModifiers::NONE, kind);
+    app.handle_event_at(Event::Key(key), now);
+}
+
+/// A session that is shown after another with a pane beside Claude's, in COMMAND. With `releases`
+/// the terminal reports them.
+fn two_sessions(releases: bool) -> App {
+    let mut app = app(80, 12);
+    shell_pane(&mut app, "shell");
+    open(&mut app);
+    app.mode = Mode::Command;
+    if releases {
+        x_key(&mut app, 'i', KeyEventKind::Release, Instant::now());
+    }
+    app
+}
+
+/// Whatever the delay before a key repeats and the rate at which it does, and once only.
+#[test]
+fn holding_capital_x_ends_the_session() {
+    for (releases, delay, rate) in [
+        (true, 250, 30),
+        (true, 500, 30),
+        (true, 1000, 30),
+        (true, 500, 400),
+        (false, 400, 80),
+    ] {
+        let mut app = two_sessions(releases);
+        let second = app.shown().id();
+        let t0 = Instant::now();
+        let mut ms = 0;
+        let mut ended = None;
+        while ms < 4000 {
+            end_at(&mut app, t0 + Duration::from_millis(ms));
+            if app.session(second).is_none() {
+                ended.get_or_insert(ms);
+            }
+            ms += if ms == 0 { delay } else { rate };
+        }
+        let ended = ended.expect("it ends");
+        assert!(
+            (1000..1000 + rate).contains(&ended),
+            "{delay} {rate}: {ended}"
+        );
+        assert_eq!((app.workspaces.len(), app.shown().pane_count()), (1, 2));
+        assert!(app.confirm_end.is_none(), "nothing asked of the next one");
+        finish(app);
+    }
+}
+
+#[test]
+fn letting_go_of_capital_x_leaves_the_warning_up() {
+    let mut app = two_sessions(true);
+    let t0 = Instant::now();
+    let ms = |n| t0 + Duration::from_millis(n);
+    for n in [0, 500, 600, 700, 900] {
+        end_at(&mut app, ms(n));
+    }
+    x_key(&mut app, 'X', KeyEventKind::Release, ms(950));
+    app.tick_at(ms(3000));
+    assert_eq!(app.workspaces.len(), 2);
+    assert!(app.notice(ms(3000)).unwrap().contains("or holding it"));
+    // A separate one is the answer.
+    end_at(&mut app, ms(3000));
+    assert_eq!(app.workspaces.len(), 1);
+
+    // Held when the window loses the focus, which may take the release: nothing comes in any more.
+    open(&mut app);
+    app.mode = Mode::Command;
+    end_at(&mut app, ms(10_000));
+    end_at(&mut app, ms(10_500));
+    app.handle_event_at(Event::FocusLost, ms(10_600));
+    app.tick_at(ms(12_000));
+    assert_eq!(app.workspaces.len(), 2);
+    end_at(&mut app, ms(12_500));
+    assert_eq!(app.workspaces.len(), 1, "a press of its own");
+    finish(app);
+}
+
+/// Then it repeats as `x`, which would hide the session.
+#[test]
+fn letting_go_of_shift_first_is_not_x() {
+    let mut app = two_sessions(true);
+    let t0 = Instant::now();
+    let ms = |n| t0 + Duration::from_millis(n);
+    end_at(&mut app, ms(0));
+    end_at(&mut app, ms(500));
+    for n in [530, 560, 1100] {
+        key_at(&mut app, KeyCode::Char('x'), ms(n));
+    }
+    assert!(app.hidden.is_empty() && app.confirm_end.is_some());
+    // Other keys aren't ignored with it, such as a bare Ctrl.
+    app.set_bare_modifiers(BareModifiers::Reported, ms(1110));
+    for kind in [KeyEventKind::Press, KeyEventKind::Release].repeat(2) {
+        let code = KeyCode::Modifier(ModifierKeyCode::LeftControl);
+        let key = KeyEvent::new_with_kind(code, KeyModifiers::CONTROL, kind);
+        app.handle_event_at(Event::Key(key), ms(1110));
+    }
+    assert_eq!(app.mode, Mode::Insert, "a double tap");
+    app.mode = Mode::Command;
+    x_key(&mut app, 'x', KeyEventKind::Release, ms(1110));
+    end_at(&mut app, ms(1120));
+    key_at(&mut app, KeyCode::Char('x'), ms(1125));
+    assert!(app.hidden.is_empty() && app.confirm_end.is_some());
+    // With Shift back it is held from then on.
+    end_at(&mut app, ms(1130));
+    end_at(&mut app, ms(2100));
+    assert_eq!(app.workspaces.len(), 2);
+    x_key(&mut app, 'x', KeyEventKind::Release, ms(2110));
+    key_at(&mut app, KeyCode::Char('x'), ms(2300));
+    assert_eq!(app.hidden.len(), 1, "a press of its own");
+    finish(app);
+}
+
+/// One pane, and nothing of what is left.
+#[test]
+fn holding_capital_x_on_a_pane_or_an_exited_claude_acts_once() {
+    for releases in [true, false] {
+        let mut app = app(80, 12);
+        let claude = claude(&app);
+        for name in ["b", "c"] {
+            shell_pane(&mut app, name);
+        }
+        app.mode = Mode::Command;
+        if releases {
+            x_key(&mut app, 'i', KeyEventKind::Release, Instant::now());
+        }
+        let hold = |app: &mut App, from: Instant| {
+            for n in [0, 490, 520, 1000, 1400, 1800, 2200] {
+                end_at(app, from + Duration::from_millis(n));
+            }
+        };
+        let t0 = Instant::now();
+        hold(&mut app, t0);
+        assert_eq!(app.shown().pane_count(), 2);
+        hold(&mut app, t0 + Duration::from_secs(10));
+        assert_eq!((app.shown().pane_count(), focused(&app)), (1, claude));
+        assert!(app.confirm_end.is_none());
+
+        let second = open(&mut app);
+        term(&app, self::claude(&app)).write(shell::fail_echoing_program());
+        until(&mut app, "its exit", |app| {
+            app.shown().term().status() == Status::Exited
+        });
+        app.mode = Mode::Command;
+        hold(&mut app, t0 + Duration::from_secs(20));
+        assert!(app.session(second).is_none());
+        assert_eq!(app.workspaces.len(), 1);
+        finish(app);
+    }
 }
 
 #[test]
@@ -388,7 +545,8 @@ fn an_exited_claude_closes_at_once_unless_a_pane_beside_it_runs() {
     assert!(warning.contains("Claude has exited"), "{warning}");
     assert_eq!(app.workspaces.len(), 1);
     app.shown_mut().focus_pane(shell);
-    command(&mut app, "x");
+    // Not straight after `X`: that could be the same key with Shift let go.
+    command(&mut app, "gx");
     assert_eq!((focused(&app), app.shown().pane_count()), (claude, 1));
     command(&mut app, "X");
     assert!(app.current().is_none() && app.hidden.is_empty());
@@ -775,6 +933,7 @@ fn a_claude_told_to_end_takes_its_session_along() {
     assert!(!contents(&app, second).contains("qu"));
     key_at(&mut app, KeyCode::Char('i'), ms(2000));
     assert_eq!(app.mode, Mode::Insert, "a pause, and keys count again");
+    assert!(app.typing_cut_off.is_none(), "also held ones");
 
     // The last one, hidden.
     app.mode = Mode::Command;

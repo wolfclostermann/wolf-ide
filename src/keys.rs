@@ -9,6 +9,8 @@
 //! reports a double tap of a bare Ctrl, which toggles INSERT / COMMAND. The detector is a pure
 //! state machine fed key events and the time each arrived, so it needs no clock; it only works
 //! where the terminal reports bare modifier presses and releases (SPEC §2.1).
+//!
+//! [`Held`] tells a key that is being held from one that is pressed again.
 
 use std::time::{Duration, Instant};
 
@@ -70,6 +72,117 @@ enum Tap {
         ctrl: ModifierKeyCode,
         start: Instant,
     },
+}
+
+/// A press this soon after the last one of the same key may be that key repeating, or a double press,
+/// where the terminal doesn't report releases.
+pub const REPEAT: Duration = Duration::from_millis(500);
+/// Where it does: the longest a held key takes to repeat, for the first time, on Windows' slowest
+/// setting, and some more.
+const LONGEST_DELAY: Duration = Duration::from_millis(1200);
+
+/// Tells a held key from one pressed again (SPEC §4.2 "Hiding and closing"). A repeat mostly arrives as
+/// just another press, so what counts is whether the key was let go in between. Releases may not be
+/// reported at all, and one is lost if the window loses the focus first, so a press that comes long
+/// after the last one is always a new one.
+///
+/// It has no timer: a key is only known to be held still when it repeats.
+#[derive(Debug, Default)]
+pub struct Held {
+    last: Option<Pressed>,
+    /// The terminal has reported one.
+    releases: bool,
+}
+
+#[derive(Debug)]
+struct Pressed {
+    code: KeyCode,
+    since: Instant,
+    /// When it was pressed or repeated last.
+    at: Instant,
+    released: bool,
+    repeating: bool,
+    /// Shift was let go before `X`, which repeats as `x` since.
+    without_shift: bool,
+}
+
+impl Held {
+    /// Feed every key event, arriving at `now`.
+    pub fn key(&mut self, key: &KeyEvent, now: Instant) {
+        if key.kind == KeyEventKind::Release {
+            self.releases = true;
+        }
+        if matches!(key.code, KeyCode::Modifier(_)) {
+            return;
+        }
+        if key.kind == KeyEventKind::Release {
+            if let Some(last) = &mut self.last
+                && is_same_key(last.code, key.code)
+            {
+                last.released = true;
+            }
+            return;
+        }
+        let limit = if self.releases { LONGEST_DELAY } else { REPEAT };
+        let known_repeat = key.kind == KeyEventKind::Repeat;
+        let held = self.last.take().filter(|last| {
+            let soon = now.saturating_duration_since(last.at) < limit;
+            !last.released && (soon || known_repeat)
+        });
+        self.last = Some(match held {
+            Some(last) if last.code == key.code => Pressed {
+                // With Shift back, it starts again.
+                since: if last.without_shift { now } else { last.since },
+                at: now,
+                repeating: true,
+                without_shift: false,
+                ..last
+            },
+            Some(last) if (last.code, key.code) == WITHOUT_SHIFT => Pressed {
+                at: now,
+                repeating: true,
+                without_shift: true,
+                ..last
+            },
+            _ => Pressed {
+                code: key.code,
+                since: now,
+                at: now,
+                released: false,
+                repeating: known_repeat,
+                without_shift: false,
+            },
+        });
+    }
+
+    /// Whatever was held may have been let go without `wi` hearing of it: the window lost the focus.
+    pub fn let_go(&mut self) {
+        if let Some(last) = &mut self.last {
+            last.released = true;
+        }
+    }
+
+    /// Since when the key pressed last has been held, if that press was it repeating.
+    pub fn since(&self) -> Option<Instant> {
+        let last = self.last.as_ref()?;
+        last.repeating.then_some(last.since)
+    }
+
+    /// Whether the last press was `X` repeating as `x`, which wasn't meant.
+    pub fn is_without_shift(&self) -> bool {
+        self.last.as_ref().is_some_and(|last| last.without_shift)
+    }
+}
+
+/// `X` is the capital that is meant to be held. `G` and then `g` are two keys.
+const WITHOUT_SHIFT: (KeyCode, KeyCode) = (KeyCode::Char('X'), KeyCode::Char('x'));
+
+/// Whether these come from one key, with Shift or without.
+fn is_same_key(a: KeyCode, b: KeyCode) -> bool {
+    match (a, b) {
+        (KeyCode::Char(a), KeyCode::Char(b)) => a.to_lowercase().eq(b.to_lowercase()),
+        _ => a == b,
+    }
 }
 
 /// Which Ctrl `key` is, if it is a bare Left or Right Ctrl.
