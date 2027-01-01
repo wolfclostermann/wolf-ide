@@ -9,7 +9,7 @@ It is **rebuilt from the clanker-wrangler spec** (a private document kept outsid
 a work tool by the same author), not from its source. Where this document says "as clanker-wrangler", the behaviour in that spec applies
 unchanged; this document records what is different or new.
 
-There is no built-in code editor. Hand edits open in `$VISUAL` / `$EDITOR`.
+There is no built-in code editor. Hand edits open in the user's editor, in a pane (§4.1 "Editor panes").
 
 ---
 
@@ -318,7 +318,7 @@ merely inside one (a versioned home folder, say) is refused.
 From `directories` (per OS). As clanker-wrangler §9: `config.toml`, `panes.json`,
 `sessions/<pane-key>.json`, `recent.toml`, `crash.log`; plus `open/` (§3.4) and `builds/` (§6).
 
-Config sections: top level (`projects_root`, `scan_depth`, `command`, `shell`, `restore_panes`,
+Config sections: top level (`projects_root`, `scan_depth`, `command`, `shell`, `editor`, `restore_panes`,
 `scrollback`, default 10 000 lines), `[keys]`, `[layout]`, `[worktrees]` (`root`, `branch_prefix` = `wolf/`),
 `[tracker]` (`dir`, `brief_agents`), `[subagents]` (§5.4).
 
@@ -326,7 +326,7 @@ Config sections: top level (`projects_root`, `scan_depth`, `command`, `shell`, `
 
 | Section | Key = default |
 | --- | --- |
-| top level | `projects_root = '~/Projects'`, `scan_depth = 3`, `command = "claude"`, `shell = ""` (the user's own, §4.1), `restore_panes = true`, `scrollback = 10000` |
+| top level | `projects_root = '~/Projects'`, `scan_depth = 3`, `command = "claude"`, `shell = ""` (the user's own, §4.1), `editor = ""` (`$VISUAL` and so on, §4.1), `restore_panes = true`, `scrollback = 10000` |
 | `[keys]` | `mode_toggle = "double-ctrl"`, `double_tap_ms = 350`, `command_key = "ctrl-a"` |
 | `[layout]` (cells) | `min_pane_width = 80`, `min_pane_height = 12`, `sidebar_width = 24`, `collapse_empty_workspaces = true` |
 | `[worktrees]` | `root` (§3.2), `branch_prefix = "wolf/"` |
@@ -337,7 +337,7 @@ Config sections: top level (`projects_root`, `scan_depth`, `command`, `shell`, `
   is put in place without ever replacing a file, and an existing one is only read.
 - What can't be used keeps its default and gives a warning naming the key: a wrong type or value,
   an unknown key. A file that isn't valid TOML or UTF-8 gives all the defaults.
-- `command` and `shell` are a string, split at spaces, or a list of strings. `projects_root`, `tracker.dir`
+- `command`, `shell` and `editor` are a string, split at spaces, or a list of strings. `projects_root`, `tracker.dir`
   and `worktrees.root` must be full paths once a leading `~` is expanded.
 - Key names (`mode_toggle`, `command_key`) are checked by what binds them, not on loading.
 
@@ -354,6 +354,8 @@ open any project or task.
   the new content is shown. The result goes to a temporary file, the original is checked once more,
   and the temporary file is renamed over it. A change landing between that check and the rename
   would be lost; without locks, which editors and agents wouldn't honour, that can't be ruled out.
+  That goes for an editor that `wi` opened too (§4.1): these writes go on while it has the file, and
+  what it does about a file that changed underneath it is its own business.
 - **Ids:** two instances may give the same new file an id at once. After writing one, an instance
   uses the id it reads back. Of two files with the same id, the one whose path sorts first keeps it.
 - **Task open elsewhere:** an instance with a task open holds an OS file lock on
@@ -391,9 +393,8 @@ As clanker-wrangler §4.1 (agent, shell, editor, viewer; no settings pane in the
 | **Subagent** | A read-only replay of one subagent's transcript (§5) |
 | **Build** | The task's `wi run` output and run history (§6) |
 
-**Viewer, shell and editor panes** (agreed with the user on 2026-12-28; milestone 3. Of these, reading
-a file from the sidebar, viewer panes and shells, all below, and `x` and `X`, §4.2 "Hiding and closing",
-are built; editors aren't):
+**Viewer, shell and editor panes** (agreed with the user on 2026-12-28; milestone 3, which is built: all
+below, and `x` and `X`, §4.2 "Hiding and closing"):
 
 - **Viewer (`v`):** the selected task's TASK.md or project's PROJECT.md, whether or not the task is
   open. It fills the main pane, renders the Markdown, scrolls with the usual keys and the wheel and
@@ -407,7 +408,7 @@ are built; editors aren't):
   along (§4.2); after a failure its pane stays, showing `exited`.
 - **`x`** hides a shell or editor pane, whose program goes on running, and on Claude's pane the whole session.
   **`X`** closes a shell at once, along with what it started, and ends the session after a second `X` or on
-  holding it. An editor will ask before `X` too, as it may hold unsaved text. A viewer has nothing running, so
+  holding it. An editor asks before `X` too, as it may hold unsaved text. A viewer has nothing running, so
   both close it (§4.2 "Hiding and closing").
 - Each task has one orchestrator for now: starting another agent (`n`) is milestone 5.
 
@@ -438,6 +439,45 @@ milestone 3, step 4).
   typing, `Ctrl-C`, the arrow keys and a new size, and Git Bash ends on `Ctrl-D`. Not tried with any on macOS.
   Programs inherit on Windows whether to heed `Ctrl-C`: in a `wi` started by something that had it off,
   it does nothing in the panes either.
+
+**Editor panes** (milestone 3, step 6; `app::editor`, `platform::editor`). `e` and the order of the
+programs were agreed with the user; the rest was chosen when building them and isn't yet confirmed.
+
+- **Which file:** in the viewer, over the main area or in a pane, the file shown, or in its list the
+  selected one. In the sidebar the selected task's TASK.md or project's PROJECT.md; on a hidden pane's
+  row its task's. From Claude's pane, a shell, an editor or a subagent, the session's task's TASK.md.
+  An agent without a task, and a file that isn't there, get a notice.
+- **Where:** in a pane beside Claude, focused, in INSERT. From the sidebar (also what the viewer over the
+  main area was opened from) in the task's own session if that is open, showing it and bringing it back if
+  hidden; for a project, or a task that isn't open, in the session shown; with none shown, a notice says
+  that an open one is needed. The viewer over the main area closes; a viewer pane stays, so that the
+  change is seen there.
+- **One editor per file:** if a pane that `e` opened has the file, in any session, `e` shows and focuses
+  that one, bringing it and its session back if they are hidden. An editor started by hand in a shell
+  isn't known of.
+- **Which program:** the `editor` setting, else `$VISUAL`, else `$EDITOR`, else `edit` on Windows and `vi`
+  on macOS. All are split at spaces, as `command` is, so `code --wait` works (a variable that quotes a
+  path with spaces doesn't: set `editor` to a list). A blank one counts as not set. The file's full path
+  is added as the last argument, and no shell is involved. The program is looked for as a shell is. If it
+  isn't there, a notice names it and where it was set, and the next isn't tried; without the platform's
+  own, the notice says to set `editor`. Windows runs a batch file (`code.cmd`) through `cmd`, so one isn't
+  given a file name with `%`, or without a space and with `&`, `|`, `<`, `>` or `^`.
+- **A windowed editor has to wait** until the file is closed (`code --wait`): the pane closes when the
+  program ends, and what that had started and shows no window yet is ended with it (§4.2). Closing the
+  pane of one leaves its window.
+- **Folder:** it is started in the file's folder, and `!` from it starts a shell there.
+- **Title:** `edit TASK.md · Fix login · idle`: the program and the file, which is also what its row in
+  the sidebar is called, numbered like shells if the name is taken; the task or project, cut to 30
+  cells; and its status. Neither the folder nor the window title it sets.
+- **If it fails at once**, the notice is that of a shell.
+- **`x`** hides it. **`X`** asks first while its program runs, as ending a session does: `X again, or
+  holding it, closes "edit TASK.md": changes that aren't saved are lost` (§4.2). It closes by itself when
+  the program ends.
+- **Hints:** `e edit` where it applies: in the sidebar on a task or project with a session to edit in, on a
+  pane of a session with a task, and in the viewer. It comes after what 80 columns showed without it, so
+  it is seen in wider windows.
+- **Checked with Microsoft Edit** on Windows (`real_edit_shows_the_file_and_can_be_quit`, not run in CI):
+  it shows the file and quits on `Ctrl-q`. Not tried with `vi` on macOS.
 
 **Reading from the sidebar** (settled when building it: `markdown`, `viewer`, `viewer_view`,
 `app::viewer`; milestone 3, step 1).
@@ -591,6 +631,10 @@ selection and scrollback, and the panes beside it (above); the mode and the noti
   ("Hiding and closing", below).
 - **Quitting** ends all of them at once, hidden ones too, with what they started, and waits at most 2 s in
   total.
+- **`q` while an editor runs**, in any session, hidden ones included, warns first: `q again quits: 1 editor
+  is open, and changes that aren't saved are lost`. Another `q` from 0.5 s to 5 s after the last one
+  quits; a held one doesn't count, and any other input takes the warning back. Without editors `q` quits
+  at once. Closing the terminal window asks nothing.
 
 **Hiding and closing** (decided with the user on 2027-01-01; milestone 3, step 3; `app::closing`). `x` takes
 something off the screen, `X` ends it. Both are for COMMAND, and for a session they act on the one whose
@@ -603,16 +647,22 @@ panes beside it.
 | Asks first | no | yes, for a second `X`, or for holding it |
 | In the sidebar | still listed, marked `◁` | its task isn't open any more; an agent without a task goes |
 | `⏎` on it there | brings back the same live session | starts a new conversation |
-| **A pane beside Claude's** | hides it, and its program goes on ("Hidden panes", below); closes one without a program | closes it at once, ending its program and what that started |
+| **A pane beside Claude's** | hides it, and its program goes on ("Hidden panes", below); closes one without a program | closes it at once, ending its program and what that started; an editor asks first |
 
 Settled when building it:
 
-- **A pane beside Claude's** is hidden or closes at once, without asking. The focus falls to the pane focused before
-  it. A drag or selection in it ends, copying nothing. The mode stays as it is.
+- **A pane beside Claude's** is hidden or closes at once, without asking, but for `X` on an editor (below).
+  The focus falls to the pane focused before it. A drag or selection in it ends, copying nothing. The mode
+  stays as it is.
+- **`X` on an editor** whose program runs, focused or on its hidden row, asks first, as it may hold text
+  that isn't saved. The answer is as for a session: another `X` from 0.5 s on while the warning shows, or
+  holding it for 1 s, and the same takes it back. The warning goes if the editor ends by itself. After
+  closing one, a key still held does nothing to what has the focus next.
 - **It closes by itself** when its program ends, whatever the exit code and also in the background or hidden. In
   INSERT, typing then goes to the pane the focus falls to.
 - **`X` asks first:** a notice says what would end (`X again, or holding it, ends “name”, with Claude,
-  1 pane beside it and 1 hidden pane`), and another `X` does it. That counts from 0.5 s after the last one, so a double press
+  1 pane beside it and 1 hidden pane`, and with editors running also `; changes that aren't saved in 1
+  editor are lost`), and another `X` does it. That counts from 0.5 s after the last one, so a double press
   doesn't, and only while the notice shows, 5 s. Any other key (`x` too), a
   click, the wheel or a paste takes the warning back. Moving the mouse, a bare Shift, Ctrl or Alt and what
   programs do don't, but a double tap of Ctrl does.
@@ -638,6 +688,11 @@ Settled when building it:
   task starts a new conversation. Also in the background, hidden, and without a task. A notice says so.
   - Told to end is exit code 0. Real Claude does that for all three, and exits with 1 when it can't resume
     (2.1.358 on Windows, `real_claude_exits_with_0_only_when_told_to`).
+  - **Not while an editor runs** in the session, shown or hidden: Claude's pane then stays, showing
+    `exited`, a notice says that the session ends when the editor is closed, and it ends once no editor
+    runs in it. Shells don't delay it. Meanwhile `⏎` on its task starts Claude again, in a new
+    conversation as after any `/exit`, and the editor stays; an agent without a task can't be started
+    again. Its mark in the sidebar is the red `×`.
   - **Any other exit** (a crash, a failed start, killed from outside) leaves the pane showing `exited`, for
     what it says to be read, and `⏎` resumes (§4.3). So does one whose code isn't known: on macOS the end
     of the output can come first, and the session then goes when the code does. A program ended by a
@@ -842,8 +897,9 @@ and in INSERT they are typed as usual):
 | `Tab` / `Shift-Tab` | The next / previous pane of the main area, collapsed ones included, wrapping (§4.2) |
 | `!` | Open a shell beside Claude (§4.1 "Shell panes") |
 | `v` | Read the task's file: over the main area from the sidebar, else in a pane; on that pane, close it (§4.1) |
+| `e` | Edit the file being viewed, or the selected or the session's task's or project's, in a pane (§4.1 "Editor panes") |
 | `x` | Hide the focused pane, or on Claude's pane and in the sidebar the session (§4.2) |
-| `X` | End the session, after a second `X` or holding it for 1 s; close a pane beside Claude's, or a hidden one selected in the sidebar, at once (§4.2) |
+| `X` | End the session, after a second `X` or holding it for 1 s; close a pane beside Claude's, or a hidden one selected in the sidebar, at once, but for an editor, which asks (§4.2) |
 | `Ctrl-d` / `Ctrl-u` | Scroll the focused pane half its height down / up. In the sidebar, move the selection that far |
 | `g` / `G` | The focused pane's top / back to following the latest output. In the sidebar, the first / last entry |
 | `⏎` | In the sidebar, fold a project, show or open a task (§4.3), or bring back a hidden pane (§4.2) |
@@ -889,7 +945,8 @@ and in INSERT they are typed as usual):
   is focused they give `x hide`, `X end`, `N new`, `⏎ open/fold`, `v read`, `! shell` and `g/G jump`, and on a hidden pane's row
   `⏎ bring back` and `X close`; while the viewer or its list is open, its own keys
   (§4.1). In COMMAND the session id is shown only in a window of 104 columns or more, so that in a
-  narrower one the hints have the whole line.
+  narrower one the hints have the whole line. `e edit` is among them where it applies (§4.1 "Editor
+  panes"), after what 80 columns showed without it.
 - While the viewer is open it is the focused pane (§4.1 "Reading from the sidebar").
 
 **`1`–`9`** show the workspace at that position (§4.2), hidden ones not counted; a number without one does nothing. `wi` stays

@@ -260,6 +260,15 @@ impl Viewer {
         &self.dir
     }
 
+    /// The file shown, or the one selected in the list.
+    pub fn file(&self) -> Option<PathBuf> {
+        let name = match &self.page {
+            Page::File(shown) => &shown.name,
+            Page::List { names, selected } => names.get(*selected)?,
+        };
+        Some(self.dir.join(name))
+    }
+
     pub fn page(&self) -> &Page {
         &self.page
     }

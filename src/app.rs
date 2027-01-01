@@ -3,6 +3,7 @@
 //! to one orchestrator is in [`workspace`].
 
 mod closing;
+mod editor;
 mod form;
 mod mouse;
 mod open_task;
@@ -46,7 +47,7 @@ use crate::viewer::Viewer;
 use form::FormState;
 use open_task::{Confirm, Opening};
 use pane::PaneKey;
-pub use pane::{Content, Pane};
+pub use pane::{Content, Editing, Pane};
 use uuid::Uuid;
 use workspace::{Effect, Scroll, Start};
 pub use workspace::{Workspace, WorkspaceId};
@@ -175,7 +176,7 @@ pub struct App {
     locks: HashMap<String, Weak<TaskLock>>,
     /// The task that a warning was given for, which another `Enter` opens anyway.
     confirm: Option<Confirm>,
-    /// The session that `X` was pressed on, which another `X` ends.
+    /// A warning that the same key again overrides: `X` on a session or an editor, or `q`.
     confirm_end: Option<closing::Confirm>,
     /// When `x` or `X` last hid or ended a session, or was pressed too soon after that.
     session_left: Option<Instant>,
@@ -372,8 +373,9 @@ impl App {
             workspace.take_clipboard(&self.areas);
         }
         self.forward_clipboard();
-        self.end_finished(now);
+        // First, so that a session waiting for an editor that has just ended goes at once.
         self.close_ended(now);
+        self.end_finished(now);
         self.closing.retain(|reaper| !reaper.is_finished());
         self.refresh_sidebar();
         self.poll_form(now);
@@ -676,9 +678,10 @@ impl App {
                 let plain = key.modifiers.difference(KeyModifiers::SHIFT).is_empty();
                 let ctrl = key.modifiers.difference(KeyModifiers::SHIFT) == KeyModifiers::CONTROL;
                 match key.code {
-                    KeyCode::Char('q') => self.quit = true,
+                    KeyCode::Char('q') => self.quit_asked(now),
                     KeyCode::Char('N') if plain => self.open_form(),
                     KeyCode::Char('v') if plain => self.open_viewer(now),
+                    KeyCode::Char('e') if plain => self.open_editor(now),
                     KeyCode::Char('!') if plain => self.open_shell(now),
                     KeyCode::Char('x') if plain => self.hide_focused(now),
                     KeyCode::Char('X') if plain => self.end_focused(now),

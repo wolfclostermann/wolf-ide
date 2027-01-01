@@ -77,6 +77,18 @@ pub fn echoing_program() -> Vec<String> {
     argv.iter().map(|s| s.to_string()).collect()
 }
 
+/// A stand-in for an editor, as the `editor` setting: given a file as its last argument it prints
+/// `editing <file>` and then is [`echoing_program`].
+#[cfg(test)]
+pub fn stand_in_editor() -> Vec<String> {
+    #[cfg(windows)]
+    let argv = ["cmd.exe", "/d", "/q", "/k", "echo", "editing"];
+    // The file is `$0` of the script.
+    #[cfg(unix)]
+    let argv = ["/bin/sh", "-c", "printf 'editing %s\\n' \"$0\"; exec cat"];
+    argv.iter().map(|s| s.to_string()).collect()
+}
+
 /// Have the programs started from here on heed `Ctrl-C`. On Windows they inherit whether to, and a test run
 /// that another program started in a process group of its own ignores it.
 #[cfg(test)]

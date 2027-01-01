@@ -883,6 +883,71 @@ fn a_task_whose_claude_was_told_to_end_is_not_open_any_more() {
     finish(app);
 }
 
+/// An editor may hold text that isn't saved, so the session waits for it, and `Enter` starts Claude
+/// again meanwhile, in a new conversation, with the editor as it was.
+#[test]
+fn an_editor_keeps_the_session_of_a_claude_told_to_end() {
+    let f = Fixture::new(&[("sowing", &[])]);
+    let mut config = f.config();
+    config.editor = shell::stand_in_editor();
+    let mut app = f.app_with(config);
+    let file = f.path("tracker/projects/garden/tasks/sowing/TASK.md");
+    open(&mut app, "sowing");
+    opened(&mut app);
+    f.starts(1);
+    press(&mut app, 'e');
+    let first = app.shown().id();
+    let editor = app.shown().editor_of(&file).expect("an editor");
+    app.mode = Mode::Command;
+    app.shown_mut().focus_orchestrator();
+    press(&mut app, 'x');
+    assert_eq!(app.hidden.len(), 1);
+
+    let session = app.session(first).unwrap();
+    let conversation = session.launch().session_id;
+    f.write(&format!("claude/x/{conversation}.jsonl"), "{}");
+    session.term().write(shell::end_echoing_program());
+    until(&mut app, "its exit", |app| {
+        app.session(first).unwrap().term().exit_code() == Some(0)
+    });
+    app.tick();
+    assert!(app.session(first).is_some());
+    let waits =
+        "Claude in \u{201c}sowing\u{201d} has ended: the session ends when its editor is closed";
+    let all = notices(&app);
+    assert_eq!(all.iter().filter(|n| *n == waits).count(), 1, "{all:?}");
+    assert_eq!(f.files("data/open").len(), 1, "still locked");
+
+    // `Enter`, from where it is hidden.
+    press(&mut app, '?');
+    open(&mut app, "sowing");
+    opened(&mut app);
+    f.starts(2);
+    let next = app.shown();
+    assert_ne!(next.id(), first);
+    assert_eq!(
+        (next.editor_of(&file), next.pane_count()),
+        (Some(editor), 2)
+    );
+    assert!(!next.launch().resume && next.launch().session_id != conversation);
+    assert!(app.session(first).is_none() && app.hidden.is_empty());
+
+    // Told to end again, and this time the editor is closed.
+    let second = next.id();
+    app.shown().term().write(shell::end_echoing_program());
+    until(&mut app, "its exit", |app| {
+        app.session(second).unwrap().term().exit_code() == Some(0)
+    });
+    app.tick();
+    assert!(app.session(second).is_some());
+    let term = app.shown().pane(editor).unwrap().term().unwrap();
+    term.write(shell::end_echoing_program());
+    until(&mut app, "its end", |app| app.session(second).is_none());
+    until(&mut app, "the reapers", |app| app.closing.is_empty());
+    assert_eq!(f.files("data/open"), [""; 0]);
+    finish(app);
+}
+
 /// Its place is the next Claude's, even if it turns out that it ended on purpose.
 #[test]
 fn a_session_being_started_again_is_not_taken_away() {

@@ -1,6 +1,7 @@
 //! `x` and `X` (SPEC §4.2 "Hiding and closing"): hiding a session or a pane, ending a session,
 //! closing a pane, a session whose Claude has ended, and `wi` without any session on the screen. Ending the programs happens off the UI
-//! thread; [`App::tick`] forgets the threads that are done.
+//! thread; [`App::tick`] forgets the threads that are done. The warnings that a second press overrides
+//! are here too: `X` on a session or an editor, and `q` while an editor runs.
 
 use std::time::{Duration, Instant};
 
@@ -28,9 +29,30 @@ const NOT_A_SUBAGENT: &str =
     "x and X are for a session or a pane of the main area: a subagent ends with its Claude";
 const NOTHING_SELECTED: &str = "x hides a session and X ends it: select one that is open";
 
-/// A warning that another `X` on the session overrides.
+/// What a warning was given about.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Asked {
+    /// `X` ends it.
+    Session(WorkspaceId),
+    /// `X` closes this editor.
+    Pane(PaneId),
+    /// `q` with editors open.
+    Quit,
+}
+
+impl Asked {
+    /// The key that answers.
+    fn key(self) -> char {
+        match self {
+            Asked::Session(_) | Asked::Pane(_) => 'X',
+            Asked::Quit => 'q',
+        }
+    }
+}
+
+/// A warning that the same key again overrides.
 pub(super) struct Confirm {
-    session: WorkspaceId,
+    of: Asked,
     warned: Instant,
     last: Instant,
 }
@@ -95,6 +117,7 @@ impl App {
         if workspace.orchestrator_focused() {
             return Some(workspace.id());
         }
+        let session = workspace.id();
         let pane = workspace.focused_pane();
         let (id, name) = (pane.id(), pane.name().to_string());
         if key == Key::Hide
@@ -105,12 +128,96 @@ impl App {
                 "\u{201c}{name}\u{201d} is hidden and runs on: \u{23ce} on it in the sidebar brings it back"
             );
             self.notices.show(text, now);
-        } else if let Some(closed) = workspace.close_pane(id) {
+            self.refresh_sidebar();
+        } else {
+            self.close_by_key(session, id, now);
+        }
+        None
+    }
+
+    /// `x` on a pane without a program, or `X` on any beside Claude's. An editor that runs is warned
+    /// about first.
+    fn close_by_key(&mut self, session: WorkspaceId, id: PaneId, now: Instant) {
+        // Held on from a warning about something else.
+        if self.held_for_another(Asked::Pane(id)) {
+            return;
+        }
+        let Some(workspace) = self.session(session) else {
+            return;
+        };
+        let mut all = workspace.hidden_panes().iter().chain(workspace.pane(id));
+        let editor = all.find(|p| p.id() == id && p.is_running_editor());
+        if let Some(name) = editor.map(|p| p.name().to_string()) {
+            let text = || {
+                format!(
+                    "X again, or holding it, closes \u{201c}{name}\u{201d}: changes that aren't saved are lost"
+                )
+            };
+            if !self.confirmed(Asked::Pane(id), text, now) {
+                return;
+            }
+            // A held `X` must not go on to what has the focus next.
+            self.session_left = Some(now);
+        }
+        if let Some(closed) = self.session_mut(session).and_then(|w| w.close_pane(id)) {
             self.closing.extend(closed.reaper);
             self.ignore_drag |= closed.held;
         }
         self.refresh_sidebar();
-        None
+    }
+
+    /// Whether the key is being held and the warning that it gave, if any, isn't about `of`.
+    fn held_for_another(&self, of: Asked) -> bool {
+        self.held.since().is_some() && self.confirm_end.as_ref().is_none_or(|c| c.of != of)
+    }
+
+    /// Whether this press answers the warning about `of`. If none stands, the warning `text` is given.
+    fn confirmed(&mut self, of: Asked, text: impl FnOnce() -> String, now: Instant) -> bool {
+        let confirm = self.confirm_end.take().filter(|c| c.of == of);
+        if let Some(mut confirm) = confirm
+            && now.saturating_duration_since(confirm.warned) < CONFIRM
+        {
+            let answer = match self.held.since() {
+                // Each repeat says that the key is down still. So no release that got lost, and no
+                // delay or rate of the repeating, can end anything that isn't being held. Holding `q`
+                // doesn't quit.
+                Some(since) => {
+                    let since = since.max(confirm.warned);
+                    of != Asked::Quit && now.saturating_duration_since(since) >= HOLD
+                }
+                // Too soon after the last one is a double press, not an answer.
+                None => now.saturating_duration_since(confirm.last) >= REPEAT,
+            };
+            if answer {
+                self.notices.clear_feedback(now);
+            } else {
+                confirm.last = now;
+                self.confirm_end = Some(confirm);
+            }
+            return answer;
+        }
+        self.notices.show(text(), now);
+        self.confirm_end = Some(Confirm {
+            of,
+            warned: now,
+            last: now,
+        });
+        false
+    }
+
+    /// `q`: quit. With an editor running anywhere, a second one does.
+    pub(super) fn quit_asked(&mut self, now: Instant) {
+        let editors: usize = self.sessions().map(Workspace::running_editors).sum();
+        let text = || {
+            let open = match editors {
+                1 => "1 editor is".to_string(),
+                n => format!("{n} editors are"),
+            };
+            format!("q again quits: {open} open, and changes that aren't saved are lost")
+        };
+        if editors == 0 || self.confirmed(Asked::Quit, text, now) {
+            self.quit = true;
+        }
     }
 
     /// `x` or `X` on the row of hidden pane `id`.
@@ -119,9 +226,7 @@ impl App {
             return;
         };
         if key == Key::End {
-            let closed = self.session_mut(session).and_then(|w| w.close_pane(id));
-            self.closing.extend(closed.and_then(|c| c.reaper));
-            self.refresh_sidebar();
+            self.close_by_key(session, id, now);
             return;
         }
         let hidden = self
@@ -218,57 +323,40 @@ impl App {
     /// End session `id`, hidden or not, if nothing runs in it. Else a warning says what does, and
     /// the next `X` ends it, or this one being held.
     fn end_session(&mut self, id: WorkspaceId, now: Instant) {
-        let confirm = self.confirm_end.take().filter(|c| c.session == id);
+        if self.held_for_another(Asked::Session(id)) {
+            return;
+        }
         let Some(workspace) = self.session(id) else {
             return;
         };
         let name = quoted(workspace);
         let running = workspace.running();
+        let editors = workspace.running_editors();
         if self.is_starting_again(id, &name, now) {
             return;
         }
-        if running.nothing() {
-            self.session_left = Some(now);
-            self.close_workspace(id);
-            return;
-        }
-        if let Some(mut confirm) = confirm {
-            let answer = match self.held.since() {
-                // Each repeat says that the key is down still. So no release that got lost, and no
-                // delay or rate of the repeating, can end anything that isn't being held.
-                Some(since) => {
-                    let since = since.max(confirm.warned);
-                    now.saturating_duration_since(since) >= HOLD
+        if !running.nothing() {
+            let text = || {
+                let mut ends = running.in_words().unwrap_or_default();
+                if !running.claude {
+                    ends.push_str(" (Claude has exited)");
                 }
-                // Too soon after the last one is a double press, not an answer.
-                None => now.saturating_duration_since(confirm.last) >= REPEAT,
+                let lost = match editors {
+                    0 => String::new(),
+                    1 => "; changes that aren't saved in 1 editor are lost".to_string(),
+                    n => format!("; changes that aren't saved in {n} editors are lost"),
+                };
+                format!("X again, or holding it, ends {name}, with {ends}{lost}")
             };
-            if now.saturating_duration_since(confirm.warned) < CONFIRM {
-                if answer {
-                    self.notices.clear_feedback(now);
-                    self.session_left = Some(now);
-                    self.close_workspace(id);
-                } else {
-                    confirm.last = now;
-                    self.confirm_end = Some(confirm);
-                }
+            if !self.confirmed(Asked::Session(id), text, now) {
                 return;
             }
         }
-        let mut ends = running.in_words().unwrap_or_default();
-        if !running.claude {
-            ends.push_str(" (Claude has exited)");
-        }
-        let text = format!("X again, or holding it, ends {name}, with {ends}");
-        self.notices.show(text, now);
-        self.confirm_end = Some(Confirm {
-            session: id,
-            warned: now,
-            last: now,
-        });
+        self.session_left = Some(now);
+        self.close_workspace(id);
     }
 
-    /// `event` arrives. Anything done other than another `X` takes the warning back.
+    /// `event` arrives. Anything done other than the key that answers a warning takes it back.
     pub(super) fn before_event(&mut self, event: &Event, now: Instant) {
         let idle = match event {
             Event::Key(key) => !keys::is_press(key) || matches!(key.code, KeyCode::Modifier(_)),
@@ -283,7 +371,8 @@ impl App {
             return;
         }
         let is = |c| matches!(event, Event::Key(key) if is_plain(key, c));
-        if !is('X') {
+        let answers = self.confirm_end.as_ref().is_some_and(|c| is(c.of.key()));
+        if !answers {
             self.cancel_end(now);
         }
         // Neither key is being held.
@@ -345,7 +434,8 @@ impl App {
     }
 
     /// End the sessions whose Claude was told to end (`/exit`), as `X` would: it exited with 0. After
-    /// any other exit, or while the code isn't known, the pane stays, for what it says to be read.
+    /// any other exit, or while the code isn't known, the pane stays, for what it says to be read. One
+    /// in which an editor runs waits until that is closed, as it may hold text that isn't saved.
     pub(super) fn end_finished(&mut self, now: Instant) {
         // One being started again has its place, panes and lock promised to the next Claude.
         let replaced = |id| self.openings.iter().any(|o| o.replaces == Some(id));
@@ -356,12 +446,28 @@ impl App {
             .filter(|&id| !replaced(id))
             .collect::<Vec<_>>()
         {
+            if self.session(id).is_some_and(|w| w.running_editors() > 0) {
+                if let Some(workspace) = self.session_mut(id)
+                    && workspace.wait_for_editors()
+                {
+                    let name = quoted(workspace);
+                    let closed = match workspace.running_editors() {
+                        1 => "its editor is closed",
+                        _ => "its editors are closed",
+                    };
+                    let text =
+                        format!("Claude in {name} has ended: the session ends when {closed}");
+                    self.notices.queue(text, now);
+                }
+                continue;
+            }
             let text = self.session(id).map(|w| {
                 let panes = w.running().in_words();
                 let panes = panes.map_or(String::new(), |p| format!(", and with it {p}"));
                 format!("Claude in {} has ended{panes}", quoted(w))
             });
-            if self.confirm_end.as_ref().is_some_and(|c| c.session == id) {
+            let asked = Asked::Session(id);
+            if self.confirm_end.as_ref().is_some_and(|c| c.of == asked) {
                 self.cancel_end(now);
             }
             let typing = self.mode == Mode::Insert && self.current().is_some_and(|w| w.id() == id);
@@ -410,6 +516,15 @@ impl App {
                 if let Some(text) = closed.failed {
                     self.notices.queue(text, now);
                 }
+            }
+        }
+        // An editor that a warning is about may have been one of them.
+        if let Some(Asked::Pane(id)) = self.confirm_end.as_ref().map(|c| c.of) {
+            let has = |w: &Workspace| {
+                w.pane(id).is_some() || w.hidden_panes().iter().any(|p| p.id() == id)
+            };
+            if !self.sessions().any(has) {
+                self.cancel_end(now);
             }
         }
     }

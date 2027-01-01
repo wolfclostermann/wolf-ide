@@ -18,7 +18,7 @@ use ratatui::layout::Rect;
 use uuid::Uuid;
 
 use super::mouse::{self as routing, Action, Target};
-use super::pane::{Content, Pane, PaneKey, size_of};
+use super::pane::{Content, Editing, Pane, PaneKey, size_of};
 use super::{FLASH, poll_due};
 use crate::brief::{self, BriefFile};
 use crate::config::Config;
@@ -190,6 +190,8 @@ pub struct Workspace {
     view_seq: u64,
     /// The selection flashes until then (set when it is copied).
     flash_until: Option<Instant>,
+    /// Claude has ended, and the notice has said that the session waits for its editors.
+    waits_for_editors: bool,
 }
 
 impl Workspace {
@@ -275,6 +277,7 @@ impl Workspace {
             mouse: routing::State::default(),
             view_seq: 0,
             flash_until: None,
+            waits_for_editors: false,
         };
         Ok((workspace, warning))
     }
@@ -305,7 +308,9 @@ impl Workspace {
     /// resume, or if resuming it was tried and Claude didn't start.
     pub fn session_to_resume(&mut self) -> Option<Uuid> {
         self.poll_session_file();
-        if self.launch.resume && !self.reported {
+        // A Claude that was told to end, in a session that an editor keeps open: that conversation is
+        // over, as if the session had gone.
+        if self.launch.resume && !self.reported || self.term().exit_code() == Some(0) {
             return None;
         }
         let id = self.launch.session_id;
@@ -341,6 +346,34 @@ impl Workspace {
     /// The hidden ones, in the order they were hidden.
     pub fn hidden_panes(&self) -> &[Pane] {
         &self.hidden
+    }
+
+    fn all_panes(&self) -> impl Iterator<Item = &Pane> {
+        self.panes.iter().chain(&self.hidden)
+    }
+
+    /// The pane that `e` opened for `file`, hidden or not.
+    pub fn editor_of(&self, file: &Path) -> Option<PaneId> {
+        let is = |p: &&Pane| p.editing().is_some_and(|e| e.file == file);
+        self.all_panes().find(is).map(Pane::id)
+    }
+
+    /// Note that pane `id` is an editor.
+    pub fn set_editing(&mut self, id: PaneId, editing: Editing) {
+        let mut all = self.panes.iter_mut().chain(&mut self.hidden);
+        if let Some(pane) = all.find(|p| p.id() == id) {
+            pane.set_editing(editing);
+        }
+    }
+
+    /// In how many panes, hidden ones included, an editor runs.
+    pub fn running_editors(&self) -> usize {
+        self.all_panes().filter(|p| p.is_running_editor()).count()
+    }
+
+    /// Note that the session is waiting for its editors. Whether that is news.
+    pub fn wait_for_editors(&mut self) -> bool {
+        !std::mem::replace(&mut self.waits_for_editors, true)
     }
 
     /// `name`, with a number if another pane, hidden or not, is called that.

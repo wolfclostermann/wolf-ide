@@ -5,7 +5,7 @@
 //! transcripts live, and a sidebar listing the tracker's projects and tasks, where `N` creates a task
 //! and `Enter` opens one in worktrees of its own. Of milestone 3, `v` in the sidebar reads a task's or
 //! project's Markdown files over the main area (`viewer`, rendered by `markdown`), and a workspace can
-//! tile several panes in that area (`tiling`, `app::pane`), where `!` opens a shell (`app::shell`).
+//! tile several panes in that area (`tiling`, `app::pane`), where `!` opens a shell (`app::shell`) and `e` an editor (`app::editor`).
 //! `x` hides a pane or a session, and `X` ends it (`app::closing`), with what its programs
 //! started (`platform::descendants`).
 

@@ -3,6 +3,7 @@
 //! before anything else takes over, as while it is open nothing reaches the pane it covers; the keys
 //! that are a viewer pane's own; and following the files of both.
 
+use std::path::PathBuf;
 use std::time::Instant;
 
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
@@ -18,7 +19,7 @@ const NOTHING_TO_READ: &str = "v reads a file: select a task or a project in the
 const NO_TASK_FILE: &str = "There is no task file to read: this agent has no task";
 const TASK_NOT_FOUND: &str = "There is no task file to read: the task isn't in the tracker now";
 
-fn task_owner(task: &Task) -> Owner {
+pub(super) fn task_owner(task: &Task) -> Owner {
     let title = Some(&task.doc.title).filter(|t| !t.is_empty());
     Owner {
         task: true,
@@ -66,28 +67,11 @@ impl App {
             self.open_viewer_pane(now);
             return;
         }
-        let kind = self.sidebar_focused.then(|| self.sidebar.selected_row());
-        let found = match kind.flatten().map(|row| row.kind) {
-            // A hidden pane's is its task's.
-            Some(Kind::Task | Kind::Pane) => self
-                .sidebar
-                .selected_task()
-                .map(|(_, task)| (task_owner(task), task.path.clone(), "TASK.md")),
-            Some(Kind::Project { .. }) => self.sidebar.selected_project().map(|project| {
-                let title = Some(&project.doc.title).filter(|t| !t.is_empty());
-                let owner = Owner {
-                    task: false,
-                    id: project.doc.id.clone(),
-                    title: title.unwrap_or(&project.slug).clone(),
-                };
-                (owner, project.path.clone(), "PROJECT.md")
-            }),
-            _ => None,
-        };
-        let Some((owner, mut dir, main)) = found else {
+        let Some((owner, mut dir)) = self.selected_file() else {
             self.notices.show(NOTHING_TO_READ, now);
             return;
         };
+        let main = if owner.task { "TASK.md" } else { "PROJECT.md" };
         dir.pop();
         // A drag in progress ends here: its pane is covered.
         self.end_drag();
@@ -96,6 +80,28 @@ impl App {
         self.viewer = Some(Viewer::open(owner, dir, main, width, height, now));
         self.viewer_count += 1;
         self.sidebar_focused = false;
+    }
+
+    /// The file of the task or project selected in the focused sidebar, and whose it is.
+    pub(super) fn selected_file(&self) -> Option<(Owner, PathBuf)> {
+        let row = self.sidebar_focused.then(|| self.sidebar.selected_row());
+        match row.flatten()?.kind {
+            // A hidden pane's is its task's.
+            Kind::Task | Kind::Pane => self
+                .sidebar
+                .selected_task()
+                .map(|(_, task)| (task_owner(task), task.path.clone())),
+            Kind::Project { .. } => self.sidebar.selected_project().map(|project| {
+                let title = Some(&project.doc.title).filter(|t| !t.is_empty());
+                let owner = Owner {
+                    task: false,
+                    id: project.doc.id.clone(),
+                    title: title.unwrap_or(&project.slug).clone(),
+                };
+                (owner, project.path.clone())
+            }),
+            _ => None,
+        }
     }
 
     /// Read the TASK.md of the shown session's task in a pane beside Claude, or focus the pane that
@@ -203,6 +209,10 @@ impl App {
         };
         let plain = key.modifiers.difference(KeyModifiers::SHIFT).is_empty();
         let ctrl = key.modifiers.difference(KeyModifiers::SHIFT) == KeyModifiers::CONTROL;
+        if key.code == KeyCode::Char('e') && plain {
+            self.open_editor(now);
+            return true;
+        }
         match key.code {
             KeyCode::Char('q') => return false,
             KeyCode::Char('v') if plain => self.close_viewer(),

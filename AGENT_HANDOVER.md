@@ -4,12 +4,14 @@
 
 - **Agent:** Claude Code (Opus 5.6)
 - **Timestamp:** 2027-01-01
-- **Branch:** `m3/viewer-panes`, from `m3/shells` (https://github.com/wolfclostermann/wolf-ide/pull/22), which is from
-  `m3/closing` (https://github.com/wolfclostermann/wolf-ide/pull/21); neither is merged yet.
-- **Status:** milestones 1 and 2 are merged. Milestone 3 (shell, viewer and editor panes) has an
-  agreed plan, `docs/plans/milestone-3.md`. Steps 0 to 2 are merged and hand-tested. Step 3 (hiding and
+- **Branch:** `m3/editors`, from `m3/viewer-panes` (https://github.com/wolfclostermann/wolf-ide/pull/23), which is
+  from `m3/shells` (https://github.com/wolfclostermann/wolf-ide/pull/22), which is from `m3/closing`
+  (https://github.com/wolfclostermann/wolf-ide/pull/21); none is merged yet. `m3/editors` has no PR yet.
+- **Status:** milestones 1 and 2 are merged. All of milestone 3 (shell, viewer and editor panes,
+  `docs/plans/milestone-3.md`) is built. Steps 0 to 2 are merged and hand-tested. Step 3 (hiding and
   ending sessions, closing panes, `wi` without a session) is done on `m3/closing`, step 4 (shells) on
-  `m3/shells`, and step 5 (viewer panes) on this branch, to be reviewed and tested by hand; step 6 follows.
+  `m3/shells`, step 5 (viewer panes) on `m3/viewer-panes` and step 6 (editor panes) on this branch: none
+  of these is merged or hand-tested in full.
 
 ## Objective
 
@@ -218,40 +220,14 @@ fine, and `cargo run --bin wi` tests a branch without installing it.
      window.
    - **Noticed, not changed:** a held `Esc` in the new-task form asks and then discards, as its repeat
      counts as the second `Esc`.
-   - **Next: 6.**
-
-## What step 6 needs from steps 2 to 5
-
-- **Pieces:** `tiling` (pure: `tile` lays out, `towards` finds the pane in a direction), `app::pane`
-  (`Pane`, with a `Content`), `app::workspace` (the panes, focus, zoom, what was drawn where),
-  `app::mouse` (routing by `PaneId`; one drag at a time in the workspace).
-- **Opening:** `App::open_shell` (`app::shell`) is the example. `Workspace::open_pane(name, folder, areas, |size| content)`
-  gives the size the pane will be drawn at and focuses it, in a session that is shown or not;
-  `App::show_session` then shows that and leaves the sidebar. `App::session_for_shell` finds the session from wherever the
-  focus is. `Workspace::free_name` numbers panes of one name. Use `App::areas(…)`'s last result, `self.areas`.
-- **Folder:** where `!` from that pane starts. A viewer's is that of the pane it was opened from; an
-  editor's is to be chosen.
-- **No session:** `App::current` and `current_mut` give `None` when none is open; then the mode is COMMAND
-  and `e` has nowhere to go. Go to INSERT with `App::insert`, not by setting `mode`: it moves off a
-  viewer pane. `shown` and `shown_mut` are for tests.
-- **`e` on a viewer pane** is to edit the file shown (SPEC §4.1). `App::viewer_pane_key` hands on what it
-  doesn't use. The file is `Viewer::dir` and the name of `Page::File`; on the list, there is the
-  selection. The viewer over the main area takes its own keys (`App::viewer_key`), where `e` does nothing.
-- **Hidden sessions** are in `App::hidden`, not in `App::workspaces`: whatever must cover every session
-  (looking after it, finding it by id or task) goes through `App::sessions`, `session` or `session_mut`.
-- **Closing and hiding** (`app::closing`): `Pane::can_hide` is true for a pane with a program. One whose
-  program has ended closes on the next tick, with a notice if it failed at once (`Pane::failed_start`).
-  `Workspace::running` counts the panes with a program for the warning on ending a session. If the pane
-  typed into goes and the focus falls to a viewer, `App::leave_insert_on_viewer` goes to COMMAND.
-- **`X` on an editor is to ask first:** `App::focused_session` and `on_hidden_pane` close a pane at once.
-  `Confirm` there is for a session only: have it name a session or a pane, and the pane say whether it asks.
-  Mind what `end_focused` does with a held `X`.
-- **Hidden panes** are in `Workspace::hidden`, not in `panes`: what must cover every program looks at both. Their
-  rows in the sidebar have `Row::pane` and no `Row::workspace`. `Sidebar::selected_owner` is the row they belong to.
-- **Editors:** `Content::Term`. `platform::program::find` finds the program, and `Config::shell` shows how to add an
-  optional command to the settings. The title shows the pane's folder after its name (`ui::title_spans`); an
-  editor's should have its file.
-- **Tests:** `term::tree_tests::Tree` gives a pane a program that has started another, and says whether they
-  run. `app::pane::tests::no_program` is a pane without a program.
-
-Branch new work from `main`, once this is merged.
+   - **Step 6** (`e` opens an editor in a pane, and the `editor` setting; SPEC §4.1 "Editor panes") is on
+     `m3/editors`. Beyond `e` and the order of the programs, its choices aren't confirmed by the user:
+     which session it opens in, one editor per file, `X` and `q` asking while an editor runs, and a
+     session whose Claude was told to end waiting for its editor. To test by hand: `edit` in a pane
+     (keys, mouse, saving, quitting), `e` from the sidebar, Claude, a shell and the viewer; the same file
+     twice; `x` and bringing it back; `X` twice and held; `/exit` with an editor open, then `⏎`; `q`;
+     `editor = "code --wait"`; `vi` on macOS.
+   - **Noticed, not changed:** in COMMAND with the double tap available, `hjkl ^d^u move` is cut off at 80
+     columns: the test of what fits there leaves the double tap off, which makes `insert` shorter.
+   - **Next: milestone 4**, builds: `wi run` and the build pane (SPEC §6, §9). Branch it from `main` once
+     milestone 3 is merged.
