@@ -3,6 +3,7 @@
 
 pub mod console;
 pub mod descendants;
+pub mod editor;
 pub mod input;
 // Only Windows reads through it; its tests run everywhere.
 #[cfg_attr(not(windows), allow(dead_code))]

@@ -294,7 +294,7 @@ fn ending_a_session_needs_a_second_press() {
 }
 
 /// An event of the `X` key, as a terminal that reports releases sends it.
-fn x_key(app: &mut App, c: char, kind: KeyEventKind, now: Instant) {
+pub(in crate::app) fn x_key(app: &mut App, c: char, kind: KeyEventKind, now: Instant) {
     let key = KeyEvent::new_with_kind(KeyCode::Char(c), KeyModifiers::NONE, kind);
     app.handle_event_at(Event::Key(key), now);
 }

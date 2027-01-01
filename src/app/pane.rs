@@ -40,6 +40,14 @@ pub struct PaneKey {
     pub exit_code: Option<u32>,
 }
 
+/// What an editor pane that `e` opened is for.
+pub struct Editing {
+    /// By its full path.
+    pub file: PathBuf,
+    /// The title of the task or project whose file it is.
+    pub owner: String,
+}
+
 pub struct Pane {
     id: PaneId,
     /// The start of its title, and what its row in the sidebar is called.
@@ -47,6 +55,8 @@ pub struct Pane {
     /// Where its program was started. A shell opened from it starts there too.
     folder: PathBuf,
     content: Content,
+    /// Set if its program is an editor.
+    editing: Option<Editing>,
     /// When it was last focused among the panes of its workspace: higher is later.
     pub(super) focused_at: u64,
     /// The screen as it was when the drag selecting in it began.
@@ -75,6 +85,7 @@ impl Pane {
             name: name.to_string(),
             folder: folder.to_path_buf(),
             content,
+            editing: None,
             focused_at,
             frozen: None,
             opened: Instant::now(),
@@ -91,6 +102,19 @@ impl Pane {
 
     pub fn folder(&self) -> &Path {
         &self.folder
+    }
+
+    pub fn editing(&self) -> Option<&Editing> {
+        self.editing.as_ref()
+    }
+
+    pub(super) fn set_editing(&mut self, editing: Editing) {
+        self.editing = Some(editing);
+    }
+
+    /// Whether it is an editor whose program runs: it may hold text that isn't saved.
+    pub fn is_running_editor(&self) -> bool {
+        self.editing.is_some() && self.term().is_some_and(|t| t.status() != Status::Exited)
     }
 
     /// Whether `x` hides it, for what runs in it to go on. Without a program it closes.

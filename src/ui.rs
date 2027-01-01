@@ -255,6 +255,14 @@ fn title_spans(workspace: &Workspace, pane: &Pane) -> Vec<Span<'static>> {
         }
     };
     let mut title = vec![Span::raw(format!(" {} ", pane.name()))];
+    // Its name has the file; whose that is says more than the folder or what the editor calls itself.
+    if let Some(editing) = pane.editing() {
+        let owner = subagent_view::fit(&editing.owner, TITLE_WIDTH);
+        title.push(Span::raw(format!("· {owner} · ")));
+        title.push(status_span(term));
+        title.push(Span::raw(" "));
+        return title;
+    }
     let beside = !workspace.is_orchestrator(pane.id());
     if beside {
         let folder = pane.folder();
@@ -371,19 +379,38 @@ fn command_hints(app: &App) -> String {
             Page::File(_) => "v/Esc close · j/k ^d^u g/G scroll · h/l/Tab leave · i type",
             Page::List { .. } => "⏎ open · j/k move · v/Esc close · h/l/Tab leave · i type",
         };
-        return format!("  {keys} · q quit · z zoom · ! shell · N new");
+        return format!("  {keys} · q quit · e edit · z zoom · ! shell · N new");
     }
-    let hints: &[&str] = match app.current() {
-        _ if on_pane => &[
-            "q quit",
-            "⏎ bring back",
-            "X close",
-            "! shell",
-            "N new",
-            "v read",
-            "j/k move",
-            "^d/^u g/G jump",
-        ],
+    // In the sidebar `e` edits the file of a task or project, if there is a session to do it in.
+    let row = app
+        .sidebar()
+        .selected_row()
+        .filter(|_| app.sidebar_focused());
+    let editable = row.is_some_and(|r| {
+        let of_task = app.sidebar().selected_task().is_some();
+        let of_project = matches!(r.kind, Kind::Project { .. });
+        (of_task || of_project) && (r.workspace.is_some() || app.current().is_some())
+    });
+    let edit = editable.then_some("e edit");
+    let join = |keys: Vec<&str>| format!("  {}", keys.join(" · "));
+    // `first`, then `e edit` where it applies, then the `rest`: after what 80 columns showed without it.
+    let with_edit = |first: &[&str], rest: &[&str]| {
+        let keys = first.iter().copied().chain(edit);
+        join(keys.chain(rest.iter().copied()).collect())
+    };
+    match app.current() {
+        _ if on_pane => with_edit(
+            &[
+                "q quit",
+                "⏎ bring back",
+                "X close",
+                "! shell",
+                "N new",
+                "v read",
+                "j/k move",
+            ],
+            &["^d/^u g/G jump"],
+        ),
         // What matters still fits in 80 columns.
         None => {
             let end = if app.hidden_count() > 0 {
@@ -391,27 +418,25 @@ fn command_hints(app: &App) -> String {
             } else {
                 "q quit"
             };
+            with_edit(
+                &[end, "N new task", "⏎ open/fold", "v read", "j/k move"],
+                &["^d/^u g/G jump"],
+            )
+        }
+        // After `! shell`, which it would push out of 80 columns.
+        Some(_) if app.sidebar_focused() => with_edit(
             &[
-                end,
-                "N new task",
+                "q quit",
+                "x hide",
+                "X end",
+                "N new",
                 "⏎ open/fold",
                 "v read",
-                "j/k move",
-                "^d/^u g/G jump",
-            ]
-        }
-        Some(_) if app.sidebar_focused() => &[
-            "q quit",
-            "x hide",
-            "X end",
-            "N new",
-            "⏎ open/fold",
-            "v read",
-            "i insert",
-            "! shell",
-            "hjkl move",
-            "^d/^u g/G jump",
-        ],
+                "i insert",
+                "! shell",
+            ],
+            &["hjkl move", "^d/^u g/G jump"],
+        ),
         Some(workspace) => {
             let start: &[&str] = match workspace.pane_count() {
                 1 => &[
@@ -455,18 +480,19 @@ fn command_hints(app: &App) -> String {
             };
             // Not among the first, where it would push others out of 80 columns.
             let tab = (workspace.pane_count() > 1).then_some("Tab next pane");
+            // Where there is a task whose file it would be.
+            let edit = workspace.task().map(|_| "e edit");
             let rest = [
                 "g/G top/latest",
                 "s/S subagent",
                 "f full/messages",
                 "Ctrl-a send Ctrl-a",
             ];
-            let all = start.iter().copied().chain(tab).chain(rest);
+            let all = start.iter().copied().chain(tab).chain(edit).chain(rest);
             let all: Vec<&str> = all.collect();
-            return format!("  q quit · {}", all.join(" · "));
+            format!("  q quit · {}", all.join(" · "))
         }
-    };
-    format!("  {}", hints.join(" · "))
+    }
 }
 
 fn draw_status_line(frame: &mut Frame, app: &App, area: Rect, now: Instant) {
@@ -487,9 +513,9 @@ fn draw_status_line(frame: &mut Frame, app: &App, area: Rect, now: Instant) {
     };
     let keys = match app.viewer().map(Viewer::page) {
         Some(Page::File(_)) => {
-            "  v/Esc close · j/k line · ^d/^u half page · g/G top/bottom · q quit"
+            "  v/Esc close · j/k line · ^d/^u half page · g/G top/bottom · q quit · e edit"
         }
-        Some(Page::List { .. }) => "  ⏎ open · j/k move · v/Esc cancel · q quit",
+        Some(Page::List { .. }) => "  ⏎ open · j/k move · v/Esc cancel · q quit · e edit",
         None => &keys,
     };
     let (mode, keys) = if app.form().is_some() {

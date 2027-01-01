@@ -40,6 +40,9 @@ pub struct Config {
     pub command: Vec<String>,
     /// The program and first arguments of a shell pane; empty for the user's own shell.
     pub shell: Vec<String>,
+    /// The program and first arguments of an editor pane; empty for `$VISUAL`, `$EDITOR` or the
+    /// platform's own.
+    pub editor: Vec<String>,
     pub restore_panes: bool,
     /// Scrollback lines per pane.
     pub scrollback: usize,
@@ -88,6 +91,7 @@ impl Default for Config {
             scan_depth: 3,
             command: vec![CLAUDE.to_string()],
             shell: Vec::new(),
+            editor: Vec::new(),
             restore_panes: true,
             scrollback: 10_000,
             keys: Keys {
@@ -193,6 +197,11 @@ fn default_text() -> String {
 # $SHELL on macOS.
 # shell = ""
 
+# The editor that e opens, written like command; the file is added as its last argument. Empty: $VISUAL,
+# else $EDITOR, else edit on Windows and vi on macOS. One with a window has to wait until the file is
+# closed, as "code --wait" does.
+# editor = ""
+
 # Reopen the last session's panes on start.
 # restore_panes = {restore_panes}
 
@@ -288,6 +297,7 @@ fn parse(bytes: &[u8]) -> Loaded {
     root.number("scan_depth", 0, &mut config.scan_depth, &mut warnings);
     root.command("command", &mut config.command, &mut warnings);
     root.command_or_empty("shell", &mut config.shell, &mut warnings);
+    root.command_or_empty("editor", &mut config.editor, &mut warnings);
     root.flag("restore_panes", &mut config.restore_panes, &mut warnings);
     root.number("scrollback", 0, &mut config.scrollback, &mut warnings);
 
@@ -588,8 +598,8 @@ mod tests {
                 format!("{}\n", setting.unwrap_or(line))
             })
             .collect();
-        assert_eq!(settings, 20);
-        assert_eq!(text.parse::<Table>().unwrap().len(), 11);
+        assert_eq!(settings, 21);
+        assert_eq!(text.parse::<Table>().unwrap().len(), 12);
         let loaded = loaded(text.as_bytes());
         assert_eq!(loaded.warnings, Vec::<String>::new());
         assert_eq!(loaded.config, Config::default());
@@ -601,7 +611,7 @@ mod tests {
         let p = path.display();
         let text = format!(
             "projects_root = '{p}'\nscan_depth = 0\ncommand = ['my claude', '-v']\n\
-             shell = 'bash --login'\n\
+             shell = 'bash --login'\neditor = 'code --wait'\n\
              restore_panes = false\nscrollback = 0\n\
              [keys]\nmode_toggle = 'f12'\ndouble_tap_ms = 500\ncommand_key = 'ctrl-b'\n\
              [layout]\nmin_pane_width = 40\nmin_pane_height = 5\nsidebar_width = 30\n\
@@ -618,6 +628,7 @@ mod tests {
             scan_depth: 0,
             command: vec!["my claude".to_string(), "-v".to_string()],
             shell: vec!["bash".to_string(), "--login".to_string()],
+            editor: vec!["code".to_string(), "--wait".to_string()],
             restore_panes: false,
             scrollback: 0,
             keys: Keys {
@@ -701,6 +712,7 @@ mod tests {
             ("command = ['claude', 1]", "command"),
             ("shell = 1", "shell"),
             ("shell = []", "shell"),
+            ("editor = 1", "editor"),
             ("projects_root = 'relative'", "projects_root"),
             ("[keys]\ncommand_key = ' '", "keys.command_key"),
             ("[keys]\ndouble_tap_ms = 0", "keys.double_tap_ms"),
