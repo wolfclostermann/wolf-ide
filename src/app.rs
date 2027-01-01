@@ -7,6 +7,7 @@ mod form;
 mod mouse;
 mod open_task;
 mod pane;
+mod shell;
 mod sidebar;
 mod viewer;
 mod workspace;
@@ -270,6 +271,17 @@ impl App {
         }
     }
 
+    /// Show session `id`, bringing it back if it is hidden, and leave the sidebar.
+    fn show_session(&mut self, id: WorkspaceId) {
+        let index = self.bring_back(id);
+        let index = index.or_else(|| self.workspaces.iter().position(|w| w.id() == id));
+        if let Some(index) = index {
+            self.show(index);
+            self.sidebar_focused = false;
+            self.refresh_sidebar();
+        }
+    }
+
     /// The workspace shown is about to go into the background, or away.
     fn leave_shown(&mut self) {
         // It wrote these while it was shown.
@@ -355,7 +367,7 @@ impl App {
         }
         self.forward_clipboard();
         self.end_finished(now);
-        self.close_ended();
+        self.close_ended(now);
         self.closing.retain(|reaper| !reaper.is_finished());
         self.refresh_sidebar();
         self.poll_form(now);
@@ -627,6 +639,7 @@ impl App {
                     KeyCode::Char('q') => self.quit = true,
                     KeyCode::Char('N') if plain => self.open_form(),
                     KeyCode::Char('v') if plain => self.open_viewer(now),
+                    KeyCode::Char('!') if plain => self.open_shell(now),
                     KeyCode::Char('x') if plain => self.hide_focused(now),
                     KeyCode::Char('X') if plain => self.end_focused(now),
                     KeyCode::Char('i') | KeyCode::Esc => self.insert(now),
@@ -1464,8 +1477,8 @@ mod tests {
         finish(app);
     }
 
-    /// At 80 columns the hints have the whole status line in COMMAND: hiding and ending, a new task, the
-    /// mode, moving and scrolling.
+    /// At 80 columns the hints have the whole status line in COMMAND: hiding and ending, a new task, a
+    /// shell, the mode, moving and scrolling.
     #[test]
     fn the_command_hints_that_matter_fit_in_80_columns() {
         use ratatui::Terminal;
@@ -1483,7 +1496,7 @@ mod tests {
         let line: String = (0..80).map(|x| buf[(x, 23)].symbol()).collect();
         assert!(
             line.starts_with(
-                " COMMAND   q quit · x hide · X end · N new · i insert · hjkl move · ^d/^u scroll"
+                " COMMAND   q quit · x hide · X end · N new · ! shell · i insert · hjkl ^d^u move"
             ),
             "{line}"
         );

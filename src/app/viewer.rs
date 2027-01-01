@@ -24,7 +24,8 @@ impl App {
     pub(super) fn open_viewer(&mut self, now: Instant) {
         let kind = self.sidebar_focused.then(|| self.sidebar.selected_row());
         let found = match kind.flatten().map(|row| row.kind) {
-            Some(Kind::Task) => self.sidebar.selected_task().map(|(_, task)| {
+            // A hidden pane's is its task's.
+            Some(Kind::Task | Kind::Pane) => self.sidebar.selected_task().map(|(_, task)| {
                 let title = Some(&task.doc.title).filter(|t| !t.is_empty());
                 let owner = Owner {
                     task: true,

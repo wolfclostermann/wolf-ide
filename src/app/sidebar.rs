@@ -10,8 +10,8 @@ use ratatui::layout::{Position, Rect};
 use super::{App, Mode, Workspace};
 use crate::form::Choice;
 use crate::mouse::WHEEL_LINES;
-use crate::sidebar::{Kind, Open, Sidebar};
-use crate::term::Status;
+use crate::sidebar::{Kind, Open, OpenPane, Sidebar};
+use crate::term::{Status, Term};
 use crate::tracker::watch::{self, Watch};
 use crate::tracker::{Project, Task};
 use crate::ui;
@@ -43,12 +43,13 @@ impl App {
     }
 
     /// The task previewed over the main pane: the selected one, while the sidebar is focused in
-    /// COMMAND, unless it is open (then its orchestrator is what there is to see) and not hidden.
+    /// COMMAND, unless it is open (then its orchestrator is what there is to see) and not hidden. For a
+    /// hidden pane it goes by its session's row.
     pub fn preview(&self) -> Option<(&Project, &Task)> {
         if !self.sidebar_focused || self.mode != Mode::Command {
             return None;
         }
-        let row = self.sidebar.selected_row()?;
+        let row = self.sidebar.selected_owner()?;
         if row.workspace.is_some() && !row.hidden {
             return None;
         }
@@ -71,6 +72,15 @@ impl App {
             task: w.task().map(str::to_string),
             status: w.term().status(),
             hidden,
+            panes: w
+                .hidden_panes()
+                .iter()
+                .map(|p| OpenPane {
+                    id: p.id(),
+                    name: p.name().to_string(),
+                    status: p.term().map_or(Status::Idle, Term::status),
+                })
+                .collect(),
         };
         let numbered = self.workspaces.iter().map(|w| open(w, false));
         let hidden = self.hidden.iter().map(|w| open(w, true));
@@ -105,14 +115,17 @@ impl App {
                     self.open_task(Some(id), now);
                     return;
                 }
-                let index = self.bring_back(id);
-                if let Some(index) =
-                    index.or_else(|| self.workspaces.iter().position(|w| w.id() == id))
-                {
-                    self.show(index);
-                    self.sidebar_focused = false;
-                    self.refresh_sidebar();
+                self.show_session(id);
+            }
+            (Kind::Pane, _) => {
+                let Some(pane) = row.pane else { return };
+                let Some(session) = self.session_hiding(pane) else {
+                    return;
+                };
+                if let Some(workspace) = self.session_mut(session) {
+                    workspace.bring_back_pane(pane);
                 }
+                self.show_session(session);
             }
             _ => {}
         }

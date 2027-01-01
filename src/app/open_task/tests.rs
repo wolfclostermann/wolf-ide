@@ -648,7 +648,10 @@ fn starting_claude_again_keeps_the_panes_beside_it() {
         let program = shell::echoing_program();
         Ok(Content::Term(Term::spawn(&cwd, &program, &[], size, 100)?))
     };
-    let pane = app.shown_mut().open_pane("shell", &areas, shell).unwrap();
+    let pane = app
+        .shown_mut()
+        .open_pane("shell", &cwd, &areas, shell)
+        .unwrap();
     draw(&mut app);
     exit(&mut app);
 
@@ -678,6 +681,45 @@ fn starting_claude_again_keeps_the_panes_beside_it() {
     assert_eq!(app.shown().focused_pane().id(), pane);
     draw(&mut app);
     assert_eq!(app.shown().term().resized().0, 0);
+    finish(app);
+}
+
+/// Without the variable that Claude is given for a task. Hidden, it outlasts a Claude that failed.
+#[test]
+fn a_shell_of_a_task_starts_in_its_worktree_and_stays_with_the_task() {
+    let f = Fixture::new(&[("sowing", &["web"])]);
+    let mut config = f.config();
+    config.shell = f.stub();
+    let mut app = f.app_with(config);
+    open(&mut app, "sowing");
+    opened(&mut app);
+    f.starts(1);
+    press(&mut app, '!');
+    assert_eq!((app.shown().panes().len(), app.mode), (2, Mode::Insert));
+    let start = &f.starts(2)[1];
+    assert!(same(&cwd(start), &f.worktree("sowing/web")), "{start}");
+    assert!(!start.contains("env 1"), "{start}");
+    let shell = app.shown().focused_pane().id();
+    app.mode = Mode::Command;
+    press(&mut app, 'x');
+    exit(&mut app);
+
+    open(&mut app, "sowing");
+    opened(&mut app);
+    let shown = app.shown();
+    assert_ne!(shown.term().status(), Status::Exited);
+    assert_eq!((shown.panes().len(), shown.hidden_panes().len()), (1, 1));
+    app.focus_sidebar();
+    press(&mut app, 'j');
+    assert_eq!(app.sidebar.selected_row().unwrap().pane, Some(shell));
+    enter_at(&mut app, Instant::now());
+    let kept = app.shown().focused_pane();
+    assert_eq!((kept.id(), app.shown().panes()[1].id()), (shell, shell));
+    kept.write(b"still-here\r".to_vec());
+    until(&mut app, "the shell", |app| {
+        let term = app.shown().focused_pane().term().unwrap();
+        term.parser().screen().contents().contains("still-here")
+    });
     finish(app);
 }
 

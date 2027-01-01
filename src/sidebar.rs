@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 
 use crate::app::WorkspaceId;
 use crate::term::Status;
+use crate::tiling::PaneId;
 use crate::tracker::{Project, Task};
 
 /// Which project or task a row is for, across tracker changes: by id, or by file while it has
@@ -36,6 +37,8 @@ pub enum Entry {
     Task(Key),
     /// A workspace that is no task's.
     Agent(WorkspaceId),
+    /// A hidden pane.
+    Pane(PaneId),
 }
 
 /// An open workspace, as the sidebar needs to know it.
@@ -49,6 +52,16 @@ pub struct Open {
     pub status: Status,
     /// Hidden with `x`: it isn't among the numbered ones.
     pub hidden: bool,
+    /// The panes hidden in it.
+    pub panes: Vec<OpenPane>,
+}
+
+/// A hidden pane of an open workspace.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OpenPane {
+    pub id: PaneId,
+    pub name: String,
+    pub status: Status,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -60,6 +73,8 @@ pub enum Kind {
     /// The "Agents" heading, which can't be selected.
     Heading,
     Agent,
+    /// A hidden pane, under the task or agent it belongs to.
+    Pane,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -68,14 +83,32 @@ pub struct Row {
     pub entry: Option<Entry>,
     pub kind: Kind,
     pub title: String,
-    /// The open workspace of an agent or task.
+    /// The open workspace of an agent or task. Not of a hidden pane, for whatever is done to a session not
+    /// to be done from there.
     pub workspace: Option<WorkspaceId>,
-    /// What the Claude in it is doing.
+    /// The hidden pane it is for.
+    pub pane: Option<PaneId>,
+    /// What the Claude in the workspace is doing, or the pane's program.
     pub status: Option<Status>,
-    /// The workspace is hidden.
+    /// The workspace or pane is hidden.
     pub hidden: bool,
     /// A task being opened.
     pub opening: bool,
+}
+
+impl Open {
+    fn pane_rows(&self) -> impl Iterator<Item = Row> {
+        self.panes.iter().map(|pane| Row {
+            entry: Some(Entry::Pane(pane.id)),
+            kind: Kind::Pane,
+            title: pane.name.clone(),
+            workspace: None,
+            pane: Some(pane.id),
+            status: Some(pane.status),
+            hidden: true,
+            opening: false,
+        })
+    }
 }
 
 #[derive(Debug)]
@@ -127,6 +160,17 @@ impl Sidebar {
         self.rows.get(self.selected?)
     }
 
+    /// The selected row, or for a hidden pane that of its task or agent.
+    pub fn selected_owner(&self) -> Option<&Row> {
+        self.rows.get(self.owner_of(self.selected?)?)
+    }
+
+    /// The row that `index` belongs under if it is a hidden pane's, else `index`.
+    fn owner_of(&self, index: usize) -> Option<usize> {
+        let up_to = self.rows.get(..=index)?;
+        up_to.iter().rposition(|r| r.kind != Kind::Pane)
+    }
+
     pub fn top(&self) -> usize {
         self.top
     }
@@ -139,11 +183,11 @@ impl Sidebar {
         &self.projects
     }
 
-    /// The project selected, or that of the selected task.
+    /// The project selected, or that of the selected task or of a hidden pane's.
     pub fn selected_project(&self) -> Option<&Project> {
         match self.selected_row()?.entry.as_ref()? {
             Entry::Project(key) => self.projects.iter().find(|p| p.path == key.path),
-            Entry::Task(_) => self.selected_task().map(|(p, _)| p),
+            Entry::Task(_) | Entry::Pane(_) => self.selected_task().map(|(p, _)| p),
             Entry::Agent(_) => None,
         }
     }
@@ -174,9 +218,9 @@ impl Sidebar {
             .find(|(_, t)| t.doc.id.as_deref() == Some(id))
     }
 
-    /// The selected task with its project.
+    /// The selected task with its project, or that of the selected hidden pane.
     pub fn selected_task(&self) -> Option<(&Project, &Task)> {
-        let Some(Entry::Task(key)) = &self.selected_row()?.entry else {
+        let Some(Entry::Task(key)) = &self.selected_owner()?.entry else {
             return None;
         };
         self.projects
@@ -373,6 +417,7 @@ impl Sidebar {
                 kind: Kind::Project { folded },
                 title: project.doc.title.clone(),
                 workspace: None,
+                pane: None,
                 status: None,
                 hidden: false,
                 opening: false,
@@ -390,6 +435,7 @@ impl Sidebar {
                     kind: Kind::Task,
                     title: task.doc.title.clone(),
                     workspace: open.map(|o| o.id),
+                    pane: None,
                     status: open.map(|o| o.status),
                     hidden: open.is_some_and(|o| o.hidden),
                     opening: task
@@ -398,6 +444,7 @@ impl Sidebar {
                         .as_ref()
                         .is_some_and(|id| self.opening.contains(id)),
                 });
+                rows.extend(open.into_iter().flat_map(Open::pane_rows));
             }
         }
         rows.push(Row {
@@ -405,6 +452,7 @@ impl Sidebar {
             kind: Kind::Heading,
             title: "Agents".to_string(),
             workspace: None,
+            pane: None,
             status: None,
             hidden: false,
             opening: false,
@@ -423,20 +471,24 @@ impl Sidebar {
                 kind: Kind::Agent,
                 title: open.name.clone(),
                 workspace: Some(open.id),
+                pane: None,
                 status: Some(open.status),
                 hidden: open.hidden,
                 opening: false,
             });
+            rows.extend(open.pane_rows());
         }
         rows
     }
 
     /// Build the rows again, keeping the selection on what it was on. If that has gone (or been
-    /// folded away) it moves to its project, else stays at the same place in the list.
+    /// folded away) it moves to its project, a hidden pane's to the task or agent it belonged to, else it
+    /// stays at the same place in the list.
     fn rebuild(&mut self) {
         let visible = self.selection_visible();
         let old = self.selected_row().and_then(|r| r.entry.clone());
         let at = self.selected;
+        let owner = self.selected_owner().and_then(|r| r.entry.clone());
         let rows = self.build();
         if rows == self.rows {
             return;
@@ -444,7 +496,10 @@ impl Sidebar {
         self.rows = rows;
         self.seq += 1;
         if let (Some(old), Some(at)) = (old, at) {
-            let found = self.find(&old).or_else(|| self.project_of(&old));
+            // Of anything but a pane it is that itself.
+            let owner = owner.as_ref().unwrap_or(&old);
+            let found = self.find(&old).or_else(|| self.find(owner));
+            let found = found.or_else(|| self.project_of(owner));
             let entries = self.entries();
             self.selected = found.or_else(|| {
                 let below = entries.iter().copied().find(|&i| i >= at);
@@ -466,7 +521,7 @@ impl Sidebar {
                 .position(|r| r.entry.as_ref().is_some_and(matches))
         };
         match entry {
-            Entry::Agent(_) => position(&|e| e == entry),
+            Entry::Agent(_) | Entry::Pane(_) => position(&|e| e == entry),
             Entry::Project(key) => position(&|e| matches!(e, Entry::Project(k) if k.same_id(key)))
                 .or_else(|| position(&|e| matches!(e, Entry::Project(k) if k.path == key.path))),
             Entry::Task(key) => position(&|e| matches!(e, Entry::Task(k) if k.same_id(key)))
@@ -534,6 +589,7 @@ pub mod tests {
                 Status::Idle
             },
             hidden: false,
+            panes: Vec::new(),
         }
     }
 

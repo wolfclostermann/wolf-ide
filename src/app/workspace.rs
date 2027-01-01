@@ -76,6 +76,46 @@ pub struct Closed {
     pub reaper: Option<JoinHandle<()>>,
     /// A mouse button was down on it: the rest of that drag belongs to nobody.
     pub held: bool,
+    /// What to say if its program failed as soon as it was started.
+    pub failed: Option<String>,
+}
+
+/// What runs in a workspace.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Running {
+    pub claude: bool,
+    /// In how many panes beside Claude's a program does.
+    pub beside: usize,
+    /// And in how many hidden ones.
+    pub hidden: usize,
+}
+
+impl Running {
+    pub fn nothing(&self) -> bool {
+        !self.claude && self.beside + self.hidden == 0
+    }
+
+    /// All of it in words, without Claude if that has exited; `None` if nothing runs.
+    pub fn in_words(&self) -> Option<String> {
+        let claude = self.claude.then(|| "Claude".to_string());
+        let beside = match self.beside {
+            0 => None,
+            1 => Some("1 pane beside it".to_string()),
+            n => Some(format!("{n} panes beside it")),
+        };
+        let hidden = match self.hidden {
+            0 => None,
+            1 => Some("1 hidden pane".to_string()),
+            n => Some(format!("{n} hidden panes")),
+        };
+        let mut all: Vec<String> = claude.into_iter().chain(beside).chain(hidden).collect();
+        let last = all.pop()?;
+        Some(if all.is_empty() {
+            last
+        } else {
+            format!("{} and {last}", all.join(", "))
+        })
+    }
 }
 
 /// What a workspace starts with.
@@ -121,6 +161,9 @@ pub struct Workspace {
     /// The panes of the main area, in the order they are laid out. The first is always the
     /// orchestrator's, a [`Term`].
     panes: Vec<Pane>,
+    /// Those hidden with `x`, in that order. Their programs run on, but they have no place, no focus and
+    /// no mouse.
+    hidden: Vec<Pane>,
     /// The smallest a pane is made to fit others in.
     min: tiling::Min,
     /// The focused pane has the main area to itself.
@@ -207,9 +250,11 @@ impl Workspace {
             panes: vec![Pane::new(
                 PaneId::next(),
                 "orchestrator",
+                cwd,
                 Content::Term(term),
                 0,
             )],
+            hidden: Vec::new(),
             min: tiling::Min {
                 width: config.layout.min_pane_width,
                 height: config.layout.min_pane_height,
@@ -271,6 +316,11 @@ impl Workspace {
         self.panes[0].term().expect("the first pane is Claude's")
     }
 
+    /// The folder that Claude was started in.
+    pub fn folder(&self) -> &Path {
+        self.panes[0].folder()
+    }
+
     /// The pane that keys go to in INSERT, and that is focused when neither the sidebar nor a
     /// subagent is: the one of the main area that was focused last.
     pub fn focused_pane(&self) -> &Pane {
@@ -281,6 +331,24 @@ impl Workspace {
     #[cfg(test)]
     pub fn panes(&self) -> &[Pane] {
         &self.panes
+    }
+
+    /// The hidden ones, in the order they were hidden.
+    pub fn hidden_panes(&self) -> &[Pane] {
+        &self.hidden
+    }
+
+    /// `name`, with a number if another pane, hidden or not, is called that.
+    pub fn free_name(&self, name: &str) -> String {
+        let taken = |name: &str| {
+            self.panes
+                .iter()
+                .chain(&self.hidden)
+                .any(|p| p.name() == name)
+        };
+        let numbered = (2..).map(|n| format!("{name} {n}"));
+        let mut names = std::iter::once(name.to_string()).chain(numbered);
+        names.find(|name| !taken(name)).unwrap_or_default()
     }
 
     /// How many panes the main area has, collapsed ones included.
@@ -327,17 +395,12 @@ impl Workspace {
     }
 
     /// Open a pane named `name` after the others, focused and not zoomed. `content` makes what is
-    /// in it, at the size it will be drawn at in `areas`; if that fails nothing changes.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "used from milestone 3, step 4 on; only tests do before"
-        )
-    )]
+    /// in it, at the size it will be drawn at in `areas`; if that fails nothing changes. `folder` is
+    /// where a shell opened from it starts.
     pub fn open_pane(
         &mut self,
         name: &str,
+        folder: &Path,
         areas: &ui::Areas,
         content: impl FnOnce(Size) -> Result<Content>,
     ) -> Result<PaneId> {
@@ -348,17 +411,70 @@ impl Workspace {
         let mut slots = self.slots();
         slots.push(slot);
         let size = self.size_in(&slots, slot.id, areas);
-        self.panes
-            .push(Pane::new(slot.id, name, content(size)?, slot.focused_at));
+        self.panes.push(Pane::new(
+            slot.id,
+            name,
+            folder,
+            content(size)?,
+            slot.focused_at,
+        ));
         self.focus_main();
         self.zoomed = false;
         self.view_seq += 1;
         Ok(slot.id)
     }
 
-    /// Close pane `id`, ending its program and what that started. The focus falls to the one
-    /// focused before it. `None` for the orchestrator's: that goes with the workspace.
+    /// Close pane `id`, hidden or not, ending its program and what that started. The focus falls to the
+    /// one focused before it. `None` for the orchestrator's: that goes with the workspace.
     pub fn close_pane(&mut self, id: PaneId) -> Option<Closed> {
+        let (pane, held) = match self.hidden.iter().position(|p| p.id() == id) {
+            Some(at) => (self.hidden.remove(at), false),
+            None => self.take_out(id)?,
+        };
+        let failed = pane.failed_start();
+        let reaper = pane.close(());
+        Some(Closed {
+            reaper,
+            held,
+            failed,
+        })
+    }
+
+    /// Hide pane `id`: it leaves the main area, and its program goes on. The focus falls as on closing.
+    /// Whether a mouse button was down on it; `None` if it can't be hidden.
+    pub fn hide_pane(&mut self, id: PaneId) -> Option<bool> {
+        if !self.pane(id)?.can_hide() {
+            return None;
+        }
+        let (pane, held) = self.take_out(id)?;
+        self.hidden.push(pane);
+        Some(held)
+    }
+
+    /// Put hidden pane `id` back where it was among the others, focused and not zoomed. It gets its size
+    /// when it is drawn. Whether there is one.
+    pub fn bring_back_pane(&mut self, id: PaneId) -> bool {
+        let Some(at) = self.hidden.iter().position(|p| p.id() == id) else {
+            return false;
+        };
+        let mut pane = self.hidden.remove(at);
+        // Clipboard writes since the last tick: dropped.
+        pane.take_clipboard();
+        pane.focused_at = self.focused_pane().focused_at + 1;
+        // In the order they were opened. A Claude started again is newer, and the first all the same.
+        let beside = self.panes.iter().skip(1);
+        let index = 1 + beside.take_while(|p| p.id() < id).count();
+        self.panes.insert(index, pane);
+        self.focus_main();
+        self.zoomed = false;
+        self.drawn.clear();
+        self.view_seq += 1;
+        true
+    }
+
+    /// Take pane `id` out of the main area, and say whether a mouse button was down on it. `None` for
+    /// the orchestrator's.
+    fn take_out(&mut self, id: PaneId) -> Option<(Pane, bool)> {
         let index = self.panes.iter().position(|p| p.id() == id)?;
         if index == 0 {
             return None;
@@ -372,33 +488,39 @@ impl Workspace {
         if self.focused_pane().id() == id || self.panes.len() == 2 {
             self.zoomed = false;
         }
-        let reaper = self.panes.remove(index).close(());
+        let pane = self.panes.remove(index);
         // Until the next frame, nothing is where it was drawn.
         self.drawn.clear();
         self.view_seq += 1;
-        Some(Closed { reaper, held })
+        Some((pane, held))
     }
 
-    /// Close the panes beside the orchestrator's whose program has ended.
+    /// Close the panes other than the orchestrator's whose program has ended.
     pub fn close_ended(&mut self) -> Vec<Closed> {
-        let ended = |p: &&Pane| p.term().is_some_and(|t| t.status() == Status::Exited);
-        let beside = self.panes.iter().skip(1);
-        let ids: Vec<PaneId> = beside.filter(ended).map(Pane::id).collect();
+        let others = self.panes.iter().skip(1).chain(&self.hidden);
+        let ids: Vec<PaneId> = others.filter(|p| p.has_ended()).map(Pane::id).collect();
         ids.into_iter()
             .filter_map(|id| self.close_pane(id))
             .collect()
     }
 
-    /// Whether the focused pane of the main area is the orchestrator's.
-    pub fn orchestrator_focused(&self) -> bool {
-        self.focused_pane().id() == self.panes[0].id()
+    pub fn is_orchestrator(&self, id: PaneId) -> bool {
+        self.panes[0].id() == id
     }
 
-    /// Whether the orchestrator runs, and in how many panes beside it a program does.
-    pub fn running(&self) -> (bool, usize) {
-        let runs = |p: &Pane| p.term().is_some_and(|t| t.status() != Status::Exited);
-        let others = self.panes.iter().skip(1).filter(|p| runs(p)).count();
-        (runs(&self.panes[0]), others)
+    /// Whether the focused pane of the main area is the orchestrator's.
+    pub fn orchestrator_focused(&self) -> bool {
+        self.is_orchestrator(self.focused_pane().id())
+    }
+
+    /// What runs in it.
+    pub fn running(&self) -> Running {
+        let runs = |p: &&Pane| p.term().is_some_and(|t| t.status() != Status::Exited);
+        Running {
+            claude: runs(&&self.panes[0]),
+            beside: self.panes.iter().skip(1).filter(runs).count(),
+            hidden: self.hidden.iter().filter(runs).count(),
+        }
     }
 
     /// The size that the orchestrator taking the place of this one's gets in `areas`, `focused` or
@@ -411,8 +533,8 @@ impl Workspace {
         self.size_in(&slots, slots[0].id, areas)
     }
 
-    /// Take over the panes beside the orchestrator from `old`, whose place this workspace takes,
-    /// with this one's orchestrator `focused` or the focus staying where it is.
+    /// Take over the panes beside the orchestrator, and the hidden ones, from `old`, whose place this
+    /// workspace takes, with this one's orchestrator `focused` or the focus staying where it is.
     pub fn adopt_panes(&mut self, old: &mut Workspace, focused: bool) {
         if focused {
             self.panes[0].focused_at = old.focused_pane().focused_at + 1;
@@ -421,6 +543,7 @@ impl Workspace {
             self.zoomed = old.zoomed;
         }
         self.panes.extend(old.panes.drain(1..));
+        self.hidden.append(&mut old.hidden);
         self.view_seq += 1;
     }
 
@@ -594,7 +717,7 @@ impl Workspace {
     /// Per-loop housekeeping, `shown` or not: notice programs exiting, and poll the
     /// session file and the subagent transcripts when due.
     pub fn tick(&mut self, shown: bool, now: Instant) {
-        for pane in &mut self.panes {
+        for pane in self.panes.iter_mut().chain(&mut self.hidden) {
             pane.poll_exit();
         }
         self.poll_column(shown, now);
@@ -711,6 +834,9 @@ impl Workspace {
             if drawn.iter().any(|t| t.id == pane.id() && t.open) {
                 writes.extend(taken);
             }
+        }
+        for pane in &self.hidden {
+            pane.take_clipboard();
         }
         writes
     }
@@ -850,7 +976,7 @@ impl Workspace {
     /// once the orchestrator is may another instance have the task.
     pub fn close(self) -> Vec<JoinHandle<()>> {
         let mut lock = self.lock;
-        let panes = self.panes.into_iter();
+        let panes = self.panes.into_iter().chain(self.hidden);
         panes.filter_map(|pane| pane.close(lock.take())).collect()
     }
 

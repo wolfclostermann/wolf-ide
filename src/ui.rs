@@ -16,6 +16,7 @@ use crate::app::{App, Content, Mode, Pane, Workspace};
 use crate::form_view;
 use crate::mouse;
 use crate::selection::Selection;
+use crate::sidebar::Kind;
 use crate::sidebar_view;
 use crate::subagent::Column;
 use crate::subagent_view;
@@ -37,6 +38,8 @@ const NO_SESSION: [&str; 2] = [
     "No session is open.",
     "⏎ on a task in the sidebar opens it, N makes a new one, q quits.",
 ];
+/// The most of a shell's window title that its pane's title shows.
+const TITLE_WIDTH: usize = 30;
 /// The most rows a long notice takes.
 const NOTICE_ROWS: u16 = 8;
 
@@ -135,7 +138,8 @@ pub fn draw(frame: &mut Frame, app: &App, areas: &Areas, now: SystemTime) {
                 if tile.open {
                     draw_pane(frame, app, workspace, pane, tile.area);
                 } else {
-                    frame.render_widget(Paragraph::new(row_line(pane)), tile.area);
+                    let row = row_line(workspace, pane);
+                    frame.render_widget(Paragraph::new(row), tile.area);
                 }
             }
         }
@@ -231,13 +235,39 @@ fn status_span(term: &Term) -> Span<'static> {
     }
 }
 
-/// What starts a pane's title: its name, and its program's title and status.
-fn title_spans(pane: &Pane) -> Vec<Span<'static>> {
+/// Whether a window title is only the path of the program that the pane is `named` after, as Windows sets
+/// it.
+fn names_program(title: &str, named: &str) -> bool {
+    let path = std::path::Path::new(title);
+    let file = path.file_name().map(|s| s.to_string_lossy().to_lowercase());
+    let named = named.split(' ').next().unwrap_or_default().to_lowercase();
+    path.is_absolute() && file.is_some_and(|f| f == named || f == named + ".exe")
+}
+
+/// What starts a pane's title: its name, the folder of a shell, and its program's title and status.
+fn title_spans(workspace: &Workspace, pane: &Pane) -> Vec<Span<'static>> {
     let mut title = vec![Span::raw(format!(" {} ", pane.name()))];
     let Some(term) = pane.term() else {
         return title;
     };
-    if let Some(t) = term.title() {
+    let beside = !workspace.is_orchestrator(pane.id());
+    if beside {
+        let folder = pane.folder();
+        let name = folder.file_name().unwrap_or(folder.as_os_str());
+        title.push(Span::raw(format!("· {} ", name.to_string_lossy())));
+    }
+    let said = term
+        .title()
+        .filter(|t| !beside || !names_program(t, pane.name()));
+    // What a shell says is often a path, which would leave no room for the status.
+    let said = said.map(|t| {
+        if beside {
+            subagent_view::fit(&t, TITLE_WIDTH)
+        } else {
+            t
+        }
+    });
+    if let Some(t) = said {
         title.push(Span::raw("· "));
         title.push(Span::raw(t).italic());
         title.push(Span::raw(" "));
@@ -249,9 +279,9 @@ fn title_spans(pane: &Pane) -> Vec<Span<'static>> {
 }
 
 /// A collapsed pane.
-fn row_line(pane: &Pane) -> Line<'static> {
+fn row_line(workspace: &Workspace, pane: &Pane) -> Line<'static> {
     let mut line = vec![Span::raw("▸")];
-    line.extend(title_spans(pane));
+    line.extend(title_spans(workspace, pane));
     Line::from(line).dark_gray()
 }
 
@@ -269,7 +299,7 @@ fn draw_no_session(frame: &mut Frame, text: &[&str], area: Rect) {
 
 fn draw_pane(frame: &mut Frame, app: &App, workspace: &Workspace, pane: &Pane, area: Rect) {
     let focused = workspace.focused_pane().id() == pane.id();
-    let mut title = title_spans(pane);
+    let mut title = title_spans(workspace, pane);
     let mut note = |text: String| {
         title.push(Span::raw("· "));
         title.push(text.yellow());
@@ -320,7 +350,22 @@ fn command_hints(app: &App) -> String {
     } else {
         "i insert"
     };
+    let on_pane = app.sidebar_focused()
+        && app
+            .sidebar()
+            .selected_row()
+            .is_some_and(|r| r.kind == Kind::Pane);
     let hints: &[&str] = match app.current() {
+        _ if on_pane => &[
+            "q quit",
+            "⏎ bring back",
+            "X close",
+            "! shell",
+            "N new",
+            "v read",
+            "j/k move",
+            "^d/^u g/G jump",
+        ],
         // What matters still fits in 80 columns.
         None => {
             let end = if app.hidden_count() > 0 {
@@ -345,6 +390,7 @@ fn command_hints(app: &App) -> String {
             "⏎ open/fold",
             "v read",
             "i insert",
+            "! shell",
             "hjkl move",
             "^d/^u g/G jump",
         ],
@@ -354,23 +400,36 @@ fn command_hints(app: &App) -> String {
                     "x hide",
                     "X end",
                     "N new",
+                    "! shell",
                     insert,
-                    "hjkl move",
-                    "^d/^u scroll",
+                    // Together, as all of this is to fit in 80 columns.
+                    "hjkl ^d^u move",
                 ],
                 _ if workspace.orchestrator_focused() => &[
                     "x hide",
+                    "! shell",
                     insert,
-                    "hjkl move",
+                    "hjkl",
                     "z zoom",
                     "^d/^u scroll",
                     "X end",
                     "N new",
                 ],
+                _ if workspace.focused_pane().can_hide() => &[
+                    "x hide",
+                    "X close",
+                    insert,
+                    "hjkl",
+                    "z zoom",
+                    "^d/^u scroll",
+                    "! shell",
+                    "N new",
+                ],
                 _ => &[
                     "x close",
+                    "! shell",
                     insert,
-                    "hjkl move",
+                    "hjkl",
                     "z zoom",
                     "^d/^u scroll",
                     "N new",
@@ -512,6 +571,20 @@ mod tests {
         );
         // Longer than the screen: as much as fits.
         assert!(draw(&"word ".repeat(50), 0)[0].contains("word"));
+    }
+
+    #[test]
+    fn a_window_title_that_is_only_the_program_is_known() {
+        let path = |file: &str| std::env::temp_dir().join(file).display().to_string();
+        assert!(names_program(&path("CMD.exe"), "cmd 2"));
+        for title in [
+            &path("cmd.exe - ping"),
+            &path("other.exe"),
+            "cmd",
+            "cmd.exe",
+        ] {
+            assert!(!names_program(title, "cmd"), "{title}");
+        }
     }
 
     /// The sidebar has its own column while the panes keep 80 (SPEC §4.3); else it is only ever
