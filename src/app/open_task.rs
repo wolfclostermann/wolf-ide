@@ -310,8 +310,9 @@ impl App {
     }
 
     /// Whether a task that is ready may be shown and focused: not while the user types or reads.
-    fn may_show(&self) -> bool {
-        self.mode == Mode::Command && self.form.is_none() && self.viewer.is_none()
+    pub(super) fn may_show(&self) -> bool {
+        let reading = self.viewer.is_some() || self.on_viewer_pane();
+        self.mode == Mode::Command && self.form.is_none() && !reading
     }
 
     /// Put a task's new workspace in the place of `replaces`, or after the others if that is hidden or

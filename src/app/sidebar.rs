@@ -163,7 +163,7 @@ impl App {
             // As a click on the main pane: to it, and to INSERT.
             Down(_) if in_preview && self.current().is_some() => {
                 self.sidebar_focused = false;
-                self.mode = Mode::Insert;
+                self.insert(now);
             }
             _ => {}
         }

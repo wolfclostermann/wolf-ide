@@ -373,6 +373,7 @@ impl App {
         self.poll_form(now);
         self.poll_openings(now);
         self.poll_viewer(now);
+        self.leave_insert_on_viewer(now);
         if let Some(thread) = panics::take_new() {
             self.notices.queue(
                 format!("Internal error in {thread}: a pane may be stuck, details on quit"),
@@ -448,13 +449,32 @@ impl App {
         }
     }
 
-    /// To INSERT, if there is a program to type into.
+    /// To INSERT, if there is a program to type into. A viewer pane has none: then it is Claude's.
     fn insert(&mut self, now: Instant) {
-        if self.current().is_some() {
-            self.mode = Mode::Insert;
-        } else {
+        let Some(workspace) = self.current_mut() else {
             self.notices.show(NOTHING_TO_TYPE_INTO, now);
+            return;
+        };
+        if workspace.viewer_focused() {
+            workspace.focus_orchestrator();
         }
+        self.mode = Mode::Insert;
+    }
+
+    /// The pane being typed into ended and the focus fell to a viewer: to COMMAND, without what is
+    /// still being typed counting as commands.
+    fn leave_insert_on_viewer(&mut self, now: Instant) {
+        if self.mode == Mode::Insert && self.current().is_some_and(Workspace::viewer_focused) {
+            self.mode = Mode::Command;
+            self.typing_cut_off = Some(now);
+        }
+    }
+
+    /// Whether a viewer pane has the focus: neither the sidebar nor a subagent does.
+    fn on_viewer_pane(&self) -> bool {
+        !self.sidebar_focused
+            && !self.in_column()
+            && self.current().is_some_and(Workspace::viewer_focused)
     }
 
     pub fn frame_key(&self) -> FrameKey {
@@ -585,6 +605,11 @@ impl App {
                     self.mode = Mode::Insert;
                     self.sidebar_focused = false;
                 }
+                Effect::Read => {
+                    self.mode = Mode::Command;
+                    self.sidebar_focused = false;
+                    self.focus_main();
+                }
                 Effect::Copy(text) => {
                     self.to_terminal.extend(clipboard::osc52(&text));
                     if let Some(message) = notice::copied(&text) {
@@ -632,6 +657,9 @@ impl App {
                 if self.viewer_key(key, now) {
                     return;
                 }
+                let Some(key) = self.viewer_pane_key(key, now) else {
+                    return;
+                };
                 // The vim keys are exact about modifiers: `d` alone or Ctrl+H does nothing.
                 let plain = key.modifiers.difference(KeyModifiers::SHIFT).is_empty();
                 let ctrl = key.modifiers.difference(KeyModifiers::SHIFT) == KeyModifiers::CONTROL;
